@@ -4,6 +4,7 @@ import { systemSmokeCheckIds } from '@jarvis/contracts';
 import { isRuntimeService } from '../system-status.js';
 import { JARVIS_REPOSITORY } from '../factory/project-context.js';
 import { ToolRefusal, type JarvisTool } from './tool-registry.js';
+import { systemHealthReadout } from './system-health-readout.js';
 
 const hourMs = 60 * 60_000;
 const staleMs = 5 * 60_000;
@@ -189,12 +190,14 @@ export const getSystemHealthTool: JarvisTool = {
   name: 'get_system_health',
   description: 'Diagnose cached system and smoke checks, credential expiry, recent failed jobs, recorded deployment, work evidence and tool failure counts. Returns bounded safe reasons and available recovery tools only; never runs probes or repairs.',
   execution: {
-    defaultEffect: 'unclassified',
+    defaultEffect: 'read',
     operation: {
       field: 'operation',
-      effects: { list_capabilities: 'read', confirmation_test: 'action' },
+      // PI cannot set `operation`, so its health lookup has none; an unknown one is refused before anything runs.
+      effects: { list_capabilities: 'read', confirmation_test: 'action', '*': 'read' },
     },
   },
+  readout: systemHealthReadout,
   wakeRefusal: (input) => (input?.operation === 'confirmation_test' ? 'Confirmation tests only run in a live turn. Nothing was done.' : undefined),
   inputSchema: {
     type: 'object',

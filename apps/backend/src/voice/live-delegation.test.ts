@@ -917,6 +917,27 @@ describe('Foundry Live adapter against the real Voice tool executor', () => {
       expect(await later(fx)).toMatchObject({ earlierStatus: 'stopped', outcomeUnknown: true });
     });
 
+    it.each([
+      ['every change was confirmed', { changeConfirmed: true, doNotRetry: true }, { earlierStatus: 'completed' }],
+      ['a change is unconfirmed', { uncertainEffect: true, doNotRetry: true }, { earlierStatus: 'failed', outcomeUnknown: true }],
+    ] as const)('says what became of a repeated request when the turn failed but %s', async (_case, output, became) => {
+      const fx = harness({
+        executor: {
+          execute: run => {
+            run.dispatched();
+            return Promise.resolve({ kind: 'output', identity: voiceToolIdentity(run.request),
+              output: { ok: false, outcome: 'failed', ...output }, visualAnswer: false });
+          },
+        },
+      });
+      ask(fx, 'call_a');
+      await fx.adapter.idle();
+
+      const answer = await later(fx);
+      expect(answer).toMatchObject({ status: 'already_executed', doNotRetry: true, ...became });
+      expect('outcomeUnknown' in answer).toBe('outcomeUnknown' in became);
+    });
+
     it('does not call a successful run failed because a resumed response was refused after it', async () => {
       const fx = harness({
         executor: {

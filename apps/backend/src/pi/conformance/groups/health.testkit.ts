@@ -205,7 +205,7 @@ export const healthGroupWith = (healthTextModel?: HealthData['healthTextModel'])
         expect(result).toMatchObject({ replayed: false, entry: { exerciseName: 'Bench press', weightKg: 82.5, reps: 5, sets: 1, vault: 'synced' } });
       }),
       { label: 'the same message again returns the first lift', arguments: { operation: 'create', values: { exerciseName: 'Bench press', weightKg: 99, reps: 1 } }, sameMessageAsPrevious: true,
-        check: (result) => expect(result).toMatchObject({ replayed: true, entry: { exerciseName: 'Bench press', weightKg: 82.5, reps: 5 } }) },
+        check: (result) => { expect(result).toMatchObject({ replayed: true, entry: { exerciseName: 'Bench press', weightKg: 82.5, reps: 5 } }); expect(result).not.toHaveProperty('changed'); } },
       query('log a lift inside a session', { operation: 'create', entryIndex: 1, values: { exerciseName: 'Incline press', weightKg: 60, reps: 8, sets: 3, workoutId: seededIds.chestSession } }, (result) => expect(result.entry).toMatchObject({ workoutId: seededIds.chestSession })),
       query('edit a lift', { operation: 'update', id: seededIds.lateralRaise, values: { weightKg: 12.5, reps: 12 } }, (result) => expect(result.entry).toMatchObject({ id: seededIds.lateralRaise, weightKg: 12.5, revision: 2 })),
       query('delete a lift', { operation: 'delete', id: seededIds.cableCurl }, (result) => expect(result.entry.deletedAt).not.toBeNull()),

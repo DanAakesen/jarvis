@@ -8,6 +8,7 @@ import { foodRecordRevision } from '../nutrition/review.js';
 import { resolveHealthOwner } from '../owner.js';
 import { favoriteFingerprint, projectHealthRecord, projectNutritionRecord } from '../records.js';
 import { activeHealthSession as activeFoodSession } from './context.js';
+import { savedFoodReadout } from './health-readouts.js';
 import { foodMessageIdentity, foodSourceMessage } from './food.js';
 
 export type InternalSavedNutrition = (request: FastifyRequest) => Pick<NutritionStore,
@@ -59,6 +60,7 @@ export function healthSavedFoodTool(nutrition: InternalSavedNutrition, now: () =
     wakeRefusal: (input) => (input?.operation === 'lookup_saved' || input?.operation === 'read_preferences'
       ? undefined
       : 'Saved foods and meal plans can only be changed when Dan asks directly in Chat. Nothing was changed.'),
+    readout: savedFoodReadout,
     execute: async (raw, request, signal) => {
       signal = AbortSignal.any([signal, AbortSignal.timeout(180_000)]);
       const operationSignal = signal;

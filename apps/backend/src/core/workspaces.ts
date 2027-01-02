@@ -215,7 +215,8 @@ function workspaceItemTools(
               ? { title: (input.title as string).trim() }
               : { pinned: input.action === 'pin' };
             const item = await store.update(ownerId, id, patch, signal);
-            return { id: item.id, title: item.title, kind: item.kind, pinned: item.pinned, action: input.action, untrusted: true };
+            return { id: item.id, title: item.title, kind: item.kind, pinned: item.pinned, action: input.action, changed: true,
+              untrusted: true };
           }
           const service = request.server.ownerInteractions;
           if (!service) throw new ToolRefusal('Dan’s Now approval service is unavailable; the Workspaces item was not deleted.');
@@ -237,7 +238,7 @@ function workspaceItemTools(
               },
               operationSignal,
             );
-            return { id: item.id, title: item.title, kind: item.kind, deleted: true, untrusted: true };
+            return { id: item.id, title: item.title, kind: item.kind, deleted: true, changed: true, untrusted: true };
           } finally {
             pendingDeletions.delete(id);
           }

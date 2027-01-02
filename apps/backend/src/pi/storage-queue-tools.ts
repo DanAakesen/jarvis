@@ -73,7 +73,7 @@ export function createStorageQueueTools(client: StorageQueueService): JarvisTool
       const name = asQueueName(args.queue);
       try {
         const result = await client.getQueueClient(name).sendMessage(args.message, { abortSignal: signal });
-        return { queued: true, messageId: result.messageId };
+        return { queued: true, messageId: result.messageId, changed: true };
       } catch { throw safeFailure(signal, true); }
     },
   };

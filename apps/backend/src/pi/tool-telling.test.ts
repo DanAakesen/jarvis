@@ -1,6 +1,9 @@
 import { recoveryCopy } from '@jarvis/contracts';
 import { describe, expect, it } from 'vitest';
 import { failureWords, recoveryWords, toldBy, unresolvedReceipt, type CallFacts } from './tool-telling.js';
+import { observedWriteOutcome } from './mcp.js';
+import { actionLabel } from './action-labels.js';
+import { renewCredentialTool } from '../core/credential-tools.js';
 import { readoutProblems, recoveryProblems } from './conformance/callable.testkit.js';
 import {
   calendarPhoneRefusedNote, calendarPhoneShownNote, calendarPhoneUncertainNote, visualAttachedNote, withoutRouteNotes,
@@ -336,6 +339,59 @@ describe('what Dan hears when the model wrote no answer', () => {
   });
 });
 
+describe('naming each write when no reply was written', () => {
+  const write = (name: string, args: Record<string, unknown>, over: Partial<Receipt>) =>
+    receipt({ action: true, label: actionLabel(name, args), ...over });
+  const lift = (exerciseName: string, over: Partial<Receipt>) => write('gym_lifts', { operation: 'create', values: { exerciseName } }, over);
+  const queue = (over: Partial<Receipt>) => write('azure_storage_queue_send', { queue: 'events', message: 'PRIVATE BODY' }, over);
+  const saved = { answer: recoveryCopy.done.en, changed: true };
+  const unknown = { failed: true, unresolved: {} };
+  const failed = { failed: true };
+
+  it('never gives two different results the same words, in either language', () => {
+    const outcomes = [saved, unknown, failed];
+    for (const language of ['en', 'da'] as const) {
+      const said = outcomes.flatMap(first => outcomes.map(second =>
+        evidence([lift('Bench press', first), queue(second)], { language, effects: true }).words));
+      expect(new Set(said).size).toBe(said.length);
+      for (const words of said) expect(words).not.toContain('PRIVATE');
+    }
+  });
+
+  it('numbers writes that share a name, and keeps each outcome on its own number', () => {
+    const name = 'Lift log (Bench press)';
+    expect(evidence([lift('Bench press', saved), lift('Bench press', unknown), lift('Bench press', failed)]).words).toBe(
+      `${name} 1: ${recoveryCopy.done.en} ${recoveryCopy.replyNotWritten.en} ${name} 3: ${recoveryCopy.generic.en} ${name} 2: ${recoveryCopy.unsure.en}`);
+    expect(evidence([lift('Bench press', saved), lift('Squat', saved)]).words)
+      .toBe(`${name}: ${recoveryCopy.done.en} Lift log (Squat): ${recoveryCopy.done.en} ${recoveryCopy.replyNotWritten.en}`);
+  });
+
+  it('names a partial read\'s neighbours, a failed lookup and an unnamed unknown step apart from the writes', () => {
+    const read = receipt({ answer: 'I found 2 things. Some of it could not be read, so this may be incomplete.', area: 'notes' });
+    const words = evidence([read, write('azure_storage_queue_send', { queue: 'events' }, { ...saved, area: 'storage' }), receipt(failed),
+      receipt({ action: true, ...failed })], { unverified: true, effects: true }).words;
+    expect(words).toBe(`Queue message (events): ${recoveryCopy.done.en} ${read.answer} ${recoveryCopy.replyNotWritten.en} `
+      + `Lookup: ${recoveryCopy.generic.en} Other steps: ${recoveryCopy.generic.en} Other steps: ${recoveryCopy.unsure.en}`);
+  });
+
+  it('keeps a single write\'s own sentence, and its English intent when one write is unresolved', () => {
+    const own = 'Saved lift: Bench press, 80 kg, 5 reps, 1 set.';
+    expect(evidence([lift('Bench press', { answer: own, changed: true })]).words).toBe(`${own} ${recoveryCopy.replyNotWritten.en}`);
+    const intent = { failed: true, unresolved: { intent: 'send the email' } };
+    expect(evidence([write('mail_send', { subject: 'Invoice' }, intent)]).words).toBe("I tried to send the email, but I couldn't confirm it went through.");
+    expect(evidence([write('mail_send', { subject: 'Invoice' }, intent)], { language: 'da' }).words)
+      .toBe(`Afsendelse af mail (Invoice): ${recoveryCopy.unsure.da}`);
+  });
+
+  it('builds a name from fixed words and short name fields only', () => {
+    expect(actionLabel('vault_write', { path: 'Private/Notes.md', content: 'SECRET' })).toEqual({ en: 'Note save', da: 'Gemning af note' });
+    expect(actionLabel('calendar_create_event', { subject: `Dentist <b>\n${'x'.repeat(80)}` })!.en).toMatch(/^New calendar event \(Dentist b x+…\)$/u);
+    expect(actionLabel('create_issue', { title: 'See https://example.com/leak', body: 'SECRET' })!.en).toBe('GitHub issue');
+    expect(actionLabel('calendar_create_event', { subject: 'password: hunter2' })!.en).toBe('New calendar event');
+    expect(actionLabel('brand_new_tool', {})).toBeUndefined();
+  });
+});
+
 describe('the registry-wide guard on what Dan is told', () => {
   it('passes a tool nobody registered a rule for, whatever it did, and catches a leak or a failure told as done', () => {
     const tool = 'brand_new_tool';
@@ -347,6 +403,28 @@ describe('the registry-wide guard on what Dan is told', () => {
     expect(recoveryProblems(tool, 'error', true, [receipt({ answer: 'Found 2 things.' })])).not.toEqual([]);
     expect(recoveryProblems(tool, 'ok', true, [receipt()])).toEqual([]);
     expect(recoveryProblems(tool, 'ok', true, [receipt({ failed: true })])).not.toEqual([]);
+  });
+
+  it('counts a screen command only when a client acknowledged that command, and a renewal only by its own outcome', async () => {
+    const observed = (result: unknown, name = 'workspace_command') =>
+      observedWriteOutcome({ name }, 'unclassified', 'ok', { commandId: 'nav-1', operation: 'navigate' }, result, false);
+    expect(observed({ applied: true, commandId: 'nav-1' })).toMatchObject({ changed: true });
+    // A suppressed redraw of a window already shown: nothing was sent, so nothing changed and nothing is in doubt.
+    const reused = observed({ applied: true, reusedViewId: 'google-1' });
+    expect(reused).toMatchObject({ changed: false });
+    expect(reused).not.toHaveProperty('outcomeUnknown');
+    expect(observed({ applied: true, commandId: 'another' })).toMatchObject({ changed: false });
+    expect(observed({ applied: true, commandId: 'nav-1' }, 'brand_new_tool')).toMatchObject({ changed: false, outcomeUnknown: true });
+    for (const [outcome, expected] of [
+      ['renewed', { changed: true }], ['fresh', { changed: false }], ['failed', { changed: false }], ['uncertain', { outcomeUnknown: true }],
+    ] as const) {
+      const request = { server: {
+        credentialStatusStore: { list: async () => [{ name: 'codex-login' }] }, renewCodexCredential: async () => outcome,
+        ownerInteractions: { runRequested: (_kind: string, _summary: string, run: () => Promise<unknown>) => run() },
+      } };
+      const result = await renewCredentialTool.execute({ name: 'codex-login' }, request as never, new AbortController().signal);
+      expect(observedWriteOutcome(renewCredentialTool, 'action', 'ok', {}, result, false), outcome).toMatchObject(expected);
+    }
   });
 
   it('catches a readout that repeats a free-text field of the result, and passes one that only counts or names', () => {

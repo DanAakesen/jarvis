@@ -1,7 +1,7 @@
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { afterAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { recoveryCopy } from '@jarvis/contracts';
 import { MAX_CATALOGUE_BYTES, MAX_TOOL_DESCRIPTION_CHARACTERS, effectOf, isCurrentAssistantTool, isSituationActivationTool, isWakeTool, type RegisteredTool } from '../core/tool-registry.js';
 import { readOnlyTools, writingTools } from '../core/tool-effects.js';
@@ -9,7 +9,7 @@ import { isBrainOnlyTool } from './brain/policy.js';
 import { shapeSchema } from './mcp.js';
 import { allGroups, buildConformanceWorld } from './conformance/world.testkit.js';
 import { coreGroup } from './conformance/groups/core.testkit.js';
-import { conformanceUiNavSessionId } from './conformance/groups/core-stubs.testkit.js';
+import { conformanceUiNavSessionId, seededJobIds } from './conformance/groups/core-stubs.testkit.js';
 import { hours } from './conformance/groups/notes-cases.testkit.js';
 import { notesGroup } from './conformance/groups/notes.testkit.js';
 import { piClock } from './conformance/groups/pi-situation.testkit.js';
@@ -18,6 +18,7 @@ import { descriptionViolations, harnessManagedNames, nameViolations, schemaViola
 import type { ConformanceTurn } from './conformance/mcp-client.testkit.js';
 import { executeCase, exerciseTool, openTurn, testTimeoutMs, turnKindFor, type CallableStatus } from './conformance/callable.testkit.js';
 import { recoveryWords, unresolvedReceipt } from './tool-telling.js';
+import { actionLabel } from './action-labels.js';
 import type { ConformanceGroup } from './conformance/types.testkit.js';
 import { largestSchemas, renderReport, renderTextTable, summarize, type ToolRow } from './conformance/report.testkit.js';
 
@@ -112,6 +113,17 @@ describe('composition', () => {
     const groupsDir = resolve(import.meta.dirname, 'conformance/groups');
     const kit = readdirSync(groupsDir).filter((file) => file.startsWith('pi')).map((file) => readFileSync(resolve(groupsDir, file), 'utf8')).join('\n');
     expect(factories.filter((factory) => !kit.includes(factory)), 'tool factories the pi conformance group does not compose').toEqual([]);
+  });
+
+  it('names every write a chat tool can make, so one outcome is never told as another', () => {
+    const unnamed = tools.filter(tool => isCurrentAssistantTool(tool.name) && tool.presentationOnly !== true).flatMap((tool) => {
+      const { defaultEffect, operation } = tool.execution ?? {};
+      const operations = Object.entries(operation?.effects ?? {}).flatMap(([key, effect]) =>
+        effect === 'action' && key !== '*' ? [{ [operation!.field]: key }] : []);
+      const writes = defaultEffect === 'action' ? [{}, ...operations] : operations;
+      return writes.filter(args => !actionLabel(tool.name, args)).map(args => `${tool.name} ${JSON.stringify(args)}`);
+    });
+    expect(unnamed).toEqual([]);
   });
 
   it('keeps every tool of every module in the registry, each with exactly one visibility (at least 130 reach chat and voice)', () => {
@@ -273,9 +285,15 @@ describe('daily reads and writes through the existing MCP door', () => {
       ['Maps', 'apple_maps', { query: 'station', nearby: 'category', mode: 'walking' }, 'find the nearest station', 'answer'],
       ['a Factory project list', 'list_projects', {}, 'which projects do I have', 'answer'],
       ['a Factory release list', 'list_releases', { projectId: '1' }, 'what releases does jarvis have', 'answer'],
+      ['one Factory release', 'get_release', { releaseId: '11' }, 'is release eleven deployed', 'answer'],
+      ['background jobs', 'list_jobs', {}, 'how are the background jobs going', 'answer'],
+      ['one background job', 'get_job', { jobId: seededJobIds.done }, 'how did the keynote job go', 'answer'],
+      ['system health', 'get_system_health', {}, 'is everything working', 'answer'],
+      ['a saved food', 'health_saved_food', { operation: 'lookup_saved', name: 'Protein shake' }, 'what is in my protein shake', 'answer'],
+      ['a forecast read', 'weather', { location: 'Aarhus', days: 2, report: false }, 'what is the weather in Aarhus', 'answer'],
       ['Factory work in progress', 'get_work_status', { project: 'Jarvis', issueNumber: 701 }, 'what is the status of the Jarvis work', 'answer'],
       ['Factory work delivered', 'get_work_status', { project: 'Jarvis', issueNumber: 690 }, 'is the Jarvis work delivered', 'answer'],
-      ['a read no tool has declared words for', 'get_release', { releaseId: '11' }, 'is release eleven deployed', 'silent'],
+      ['a read no tool has declared words for', 'get_status_summary', {}, 'give me a status summary', 'silent'],
     ];
 
     it.each(reads)('%s is told as a finished read and never as a failure, in both languages', async (_name, tool, args, text, told) => {
@@ -383,6 +401,40 @@ describe('daily reads and writes through the existing MCP door', () => {
           expect(mixed).toMatchObject({ readSucceeded: true, told: true, answered: false });
           expect(mixed.words).toBe(`${said} ${recoveryCopy.generic[language]}`);
         }
+      } finally { turn.close(); }
+    });
+  });
+
+  describe('a verified write that left no model words, through the real handlers', () => {
+    let writes: Awaited<ReturnType<typeof buildConformanceWorld>>;
+    let messageId = 9600;
+    beforeAll(async () => { writes = await buildConformanceWorld(); }, testTimeoutMs);
+    afterAll(async () => { await writes.close(); });
+    const done = recoveryCopy.done.en;
+
+    it.each([
+      ['a logged lift', 'gym_lifts', { operation: 'create', values: { exerciseName: 'Bench press', weightKg: 82.5, reps: 5 } }, 'log a bench press', 'Saved lift: Bench press, 82.5 kg, 5 reps, 1 set.'],
+      ['a logged training session', 'gym_sessions', { operation: 'create', values: { sessionType: 'cardio', durationMinutes: 45 } }, 'log a run', done],
+      ['a cancelled job', 'cancel_job', { query: 'Cheap flights' }, 'stop the flight search', 'Cancelled Cheap flights to Lisbon.'],
+      ['a renewed login', 'renew_credential', { name: 'codex-login' }, 'renew the Codex login', 'Jarvis Codex login renewed.'],
+      ['a chat model change', 'set_jarvis_model', { model: 'gpt-6-luna' }, 'switch the chat model', done],
+      ['a stopped watch', 'stop_watching_for', { source: 'camera' }, 'stop watching the camera', done],
+      ['a pinned Workspaces item', 'workspaces_manage', { action: 'pin', query: 'Workspaces scratch' }, 'pin that page', done],
+      ['a queued message', 'azure_storage_queue_send', { queue: 'events', message: 'status' }, 'send status to the events queue', done],
+      ['a page the app opened', 'workspace_command', { commandId: 'nav-home', operation: 'navigate', page: 'home' }, 'open home', done],
+    ])('%s is confirmed once and never told as unconfirmed', async (_name, tool, args, text, confirmed) => {
+      messageId += 1;
+      writes.context.ownerMessage.id = String(messageId);
+      writes.context.ownerMessage.text = text;
+      const turn = writes.client.openTurn();
+      try {
+        await writes.client.find(turn, tool);
+        const call = await writes.client.call(turn, tool, args);
+        expect(call.outcome, call.raw).toBe('ok');
+        expect(turn.grant.receipts).toEqual([expect.objectContaining({ changed: true })]);
+        const told = recoveryWords({ receipts: turn.grant.receipts, language: 'en', unverified: false, effects: true });
+        expect(told.words).toContain(confirmed);
+        expect(told.words).not.toContain(recoveryCopy.unsure.en);
       } finally { turn.close(); }
     });
   });

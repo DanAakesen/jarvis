@@ -120,7 +120,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `get_release` | factory | chat and voice | unclassified | ok | "what is the deployment status" (en, #2) | ok | 41 |  |
 | `get_settings` | core | chat and voice | unclassified | ok | "gå til indstillinger" (da, #3) | ok (6 calls) | 60 |  |
 | `get_status_summary` | core | chat and voice | unclassified | ok | "is everything working" (en, #2) | ok | 16 |  |
-| `get_system_health` | core | chat and voice | unclassified | ok | "is everything working" (en, #3) | ok | 35 |  |
+| `get_system_health` | core | chat and voice | read | ok | "is everything working" (en, #3) | ok | 35 |  |
 | `get_task` | factory | chat and voice | read | ok | "how is the worker doing on task 5" (en, #3) | ok (2 calls) | 69 |  |
 | `get_usage` | core | chat and voice | unclassified | ok | "how much have I spent on you this month" (en, #1) | ok (7 calls) | 45 |  |
 | `get_work_status` | factory | chat and voice | unclassified | ok | "what is the status of my work" (en, #1) | ok (4 calls) | 118 |  |

@@ -15,6 +15,7 @@ import { forecastWorkspaceView } from './workspace-charts.js';
 import { readingSummary } from './chart-document.js';
 import { markPartialVisual, markTurnVisual, nativeResultTurn, visualAnswerRule, wantsVisualPresentation } from './native-results.js';
 import { offlineWeatherPlace } from './weather-places.js';
+import { weatherReadout } from './weather-readout.js';
 
 const requestTimeoutMs = 8_000;
 /** One try may use at most this much of the overall budget, so a stalled connection leaves room for a second try. */
@@ -720,6 +721,7 @@ export function createWeatherModule(
     sensitive: true,
     // The report form saves and shows the forecast; it writes nothing else.
     presentationOnly: input => input.report !== false,
+    readout: weatherReadout,
     async execute(input: unknown, request: FastifyRequest, signal: AbortSignal) {
       if (!validInput(input)) throw new ToolRefusal('Provide a place name, a forecast length from 1 to 7 days (up to 62 with startDate and without hourly), and optional hourly and report flags; present "visual" needs report false.');
       signal.throwIfAborted();

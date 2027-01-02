@@ -1,5 +1,5 @@
 /** What Dan is told from a finished food, workout or target read when the model wrote no answer. See `JarvisTool.readout`. */
-import { listReadout, spokenDay, type ReadoutLanguage } from '../../core/list-readout.js';
+import { listReadout, readoutText, spokenDay, type ReadoutLanguage } from '../../core/list-readout.js';
 import type { JarvisTool } from '../../core/tool-registry.js';
 import { appleName } from '../progress/model.js';
 
@@ -118,6 +118,18 @@ function trainingTargetsReadout(result: unknown, language: ReadoutLanguage): str
     [targets.dailySteps, v => da ? `${v} skridt om dagen` : `${v} steps a day`, da ? 'skridt' : 'steps'],
   ]);
 }
+
+/** One saved food looked up by its exact name or alias. A value not saved is said as unknown, and an estimate is marked. */
+export const savedFoodReadout: Readout = (result, _input, language = 'en') => {
+  if (!isRecord(result)) return undefined;
+  const da = language === 'da';
+  if (result.status === 'empty') return da ? 'Jeg fandt ingen gemt mad med det navn.' : 'I found no saved food by that name.';
+  const row = result.status === 'available' && isRecord(result.record) ? result.record : undefined;
+  const name = readoutText(row?.favorite_name ?? row?.plan_name ?? row?.meal_name);
+  if (!row || !name) return undefined;
+  const estimate = row.confidence === 'estimate' ? (da ? ' (estimat)' : ' (estimate)') : '';
+  return `${da ? 'Gemt mad' : 'Saved food'} ${name}: ${nutrients(row, language).join(', ')}${estimate}.`;
+};
 
 export const nutritionTargetsReadout: Readout = (result, input, language = 'en') => {
   const targets = isRecord(result) && isRecord(result.targets) ? result.targets : undefined;

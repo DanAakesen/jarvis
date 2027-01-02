@@ -134,6 +134,10 @@ function operationKey(owner: string, source: ConversationMessage, kind: Kind, in
   return `${digest.slice(0, 8)}-${digest.slice(8, 12)}-4${digest.slice(13, 16)}-8${digest.slice(17, 20)}-${digest.slice(20, 32)}`;
 }
 
+// A replay returns the stored entry and writes nothing, so it keeps only its own `replayed` flag.
+const saved = <T extends object>(result: T): T | (T & { changed: true }) =>
+  'replayed' in result && result.replayed === true ? result : { ...result, changed: true };
+
 const text = (maxLength: number) => ({ type: 'string', minLength: 1, maxLength });
 const nullableText = (maxLength: number) => ({ type: ['string', 'null'], maxLength });
 const liftFields = {
@@ -214,29 +218,29 @@ function gymTool(kind: Kind, access: GymAccess): JarvisTool {
         if (kind === 'lifts') {
           const checked = parseLiftCreate({ ...input.values, idempotencyKey }, () => source.at.getTime());
           if (!checked.ok) throw new ToolRefusal(checked.reason);
-          return access.lifts(request).create(checked.value, signal);
+          return saved(await access.lifts(request).create(checked.value, signal));
         }
         const checked = parseWorkoutCreate({ ...input.values, idempotencyKey }, () => source.at.getTime());
         if (!checked.ok) throw new ToolRefusal(checked.reason);
-        return access.workouts(request).create(checked.value, signal);
+        return saved(await access.workouts(request).create(checked.value, signal));
       }
       if (input.operation === 'delete') {
         const entry = await (kind === 'lifts' ? access.lifts(request) : access.workouts(request)).delete(input.id, signal);
         if (!entry) throw new ToolRefusal('The gym entry was not found. Refresh history before choosing another entry.');
-        return { entry };
+        return saved({ entry });
       }
       if (kind === 'lifts') {
         const checked = parseLiftPatch(input.values);
         if (!checked.ok) throw new ToolRefusal(checked.reason);
         const entry = await access.lifts(request).update(input.id, checked.patch, signal);
         if (!entry) throw new ToolRefusal('The max lift was not found. Refresh history before choosing another entry.');
-        return { entry };
+        return saved({ entry });
       }
       const checked = parseWorkoutPatch(input.values);
       if (!checked.ok) throw new ToolRefusal(checked.reason);
       const entry = await access.workouts(request).update(input.id, checked.patch, signal);
       if (!entry) throw new ToolRefusal('The workout was not found. Refresh history before choosing another entry.');
-      return { entry };
+      return saved({ entry });
     },
   };
 }

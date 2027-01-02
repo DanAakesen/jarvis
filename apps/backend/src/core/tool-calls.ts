@@ -353,7 +353,7 @@ export function confirmToolCall(
         })) {
       return confirmation;
     }
-    if ((tool.startsWith('memory_') || tool.startsWith('vault_') || tool === 'renew_credential' ||
+    if ((tool.startsWith('memory_') || tool.startsWith('vault_') || tool === 'renew_credential' || tool === 'cancel_job' ||
       tool === 'proactive_preferences' || tool === 'proactive_item_feedback') && typeof confirmation === 'string' &&
         confirmation.length > 0 && confirmation.length <= 300 &&
         !Array.from(confirmation).some((character) => {

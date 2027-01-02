@@ -26,6 +26,7 @@ import {
   type PiTurnRegistry, type PiTurnWriteOutcome,
 } from './turns.js';
 import type { PiSituationService } from './situation.js';
+import { actionLabel, type ActionLabel } from './action-labels.js';
 import { withWakeReadEvidence } from './brain/read-evidence.js';
 import type { SourceId } from '../proactive/types.js';
 import { jobFor, reconcileJob, type WakeJob } from './brain/job.js';
@@ -191,6 +192,10 @@ function classifyWriteOutcome(
   }
   if (!isRecord(result)) return { changed: false, outcomeUnknown: false };
   if (hasNoChangeFlag(result) || result.commit === null) return { changed: false, outcomeUnknown: false };
+  // A screen command echoes its id only after a client acknowledged it. A suppressed redraw of a window already shown sends nothing.
+  if (tool.name === 'workspace_command' && result.applied === true) {
+    return { changed: typeof args.commandId === 'string' && result.commandId === args.commandId, outcomeUnknown: false };
+  }
   if (
     result.approvalRequired === true || result.requiresApproval === true ||
     result.pendingApproval === true || result.awaitingApproval === true
@@ -458,9 +463,11 @@ function supersedeAttempts(grant: PiTurnGrant, done: VisualAttempt & { readonly 
 const nextRef = (grant: PiTurnGrant) => `r${grant.receipts.length + grant.unreceipted.length + 1}`;
 
 /** A typed Chat call that left no receipt: recorded so that no visual passes it over unnamed. */
-function noteUnreceipted(grant: PiTurnGrant, entry: { readonly failed?: true; readonly gap?: string; readonly ref?: string },
+function noteUnreceipted(grant: PiTurnGrant,
+  entry: { readonly failed?: true; readonly gap?: string; readonly ref?: string; readonly label?: ActionLabel },
   attempt?: VisualAttempt & { readonly refused: boolean }): void {
-  if (channelOf(grant) !== 'chat') return;
+  // A failed write is told in Voice as well as in Chat.
+  if (channelOf(grant) !== 'chat' && !entry.label) return;
   const receipt = { confirmation: '', action: false, ...entry };
   grant.unreceipted.push(receipt);
   if (attempt) failedAttempts.set(receipt, attempt);
@@ -539,7 +546,7 @@ const metaKeysOf = (meta: unknown): string[] =>
  * This is recognition of a replay, not a gate: nothing is refused.
  */
 async function runAction(
-  grant: PiTurnGrant, door: Door, run: () => Promise<PiToolAnswer>,
+  grant: PiTurnGrant, door: Door, run: () => Promise<PiToolAnswer>, label?: ActionLabel,
 ): Promise<{ readonly answer: PiToolAnswer; readonly duplicate: boolean; readonly repeat: boolean }> {
   const { asked, identity } = door;
   const replayable = identity !== undefined && door.replayCheck === 'on';
@@ -556,7 +563,7 @@ async function runAction(
   const running = run();
   // The state is set before the answer settles, so a replay that waited on a run which failed finds it failed and runs the call itself.
   const record: PiActionRun = {
-    asked, identity, state: 'running',
+    asked, identity, state: 'running', ...(label ? { label } : {}),
     answer: running.then(
       (answer) => {
         record.state = answer.outcome === 'ok' ? 'ok' : answer.outcomeUnknown === true ? 'unknown' : 'failed';
@@ -861,6 +868,8 @@ export function createPiMcpRoutes(options: {
     const words = name.slice(bridge.prefix.length).replace(/([a-z])([A-Z])/gu, '$1 $2').replace(/[_-]+/gu, ' ').toLowerCase();
     const operation = /^[a-z]{2,16}(?: [a-z]{2,16}){0,5}$/u.test(words) ? `the "${words}" request` : 'the request';
     const reported = `${bridge.label} reported success for ${operation}.`;
+    const remoteName = operation === 'the request' ? bridge.label : `${bridge.label} "${words}"`;
+    const remoteLabel = !grant.brain && !grant.smoke && remoteEffect !== 'read' ? { en: remoteName, da: remoteName } : undefined;
     const remoteReceipt: ToolReceipt = {
       intent: () => `send ${operation} to ${bridge.label}`,
       changed: () => reported,
@@ -904,7 +913,7 @@ export function createPiMcpRoutes(options: {
         if (!unknown) {
           grant.remote.unverified -= 1;
           noteUnreceipted(grant, { failed: true });
-        } else if (!grant.brain && !grant.smoke) grant.receipts.push(unresolvedReceipt('', intentOf(remoteReceipt, args)));
+        } else if (!grant.brain && !grant.smoke) grant.receipts.push(unresolvedReceipt('', intentOf(remoteReceipt, args), remoteLabel));
         const errorResult = unknown
           ? { error: `${bridge.label} did not answer in time, so it may or may not have gone through. Check before trying again.`, outcomeUnknown: true }
           : { error: `${bridge.label} could not be reached. Nothing is confirmed as done.` };
@@ -940,6 +949,7 @@ export function createPiMcpRoutes(options: {
         grant.receipts.push({
           confirmation,
           action: true,
+          ...(remoteLabel ? { label: remoteLabel } : {}),
           ...toldBy({
             tool: name, readOnly: false, outcome: done.outcome, notDone: false, confirmation,
             changed: done.outcome === 'ok', outcomeUnknown: done.outcomeUnknown === true,
@@ -966,7 +976,7 @@ export function createPiMcpRoutes(options: {
       return await claimLost(grant, name) ?? alone(grant, grant.brain, name, door.asked, send);
     };
     const { answer, duplicate, repeat } = remoteEffect !== 'read'
-      ? await runAction(grant, door, run)
+      ? await runAction(grant, door, run, remoteLabel)
       : { answer: await run(), duplicate: false, repeat: false };
     return {
       reply: { ...(answer.isError ? { isError: true } : {}), content: [{ type: 'text', text: answer.text }] },
@@ -1207,6 +1217,14 @@ export function createPiMcpRoutes(options: {
       if (rehearsal && tool.name !== 'message_dan' && !quietRead) {
         return rehearsalStub(grant, tool.name, input.arguments, tool.receipt);
       }
+      // A tool that only presents for some arguments counts in typed Chat, where the visual lands in the reply itself.
+      const presents = typeof tool.presentationOnly === 'function'
+        ? channelOf(grant) === 'chat' && tool.presentationOnly(input.arguments)
+        : tool.presentationOnly === true;
+      // Names what this call does, for a reply the model cannot finish. A read and a presentation need no name.
+      const label = grant.brain || grant.smoke || presents ||
+        effect === 'read' || (tool.execution === undefined && readOnlyTools.has(tool.name))
+        ? undefined : actionLabel(tool.name, input.arguments);
       /** `mayHaveRun`: the route gave up after it could have started the tool, so an action is not reported as having done nothing. */
       const failed = (mayHaveRun: boolean, actionReceiptId?: string, refused = false): PiToolAnswer => {
         grant.results.push({ tool: tool.name, outcome: 'error' });
@@ -1214,9 +1232,9 @@ export function createPiMcpRoutes(options: {
         recordWriteOutcome(grant, observedWriteOutcome(tool, effect, 'error', input.arguments, undefined, unknown));
         // A route that gave up after it could have started a write says so in the one shared recovery, not in a line per tool.
         if (unknown && !grant.brain && !grant.smoke) {
-          grant.receipts.push(unresolvedReceipt('', tool.receipt ? intentOf(tool.receipt, input.arguments) : undefined));
+          grant.receipts.push(unresolvedReceipt('', tool.receipt ? intentOf(tool.receipt, input.arguments) : undefined, label));
         } else if (!unknown) {
-          noteUnreceipted(grant, { failed: true }, {
+          noteUnreceipted(grant, { failed: true, ...(label ? { label } : {}) }, {
             tool: tool.name, args: input.arguments, composes: tool.composesVisual === true, refused, shows,
           });
         }
@@ -1324,10 +1342,6 @@ export function createPiMcpRoutes(options: {
           const outcomeUnknown = outcome === 'error' && typeof parsed.result === 'object' && parsed.result !== null &&
             (parsed.result as { outcomeUnknown?: unknown }).outcomeUnknown === true;
           grant.results.push({ tool: tool.name, outcome });
-          // A tool that only presents for some arguments counts in typed Chat, where the visual lands in the reply itself.
-          const presents = typeof tool.presentationOnly === 'function'
-            ? channelOf(grant) === 'chat' && tool.presentationOnly(input.arguments)
-            : tool.presentationOnly === true;
           // Set by the route only for a visual the owner can see; see core/index.ts.
           const attached = parsed.visual === true || partialVisual !== undefined;
           const shown = outcome === 'ok' && presents && attached;
@@ -1412,6 +1426,7 @@ export function createPiMcpRoutes(options: {
                 ...(resultRef ? { ref: resultRef } : {}),
                 ...(chat && attached && shows ? { shows } : {}),
                 ...(presents ? { presentationOnly: true as const } : {}),
+                ...(label ? { label } : {}),
               };
               grant.receipts.push(receipt);
               if (chat) {
@@ -1450,7 +1465,7 @@ export function createPiMcpRoutes(options: {
       const interactiveGoogle = !grant.brain && !grant.smoke &&
         (tool.name === 'mail_send' || tool.name === 'calendar_create_event' || tool.name === 'calendar_create_events');
       const { answer, duplicate, repeat } = await (effect === 'action'
-        ? runAction(grant, door, interactiveGoogle ? () => googleWriteTurn.run(grant, run) : run)
+        ? runAction(grant, door, interactiveGoogle ? () => googleWriteTurn.run(grant, run) : run, label)
         : run().then(answer => ({ answer, duplicate: false, repeat: false }))).finally(() => lookup?.finished());
       if (rehearsal) {
         const note = answer.outcome === 'ok' ? undefined : rehearsalNote(answer.text);
