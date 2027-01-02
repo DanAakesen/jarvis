@@ -852,6 +852,36 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
       expectParity(rows);
     }, 90_000);
 
+    it('S31 a short reply keeps the open question behind a later update in Chat and Voice', async () => {
+      const question = 'Two calendar entries overlap. Should I remove them?';
+      const update = 'Unrelated news update.';
+      const questionId = 'aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa';
+      const evidence = ['one', 'two'].map(id => ({
+        source: 'calendar', ref: `calendar:${id}`, identity: `calendar-event:${id}`, label: `Entry ${id}`,
+        observedAt: null, verifiedAt: '2026-11-21T21:00:02Z',
+      }));
+      const { rows, chatWorld, voiceWorld } = await runBoth({
+        title: 'S31 Open question behind a later update',
+        ...sequence(['Yes remove them.']),
+        setup: async world => {
+          const asked = await world.deliverProactive(question, { evidence, followUpIds: [] });
+          await world.deliverProactive(update);
+          world.store.notificationQuestions = async () => [{ id: questionId, sessionId: asked.sessionId, messageId: asked.id,
+            summary: question, options: [], expiresAt: '2026-11-22T22:00:00.000Z' }];
+        },
+        background: text => text === question || text === update,
+        script: [{ steps: [{ say: 'I will check both entries.' }] }],
+      });
+      for (const world of [chatWorld, voiceWorld]) {
+        const turn = world.foundry.requests.find(request => request.kind === 'turn')!;
+        const line = turn.text!.split('\n').find(part => part.startsWith('{"outgoingProactiveMessage"'))!;
+        const context = JSON.parse(line);
+        expect(context.outgoingProactiveMessage).toMatchObject({ text: update });
+        expect(context.openProactiveQuestions).toEqual([expect.objectContaining({ questionId, text: question, evidence })]);
+      }
+      expectParity(rows);
+    }, 90_000);
+
     it('S14 a replayed stream or a duplicated delivery stores nothing twice, and a reconnect keeps one conversation', async () => {
       const side = { chat: { equal: false, unchanged: false }, voice: { unchanged: false } };
       const { rows, chatWorld, voiceWorld } = await runBoth({

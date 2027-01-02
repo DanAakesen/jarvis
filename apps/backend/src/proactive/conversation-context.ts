@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import type { ConversationStore, NotificationQuestion } from '../core/conversation-store.js';
 import type { ProactiveItemsStore } from './store.js';
 import type { Item } from './types.js';
 import type { PiProactiveMessageContext, PiStore } from '../pi/store.js';
@@ -39,6 +40,7 @@ export interface ProactiveConversationContext {
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/iu;
 const lifetimeMs = 24 * 60 * 60_000;
 const recentDeliveryScanLimit = 6;
+const openQuestionLimit = 5;
 
 export function findingMaterial(item: Pick<Item, 'title' | 'body' | 'dueAt' | 'urgency'>): string {
   return createHash('sha256').update(JSON.stringify([item.title, item.body, item.dueAt, item.urgency])).digest('hex');
@@ -68,6 +70,8 @@ export function createProactiveConversationContext(
   selections: ConversationSelectionStore,
   deliveries?: Pick<PiStore, 'latestProactiveMessage'> & Partial<Pick<PiStore, 'recentProactiveMessages'>>,
   now: () => Date = () => new Date(),
+  // The store that decides which questions a notification reply may still answer.
+  questions?: Pick<ConversationStore, 'notificationQuestions'>,
 ): ProactiveConversationContext {
   const listeners = new Set<() => Promise<void>>();
   const owned = (owner: string) => owner.toLowerCase() === ownerObjectId.toLowerCase();
@@ -143,6 +147,9 @@ export function createProactiveConversationContext(
       const age = selection ? at.getTime() - selection.selectedAt.getTime() : Infinity;
       const active = selection && age >= 0 && age < lifetimeMs ? selection : undefined;
       const listed = question ? [] : readDeliveries().catch(() => [] as readonly PiProactiveMessageContext[]);
+      // Dan's ordinary reply names no question, so open ones stay in view however many updates followed them.
+      const readQuestions = async () => await questions?.notificationQuestions?.(owner) ?? [];
+      const asked = question ? [] : readQuestions().catch(() => [] as NotificationQuestion[]);
       let selected: SelectedDelivery | undefined;
       let opened: Record<string, unknown> | undefined;
       let unavailable: Record<string, unknown> | undefined;
@@ -170,7 +177,7 @@ export function createProactiveConversationContext(
         return Number.isFinite(age) && age < lifetimeMs;
       });
       // The delivery list carries no action receipts; the validated lookup adds them and their source events.
-      const lookup = (delivery: PiProactiveMessageContext) =>
+      const lookup = (delivery: Pick<PiProactiveMessageContext, 'messageId' | 'sessionId'>) =>
         exact({ messageId: delivery.messageId, sessionId: delivery.sessionId }).catch(() => undefined);
       // A selected message, or a finding that changed, is joined only by the newest delivery sent after that message
       // (after the open when it cannot be read), so a newer action stays referable. It never replaces the selection.
@@ -191,27 +198,49 @@ export function createProactiveConversationContext(
         : undefined;
       const serialize = async (delivery: PiProactiveMessageContext) =>
         serializeOutgoingMessage(opened ? (await lookup(delivery))?.delivery ?? delivery : delivery);
-      let outgoing = latestDelivery ? await serialize(latestDelivery) : undefined;
-      let earlierPending = earlierPendingDelivery ? await serialize(earlierPendingDelivery) : undefined;
-      if (!opened && !outgoing && !unavailable) return undefined;
+      const open = await asked;
+      const identified = (message: Record<string, unknown>) => {
+        const question = open.find(item => item.messageId === message.messageId);
+        return question ? { ...message, questionId: question.id } : message;
+      };
+      let outgoing = latestDelivery ? identified(await serialize(latestDelivery)) : undefined;
+      let earlierPending = earlierPendingDelivery ? identified(await serialize(earlierPendingDelivery)) : undefined;
+      if (newer) newer = identified(newer);
       const compose = (extra: Record<string, unknown>) => JSON.stringify({
         ...unavailable,
         ...(opened ? { openedFinding: opened } : {}),
         ...(outgoing ? { outgoingProactiveMessage: outgoing } : {}),
         ...extra,
       });
-      let json = compose({
+      let extra: Record<string, unknown> = {
         ...(earlierPending ? { earlierPendingProactiveMessage: earlierPending } : {}),
         ...(newer ? { newerProactiveMessage: newer } : {}),
-      });
+      };
+      let json = compose(extra);
       if (json.length > 32_000 && (earlierPending || newer)) {
-        earlierPending = undefined;
-        json = compose({});
+        earlierPending = newer = undefined;
+        extra = {};
+        json = compose(extra);
       }
       if (json.length > 32_000 && opened) {
         outgoing = undefined;
-        json = compose({});
+        json = compose(extra);
       }
+      // A selected question is the target of the reply, and an unavailable selection is never replaced by another message.
+      const targeted = active && 'messageId' in active && open.some(item => item.messageId === active.messageId);
+      const carried = [outgoing, earlierPending, newer].map(message => message?.messageId);
+      const others = targeted || unavailable ? [] : await Promise.all(open
+        .filter(item => !carried.includes(item.messageId)).slice(0, openQuestionLimit)
+        .map(async item => {
+          const match = await lookup(item);
+          return { questionId: item.id, ...(match ? serializeOutgoingMessage(match.delivery)
+            : { messageId: item.messageId, status: 'unavailable' }) };
+        }));
+      // Other open questions take only the room left, newest first.
+      const withOthers = () => compose({ ...extra, openProactiveQuestions: others });
+      while (others.length && withOthers().length > 32_000) others.pop();
+      if (others.length) json = withOthers();
+      if (!opened && !outgoing && !unavailable && !others.length) return undefined;
       if (json.length > 32_000) throw new RangeError('Notification context exceeds its bound');
       return [
         'Jarvis recently sent or Dan opened proactive context. Use the exact question, suggestion, evidence, linked tasks and pending follow-ups below',

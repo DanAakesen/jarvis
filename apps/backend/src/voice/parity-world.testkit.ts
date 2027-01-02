@@ -661,7 +661,14 @@ async function buildParityWorld(options: WorldOptions): Promise<ParityWorld> {
     ...(options.ownerInteractions ? { ownerInteractions: options.ownerInteractions } : {}),
     proactiveConversationContext: createProactiveConversationContext(
       parityOwner, { get: async () => undefined },
-      { read: async () => undefined, select: async () => true }, piStore, () => fixedNow,
+      {
+        read: async () => undefined, select: async () => true,
+        async message({ messageId }) {
+          const found = piStore.messages.find(item => item.messageId === messageId);
+          return found && { ...found, ownerObjectId: parityOwner, text: found.text ?? '',
+            evidence: [...found.evidence ?? []], followUpIds: [...found.followUpIds ?? []] };
+        },
+      }, piStore, () => fixedNow, store,
     ),
     notifyReply: (reply) => { replyPushes.push({ sessionId: reply.sessionId, messageId: reply.messageId }); },
     awaitReplyNotificationApproval: async () => {},

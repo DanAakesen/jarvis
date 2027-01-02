@@ -328,6 +328,113 @@ describe('proactive conversation context', () => {
   });
 });
 
+describe('an open question behind a later update', () => {
+  type Message = { messageId: string };
+  const asked = 'aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa';
+  const alsoAsked = 'bbbbbbbb-1111-4111-8111-bbbbbbbbbbbb';
+  const morning = new Date('2026-11-20T08:27:00.000Z');
+  const overnight = new Date('2026-11-20T01:28:00.000Z');
+  const delivery = (messageId: string, at: Date, text: string, calendar: readonly string[] = []) => ({
+    ownerObjectId: owner, runId: findingA, sessionId: '44', messageId, textHash: messageId.padStart(64, '0'), text, at,
+    evidence: calendar.map(ref => ({ source: 'calendar', ref, identity: ref, label: ref, observedAt: null, verifiedAt: at.toISOString() })),
+    followUpIds: [] as string[],
+  });
+  function world() {
+    const question = delivery('41', overnight, 'Two entries overlap. Should I remove them?', ['event-one', 'event-two']);
+    const state = {
+      sent: [question], open: [{ id: asked, sessionId: '44', messageId: '41' }], questionsDown: false,
+      selection: undefined as ConversationSelection | undefined,
+    };
+    const context = createProactiveConversationContext(owner, { async get() { return undefined; } }, {
+      async read() { return state.selection; },
+      async select(value) { state.selection = value; return true; },
+      async message(target) { return state.sent.find(item => item.messageId === target.messageId); },
+    }, {
+      async latestProactiveMessage() { return state.sent.at(-1); },
+      async recentProactiveMessages(_owner, _since, limit) { return [...state.sent].reverse().slice(0, limit); },
+    }, () => morning, {
+      async notificationQuestions(requested) {
+        if (state.questionsDown) throw new Error('unavailable');
+        return requested === owner
+          ? state.open.map(item => ({ ...item, summary: '', options: [], expiresAt: morning.toISOString() })) : [];
+      },
+    });
+    const read = async (answerTo?: { messageId: string; sessionId: string }) => {
+      const text = await context.read(owner, answerTo);
+      return JSON.parse(text!.slice(text!.lastIndexOf('\n') + 1)) as Record<string, Message> &
+        { openProactiveQuestions?: Message[] };
+    };
+    return { state, context, read };
+  }
+
+  it('hands an ordinary reply the question, its identity and evidence beside any number of later updates', async () => {
+    const t = world();
+    t.state.sent.push(delivery('42', new Date('2026-11-20T06:16:00.000Z'), 'Unrelated news update.'));
+    for (const later of [1, 8]) {
+      while (t.state.sent.length < later + 1) {
+        t.state.sent.push(delivery(String(41 + t.state.sent.length), new Date('2026-11-20T06:30:00.000Z'), 'Another update.'));
+      }
+      const context = await t.read();
+      expect(context.outgoingProactiveMessage.messageId).toBe(String(41 + later));
+      expect(context.openProactiveQuestions).toEqual([expect.objectContaining({
+        questionId: asked, sessionId: '44', messageId: '41', text: 'Two entries overlap. Should I remove them?',
+        evidence: t.state.sent[0]!.evidence, sentAt: overnight.toISOString(),
+      })]);
+      expect(context.earlierPendingProactiveMessage).toBeUndefined();
+    }
+    // Reading is not answering, and a reply from the notification stays bound to its own message.
+    expect(t.state.open).toHaveLength(1);
+    expect(await t.read({ sessionId: '44', messageId: '42' })).toEqual({ outgoingProactiveMessage: expect.objectContaining({ messageId: '42' }) });
+    expect(await t.context.read(findingB)).toBeUndefined();
+  });
+
+  it('offers every open question once and drops the ones the store no longer holds open', async () => {
+    const t = world();
+    t.state.sent.push(delivery('42', new Date('2026-11-20T06:00:00.000Z'), 'Should I move the third one?', ['event-three']));
+    t.state.open.unshift({ id: alsoAsked, sessionId: '44', messageId: '42' });
+    const both = await t.read();
+    expect(both.outgoingProactiveMessage).toMatchObject({ messageId: '42', questionId: alsoAsked });
+    expect(both.openProactiveQuestions).toEqual([expect.objectContaining({ messageId: '41', questionId: asked })]);
+    t.state.open = [];
+    expect(Object.keys(await t.read())).toEqual(['outgoingProactiveMessage']);
+    t.state.open = [{ id: asked, sessionId: '44', messageId: '41' }];
+    t.state.questionsDown = true;
+    expect(Object.keys(await t.read())).toEqual(['outgoingProactiveMessage']);
+  });
+
+  it('keeps a selected message the target and adds no other question beside a selected question', async () => {
+    const t = world();
+    t.state.sent.push(delivery('42', new Date('2026-11-20T06:16:00.000Z'), 'Unrelated news update.'));
+    await t.context.selectMessage!(owner, { sessionId: '44', messageId: '42' });
+    const update = await t.read();
+    expect(update.outgoingProactiveMessage.messageId).toBe('42');
+    expect(update.openProactiveQuestions).toEqual([expect.objectContaining({ messageId: '41', questionId: asked })]);
+    t.state.sent.push(delivery('43', new Date('2026-11-20T06:20:00.000Z'), 'Should I move the third one?'));
+    t.state.open.unshift({ id: alsoAsked, sessionId: '44', messageId: '43' });
+    await t.context.selectMessage!(owner, { sessionId: '44', messageId: '41' });
+    const opened = await t.read();
+    expect(opened.outgoingProactiveMessage).toMatchObject({ messageId: '41', questionId: asked });
+    expect(opened.openProactiveQuestions).toBeUndefined();
+  });
+
+  it('bounds the questions by count and size without displacing the latest update', async () => {
+    const t = world();
+    t.state.open = [];
+    for (let id = 50; id < 58; id++) {
+      t.state.sent.push(delivery(String(id), overnight, 'q'.repeat(1_500)));
+      t.state.open.unshift({ id: asked.slice(0, -2) + id, sessionId: '44', messageId: String(id) });
+    }
+    t.state.sent.push(delivery('60', overnight, 'Unrelated news update.'));
+    expect((await t.read()).openProactiveQuestions!.map(item => item.messageId))
+      .toEqual(['57', '56', '55', '54', '53']);
+    t.state.sent.at(-1)!.text = 'n'.repeat(28_000);
+    const tight = await t.read();
+    expect(tight.outgoingProactiveMessage!.messageId).toBe('60');
+    expect(tight.openProactiveQuestions![0]!.messageId).toBe('57');
+    expect(tight.openProactiveQuestions!.length).toBeLessThan(5);
+  });
+});
+
 describe('explicit outreach selection', () => {
   it('does not let a delayed older open displace a newer selection at the same clock tick', async () => {
     let release!: () => void;
