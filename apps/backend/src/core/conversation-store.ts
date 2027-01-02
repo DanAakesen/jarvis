@@ -113,6 +113,8 @@ export interface ConversationAttachmentReference {
 
 export interface ConversationHistoryMessage extends ConversationMessage {
   readonly provenance?: ConversationProvenance;
+  /** A stored transcript of what Jarvis said aloud on a Live call, from the server's speech key. It claims no answer identity. */
+  readonly liveSpeech?: true;
   /** Internal continuity marker from the server's answer key, never the model's words. */
   readonly liveAnswer?: true;
   /** Realtime receipts can replace their own summary card but cannot authorize a Live quote. */
@@ -158,6 +160,11 @@ export type LiveSpeechRow = Pick<ConversationMessage, 'id' | 'sessionId' | 'at' 
 export function liveTranscriptQuote({ id, sessionId, at, text, sourceItemId }: LiveSpeechRow): LiveTranscriptQuote[] {
   const bookingRequestId = /^live-speech:unverified:([1-9]\d{0,18}):[a-f0-9]{64}$/u.exec(sourceItemId ?? '')?.[1];
   return bookingRequestId ? [{ id, sessionId, at, text, bookingRequestId }] : [];
+}
+
+/** A stored Live speech transcript, by the server's speech key. Only these History rows are marked `liveSpeech`. */
+export function isLiveSpeechRow(channel: ConversationChannel, role: ConversationRole, source: string | null | undefined): boolean {
+  return channel === 'voice' && role === 'jarvis' && source?.startsWith('live-speech:') === true;
 }
 
 export function isStoredVoiceAnswer(message: ConversationMessage, source: string | null): boolean {

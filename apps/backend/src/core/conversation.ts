@@ -331,6 +331,7 @@ const historySchema = {
           model: { type: ['string', 'null'] },
           replyToTurnId: idSchema,
           provenance: { type: 'string', enum: ['live_transcript'] },
+          liveSpeech: { type: 'boolean' },
           reminderItemId: { type: 'string', format: 'uuid' },
           pushDelivery: { type: 'string', enum: ['abandoned'] },
           submissionId: { type: 'string', format: 'uuid' },

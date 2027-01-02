@@ -4,7 +4,7 @@ import type {
 } from '../core/conversation-store.js';
 import type { ToolCallRecord } from '../core/tool-calls.js';
 import { messageDraftWords } from '../core/messages.js';
-import { ConversationSubmissionConflictError, ConversationSubmissionReceivedError, isRealtimeBookingAnswer, isStoredVoiceAnswer, liveTranscriptQuote, liveTranscriptText } from '../core/conversation-store.js';
+import { ConversationSubmissionConflictError, ConversationSubmissionReceivedError, isLiveSpeechRow, isRealtimeBookingAnswer, isStoredVoiceAnswer, liveTranscriptQuote, liveTranscriptText } from '../core/conversation-store.js';
 import { decideSubmission, type SubmissionReceipt } from '../core/conversation-submissions.js';
 
 /** One stored message with the facts the parity report compares; `replyNotification` is the chat-only durable push. */
@@ -54,6 +54,7 @@ export function createMemoryConversationStore(messageClock?: () => Date): Memory
   const history = (message: StoredMessage): ConversationHistoryMessage => ({
     id: message.id, sessionId: message.sessionId, role: message.role, text: message.text, model: message.model, at: message.at,
     ...(transcript(message) ? { provenance: 'live_transcript' as const, text: liveTranscriptText(message.text, message.language) } : {}),
+    ...(isLiveSpeechRow(message.channel, message.role, message.sourceItemId) ? { liveSpeech: true as const } : {}),
     ...(message.blocks ? { blocks: message.blocks } : {}),
     ...(message.nativeResults ? { nativeResults: message.nativeResults } : {}),
     ...(message.replyToTurnId ? { replyToTurnId: message.replyToTurnId } : {}),

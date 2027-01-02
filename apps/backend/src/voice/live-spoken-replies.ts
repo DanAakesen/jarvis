@@ -35,7 +35,7 @@
  * confirmation back, behind his message. A repeat that changes the typed text's punctuation is not taken as the answer either.
  */
 import {
-  BEGINS_SENTENCE, ENDS_SENTENCE, createLiveViewReports, liveSentenceStart, readLiveFragment, type LiveFragment,
+  BEGINS_SENTENCE, ENDS_SENTENCE, createLiveViewReports, liveNegationOpen, liveSentenceStart, readLiveFragment, type LiveFragment,
 } from './live-spoken-words.js';
 import { PROPOSED_RETAIN_ON, type LiveClock, type LiveLifecycleEvent } from './live-webrtc.js';
 import { liveSpeechSource, type LiveBookingState } from './live-booking-speech.js';
@@ -139,6 +139,8 @@ export interface LiveSpokenReplies {
    * or nothing when there is none.
    */
   claim(from: number, at: number): { readonly text: string; readonly stored: Promise<string | undefined> } | undefined;
+  /** The id of the message of Dan's holding the words that start at `start`, once it is handed over. */
+  storedAt(start: number): Promise<string | undefined> | undefined;
   lifecycle(event: LiveLifecycleEvent): void;
   /** The grant ended: what was said is handed over, and only Dan's own late words are taken after it. */
   end(): void;
@@ -222,12 +224,16 @@ export function createLiveSpokenReplies(options: {
   };
 
   // His sentence carries across `at`, so nothing there parts it. A handoff that asked something and was followed by another
-  // always parts his words; a report of the shared view asks nothing.
+  // always parts his words; a report of the shared view asks nothing, so an unfinished sentence waits there for its next words.
+  // An open negation waits for its verb whatever was said around it.
   const carriesPast = (at: number): boolean => {
     const index = handoffs.findIndex(handoff => handoff.at === at);
-    if (index >= 0 && index < handoffs.length - 1 && !reports.only(handoffs[index]!.by)) return false;
+    const report = index >= 0 && reports.only(handoffs[index]!.by);
+    if (index >= 0 && index < handoffs.length - 1 && !report) return false;
+    const before = dan.filter(fragment => fragment.start < at);
     const [next] = dan.filter(fragment => fragment.text.trim() && fragment.start >= at).sort((left, right) => left.start - right.start);
-    return !!next && !!liveSentenceStart(dan.filter(fragment => fragment.start < at), next);
+    if (next) return !!liveSentenceStart(before, next) || liveNegationOpen(before);
+    return report && !!liveSentenceStart(before);
   };
 
   const cutUnlessCarried = (at: number): void => {
@@ -253,7 +259,7 @@ export function createLiveSpokenReplies(options: {
     const length = dan.reduce((total, said) => total + said.text.length, 0);
     if (last && (fragment.start - last.end >= LIVE_HEARD_QUIET_MS || length + fragment.text.length > LIVE_SPEECH_MAX_CHARACTERS)) closeDan();
     if (interrupted && fragment.text.trim()) {
-      if (!liveSentenceStart(dan, fragment)) closeDan();
+      if (!liveSentenceStart(dan, fragment) && !liveNegationOpen(dan)) closeDan();
       interrupted = false;
     }
     if (!dan.length && !fragment.text.trim()) return;
@@ -296,7 +302,8 @@ export function createLiveSpokenReplies(options: {
     const alone = spokeAlone().filter(at => at <= parts.at(-1)!.start).at(-1);
     if (alone !== undefined) {
       // He may still be in the middle of his sentence: what he says next decides.
-      if (liveSentenceStart(dan) && dan.every(fragment => fragment.start < alone) && options.clock.now() - heardAt < LIVE_SPEECH_QUIET_MS) {
+      const waiting = liveNegationOpen(dan) || (liveSentenceStart(dan) && options.clock.now() - heardAt < LIVE_SPEECH_QUIET_MS);
+      if (waiting && dan.every(fragment => fragment.start < alone)) {
         cutEarlier(at => at < alone);
         interrupted = dan.length > 0;
       } else closeDan(alone);
@@ -511,6 +518,7 @@ export function createLiveSpokenReplies(options: {
       release(request?.said[0]!.start ?? at);
       return request?.stored && { text: request.text, stored: request.stored };
     },
+    storedAt: start => [...heard].reverse().find(message => message.said.some(word => word.start === start))?.stored,
     lifecycle: event => {
       if (ended) return;
       // A hangup is followed by `end`, where the sentence he is saying waits for its last words.
@@ -582,6 +590,7 @@ export function createLiveSpokenHistory(options: Parameters<typeof createLiveSpo
       ahead(current).answered(answer, store, asked === undefined || asked === current, action, delegationId, inputEnd);
     },
     claim: (epoch: number, from: number, at: number): ReturnType<LiveSpokenReplies['claim']> => ahead(epoch).claim(from, at),
+    storedAt: (epoch: number, start: number): Promise<string | undefined> | undefined => of(epoch).storedAt(start),
     flush: (): void => { each(replies => { replies.flush(); }); },
     cut: (): Promise<unknown> => Promise.all([...sessions.values()].map(replies => replies.cut())),
     lifecycle: (event: LiveLifecycleEvent): void => {

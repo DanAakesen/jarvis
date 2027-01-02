@@ -13,7 +13,7 @@ import { createLiveShareDiagnostics } from './live-share-diagnostics.js';
 import { createLiveSharedView, LIVE_SHARED_VIEW_TOOLS } from './live-shared-view.js';
 import { createLiveSpokenHistory, type LiveSpeech } from './live-spoken-replies.js';
 import { createLiveBookingSpeech } from './live-booking-speech.js';
-import { createLiveSpokenWords, type LiveSpokenWords } from './live-spoken-words.js';
+import { createLiveSpokenWords, type LiveEarlierWords, type LiveSpokenWords } from './live-spoken-words.js';
 import { createLiveTrialSessionConfig, type LiveTrialFunctionTool } from './live-trial-config.js';
 import { hasMixedReceipt, lookupEnd, type LiveBounds, type LiveClock } from './live-webrtc.js';
 import { createPiVoiceTurns, type PiVoiceAgent } from './pi-voice.js';
@@ -24,7 +24,8 @@ import {
   type VoiceLiveOverrides,
   type VoiceLiveServerOptions,
 } from './settings.js';
-import { VOICE_TOOL_ASK_JARVIS, VOICE_TOOL_CONTROL_WINDOWS, voiceToolIdentity, type VoiceToolExecutor, type VoiceToolRequest, type VoiceToolRun } from './tool-contract.js';
+import { VOICE_TOOL_ASK_JARVIS, VOICE_TOOL_CONTROL_WINDOWS, voiceToolIdentity, type VoiceToolExecutor, type VoiceToolRequest, type VoiceToolRun,
+  type VoiceToolSettlement } from './tool-contract.js';
 import { createVoiceToolExecutor } from './tool-execution.js';
 import { createProactiveContextRead, createVoiceHistory } from './voice-context.js';
 import { createWindowsVoiceControlTiming } from './windows-control-timing.js';
@@ -74,7 +75,8 @@ import { createWindowsVoiceControlTiming } from './windows-control-timing.js';
  * works with no earlier registration; `watch_for_change` records Dan's own verified words once. Both end with the call and with each
  * share change, and the Instructions text (`voice.sharedViewInstruction`) is read once per call. It goes to BOTH places the contract has for
  * text, `session.instructions` (the Live voice model) and `delegation.responses.instructions` (the backend model); the tools go only
- * to `delegation.responses.tools`, so only a delegation can call them. `live-share-diagnostics.ts` logs, as counts and fixed words,
+ * to `delegation.responses.tools`, so only a delegation can call them. Both places also get the fixed language rule
+ * (`LIVE_LANGUAGE_CONTINUITY_INSTRUCTION`) on every call. `live-share-diagnostics.ts` logs, as counts and fixed words,
  * whether the share began, whether the model delegated with nothing from Dan, which tool it called, what the tool answered and
  * whether the model spoke after; never a word.
  *
@@ -103,6 +105,12 @@ import { createWindowsVoiceControlTiming } from './windows-control-timing.js';
  */
 
 export const LIVE_TRIAL_MODULE_ID = LIVE_ENTRY_MODULE_ID;
+
+/**
+ * Dan's approved Live-only rule (#3027): a shared view can make the model speak with no new words from him. It is in every call's
+ * body, not in the editable shared-view setting, so a blank or edited setting keeps it. Switching language stays as before.
+ */
+export const LIVE_LANGUAGE_CONTINUITY_INSTRUCTION = 'Maintain the conversation language when starting video or changing the scene.';
 
 /** What Chat stores on PI's reply: the answer is PI's own result, not a provider's transcript of speech. */
 const LIVE_ANSWER_MODEL = 'pi';
@@ -265,12 +273,29 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
   const savedWords = new Map<string, string>();
   // The provider session each spoken turn was asked in.
   const turnEpochs = new Map<string, number>();
+  // Words a request left behind, given to its PI turn as context once.
+  const earlierWords = new Map<string, readonly LiveEarlierWords[]>();
   const activeAsks = new Set<VoiceToolRun>();
   const executor: VoiceToolExecutor = {
     execute: async run => {
       const { request: asked } = run;
       const isAsk = asked.tool === VOICE_TOOL_ASK_JARVIS;
       if (isAsk) {
+        const epoch = turnEpochs.get(asked.turnId);
+        // One line for the sentences one saved message holds, named as it so the continuity note does not repeat them.
+        const lines: { text: string; readonly working: boolean; readonly messageId: string | undefined }[] = [];
+        for (const { start, text, working } of earlierWords.get(asked.turnId) ?? []) {
+          const messageId = epoch === undefined ? undefined : await replies.storedAt(epoch, start);
+          const last = lines.at(-1);
+          if (last && last.working === working && last.messageId === messageId) last.text += ` ${text}`;
+          else lines.push({ text, working, messageId });
+        }
+        earlierWords.delete(asked.turnId);
+        for (const [index, { text, working, messageId }] of lines.entries()) {
+          const key = `earlier:${asked.turnId}:${index}`;
+          history.record('dan', key, text, undefined, working ? 'said while Jarvis was working, not sent as a request' : 'not sent as a request');
+          if (messageId !== undefined) history.stored('dan', key, messageId);
+        }
         history.record('dan', asked.turnId, savedWords.get(asked.messageId) ?? asked.text);
         history.stored('dan', asked.turnId, asked.messageId);
       }
@@ -304,8 +329,17 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
       // The PI turn is cancelled by this key, so a model's ask is keyed by its turn and not by the provider's delegation id alone.
       const rekeyed = isAsk && asked.delegationId !== undefined;
       if (isAsk) activeAsks.add(run);
-      const settlement = await askExecutor.execute(rekeyed ? { ...forRun, request: { ...asked, delegationId: asked.turnId } } : forRun)
-        .finally(() => activeAsks.delete(run));
+      let handed = false;
+      let settlement: VoiceToolSettlement;
+      try {
+        settlement = await askExecutor.execute(rekeyed ? { ...forRun, request: { ...asked, delegationId: asked.turnId } } : forRun)
+          .finally(() => activeAsks.delete(run));
+        handed = !late.status && settlement.kind === 'output';
+      } finally {
+        // PI is done with it: what Dan says from here is no longer said while it works.
+        const askedIn = turnEpochs.get(asked.turnId);
+        if (askedIn !== undefined && asked.delegationId) wordsIn(askedIn).workEnded(asked.delegationId, isAsk && handed);
+      }
       if (late.status) return { kind: 'abandoned' };
       if (isAsk && settlement.kind === 'output' && !settlement.visualAnswer && (lookupEnd(settlement) === 'answered' || hasMixedReceipt(settlement))) {
         const { answer } = settlement.output;
@@ -600,6 +634,12 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
         if (heard.status === 'no_transcript') return { kind: 'unavailable', recognitionDown: true };
         if (heard.status === 'uncorrelated') return { kind: 'uncorrelated' };
         if (heard.status === 'taken') return { kind: 'taken', by: heard.by };
+        // A control can be handed on to PI, so what Dan says while it runs is kept for the next request too.
+        if (finish) wordsIn(call.epoch).workStarted(delegationId);
+        if (call.tool === VOICE_TOOL_ASK_JARVIS) {
+          const left = wordsIn(call.epoch).earlier(delegationId);
+          if (left.length) earlierWords.set(turnId, left);
+        }
         words = await storeSpoken(call.epoch, delegationId, heard.text);
       }
       // Where Dan was as his words arrived, as the host verified it (`windowsOrigin` getter; a revoked tab grant is gone); none when it
@@ -666,7 +706,8 @@ export function createLiveTrialModule(options: LiveTrialModuleOptions): BackendM
         const live = await readLivePreferences(app);
         const pcApps = call.origin !== undefined && app.workspaceCommands.desktopPc.opensAppsFor(call.origin);
         const variant = !call.windows ? withoutWindows : pcApps ? withPcApps : withWindows;
-        return configFor(variant, shared.trim().length > 0 ? `${variant.instructions}\n\n${shared.trim()}` : variant.instructions, live)();
+        const text = [variant.instructions, LIVE_LANGUAGE_CONTINUITY_INSTRUCTION, shared.trim()].filter(Boolean).join('\n\n');
+        return configFor(variant, text, live)();
       };
       const entry = createLiveEntryModule({
         enabled: true,
