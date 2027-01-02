@@ -507,9 +507,13 @@ private final class JarvisGateModel: ObservableObject {
                     if firstRunStep == nil {
                         await JarvisApprovalNotificationCoordinator.shared.registerForRemoteNotificationsIfTokenMissing()
                     }
+                    await JarvisStartPriority.live.clear()
                     await JarvisApprovalNotificationCoordinator.shared.refresh(language: .current)
                 }
-                Task { await JarvisWidgetSnapshotPublisher.shared.refresh() }
+                Task {
+                    await JarvisStartPriority.live.clear()
+                    await JarvisWidgetSnapshotPublisher.shared.refresh()
+                }
                 Task { await JarvisGroceryCoordinator.shared.resume() }
             }
         @unknown default:

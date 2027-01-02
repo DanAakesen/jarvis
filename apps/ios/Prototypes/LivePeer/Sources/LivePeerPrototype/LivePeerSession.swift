@@ -76,6 +76,8 @@ public protocol LiveMedia: AnyObject {
     /// Builds the peer connection and its local offer. Whether video exists is decided here and cannot change mid-call.
     func makeOffer(withVideo: Bool) async throws -> String
     func apply(answer: String) async throws
+    /// Told every change of whether this media can send Dan's audio. The session sets it before the offer.
+    var onSendReadiness: (@MainActor (LiveSendReadiness) -> Void)? { get set }
     /// Enables or disables sending the microphone track. Capture keeps running; the track carries silence.
     func setMicrophoneEnabled(_ enabled: Bool)
     /// Plays or silences the remote audio track locally. The broker cannot cut model speech (W5).
@@ -233,6 +235,8 @@ public struct LiveBinding: Equatable, Sendable {
 
 public enum LivePeerEvent: Equatable, Sendable {
     case phase(LivePhase)
+    /// `sendReadiness` moved: whether Dan can be heard may have changed.
+    case sendReadinessChanged
     /// Nothing of Live exists for this call: the host runs the existing Realtime path.
     case fellBack(LiveCode)
     /// `handoff` is the offer an actual end makes for the unsent words and any press without a confirmed outcome. It is
@@ -334,6 +338,13 @@ public final class LivePeerSession {
     public private(set) var isMuted = false
     public private(set) var isInterrupted = false
     public private(set) var isMapsSpeaking = false
+    /// What the current media says about sending Dan's audio. Reset for every new media and when the call ends.
+    public private(set) var sendReadiness = LiveSendReadiness()
+    /// Dan can be heard now: see `LiveSendReadiness`. A microphone he or Apple Maps holds needs only the transport.
+    public var canSendAudio: Bool {
+        acceptsAudio && !isInterrupted && sendReadiness.isConnected
+            && (sendReadiness.isCapturing || isMuted || isMapsSpeaking)
+    }
     /// Dan's typed draft. Read only; `setDraft` changes it. Which press a draft still is, is known by its input session
     /// and edit count and never by its words (`LiveTypedComposer`).
     public var draft: String { typedDraft.text }
@@ -589,6 +600,7 @@ public final class LivePeerSession {
         while true {
             let attempt = makeMedia()
             media = attempt
+            follow(attempt)
             micEnabled = nil
             applyCapture()
             let outcome: LiveConnectOutcome
@@ -746,6 +758,7 @@ public final class LivePeerSession {
             // and the host can then only log the hangup as an orphan.
             let held = HeldPeer(media, then: whenPeerReleased)
             media = nil
+            sendReadiness = LiveSendReadiness()
             held.quiet()
             sendHangup(settled: { held.release() })
             finish(LiveEnd(reason: .hangup, reconnectable: false))
@@ -1428,6 +1441,16 @@ public final class LivePeerSession {
 
     private var acceptsAudio: Bool { phase == .live || phase == .degraded }
 
+    // A media that is no longer the call's says nothing about it.
+    private func follow(_ attempt: any LiveMedia) {
+        sendReadiness = LiveSendReadiness()
+        attempt.onSendReadiness = { [weak self, weak attempt] next in
+            guard let self, let attempt, self.media === attempt, next != self.sendReadiness else { return }
+            self.sendReadiness = next
+            self.onEvent(.sendReadinessChanged)
+        }
+    }
+
     private func applyCapture() {
         let enabled = acceptsAudio && !isMuted && !isInterrupted && !isMapsSpeaking
         guard enabled != micEnabled else { return }
@@ -1681,6 +1704,7 @@ public final class LivePeerSession {
     private func fallBack(_ reason: LiveCode) {
         generation += 1
         media = nil
+        sendReadiness = LiveSendReadiness()
         micEnabled = nil
         setPhase(.fellBack)
         // The existing Realtime path takes over: whatever a resumable end was holding is the actual end.
@@ -1714,6 +1738,7 @@ public final class LivePeerSession {
         generation += 1
         media?.close()
         media = nil
+        sendReadiness = LiveSendReadiness()
         identity = nil
         grant = nil
         awaitingGrant = []

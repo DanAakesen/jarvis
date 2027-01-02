@@ -233,6 +233,8 @@ struct ContentView: View {
         .task(id: scenePhase == .active) {
             guard scenePhase == .active, !fixtureMode, let settingsClient else { return }
             while !Task.isCancelled {
+                await JarvisStartPriority.live.clear()
+                if Task.isCancelled { return }
                 try? await JarvisNativeAppearance.shared.sync(settingsClient)
                 await JarvisNativeAppearance.shared.syncBackdropPicture(settingsClient)
                 do { try await Task.sleep(for: .seconds(30)) } catch { return }
@@ -259,6 +261,8 @@ struct ContentView: View {
                 return
             }
             while !Task.isCancelled {
+                await JarvisStartPriority.live.clear()
+                if Task.isCancelled { return }
                 await JarvisSharedNotes.shared.refresh(notesClient)
                 do { try await Task.sleep(for: .seconds(30)) } catch { return }
             }
@@ -274,6 +278,8 @@ struct ContentView: View {
         .task(id: scenePhase == .active ? navigation.currentDestination : nil) {
             guard scenePhase == .active, !fixtureMode, let healthClient,
                   [.today, .chat, .voice, .health].contains(navigation.currentDestination) else { return }
+            await JarvisStartPriority.live.clear()
+            if Task.isCancelled { return }
             if await healthSyncModel.syncTodaysActiveEnergy(client: healthClient) {
                 healthEnergyRevision += 1
                 if navigation.currentDestination == .today { await todayModel.refreshEnergy() }
@@ -289,6 +295,8 @@ struct ContentView: View {
                   !fixtureMode, let settingsClient else { return }
             let location = JarvisDeviceLocation.shared
             let account = JarvisOpeningEvidence.account
+            await JarvisStartPriority.live.clear()
+            if Task.isCancelled { return }
             if let proactiveClient, let proactiveSettings = try? await proactiveClient.settings(), !Task.isCancelled {
                 location.setLocationSourceEnabled(
                     proactiveSettings.sources.first(where: { $0.id == .location })?.enabled ?? false
@@ -298,6 +306,8 @@ struct ContentView: View {
             location.activate(using: settingsClient, proactive: proactiveClient)
             _ = await location.sync(using: settingsClient, force: true)
             while !Task.isCancelled {
+                await JarvisStartPriority.live.clear()
+                if Task.isCancelled { return }
                 _ = await location.sync(using: settingsClient)
                 do { try await Task.sleep(for: .seconds(300)) } catch { return }
             }
@@ -840,15 +850,19 @@ struct ContentView: View {
     /// marked, sent or downloaded, and a page opened meanwhile reuses the same reads. The Factory starts first and on
     /// its own; Chat, Calendar and Mail run beside each other, so a slow service never holds back the others, and the
     /// rest follow one at a time. Leaving the foreground or locking cancels them all. The opening ticks from the
-    /// Calendar read, and each answer says which sources the next opening shows.
+    /// Calendar read, and each answer says which sources the next opening shows. A Live start goes first: no further
+    /// read begins while one is under way.
     private func warmUp() async {
         guard !JarvisComposition.accountAccessSuspended else { return }
+        await JarvisStartPriority.live.clear()
+        guard !Task.isCancelled else { return }
         async let factoryRead: Void = warmUpFactory()
         // The launch page draws and starts its own reads first; under the opening there is nothing to draw over.
         if opening == nil {
             do { try await Task.sleep(for: .seconds(1)) } catch { return }
         }
-        guard !JarvisComposition.accountAccessSuspended else { return }
+        await JarvisStartPriority.live.clear()
+        guard !Task.isCancelled, !JarvisComposition.accountAccessSuspended else { return }
         await JarvisAppCache.bindIfNeeded()
         let epoch = sessionEpoch
         let chat = sessionDependencies.chatPage.model(epoch: epoch) {
@@ -903,6 +917,8 @@ struct ContentView: View {
         _ kind: JarvisRepositoryKind, scope: String = "", onlyIfMissing: Bool = false,
         fetch: @escaping JarvisRepository<Value>.Fetch
     ) async {
+        guard !Task.isCancelled, !JarvisComposition.accountAccessSuspended else { return }
+        await JarvisStartPriority.live.clear()
         guard !Task.isCancelled, !JarvisComposition.accountAccessSuspended else { return }
         let repository = await JarvisAppCache.repository(kind, scope: scope, fetch: fetch)
         if onlyIfMissing, await repository.cachedValue() != nil { return }
@@ -1188,6 +1204,7 @@ struct ContentView: View {
         } else if previous == .voice {
             // Minimising keeps the Voice carousel in the session, not in the destination's sheet.
             if voiceModel.isSessionActive { voiceModel.minimize() }
+            voiceModel.releaseStartPriority()
         }
         if navigationFixtureMode {
             switch destination {

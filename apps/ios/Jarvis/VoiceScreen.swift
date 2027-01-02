@@ -579,13 +579,18 @@ struct VoiceScreenView: View {
     /// prompt. The model spends it with the first start and withholds it after a session change, so Control Center,
     /// Settings, another app, or this screen being built again for a new session never start a call (`VoiceAutomaticStart`).
     private func startOnce(isCovered covered: Bool) async {
-        guard !fixtureMode, model.claimAutomaticStart(isCovered: covered) else { return }
+        guard !fixtureMode else { return model.releaseStartPriority() }
+        guard model.claimAutomaticStart(isCovered: covered) else { return }
         if model.voiceState.canStartSession, !model.skipsAutomaticStart {
             #if targetEnvironment(simulator)
-            if ProcessInfo.processInfo.arguments.contains("--screenshot-voice-activity-fixture") { return }
+            if ProcessInfo.processInfo.arguments.contains("--screenshot-voice-activity-fixture") {
+                return model.releaseStartPriority()
+            }
             #endif
             // The panel shows what Jarvis presents during this session, never what was open before it.
             await startVoice()
+        } else {
+            model.releaseStartPriority()
         }
         if model.startsWithCamera {
             model.startsWithCamera = false

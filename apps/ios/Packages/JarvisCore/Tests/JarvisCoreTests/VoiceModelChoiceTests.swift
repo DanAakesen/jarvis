@@ -264,6 +264,37 @@ final class VoiceModelChoiceTests: XCTestCase {
         XCTAssertEqual(afterwards, .realtime)
         XCTAssertFalse(resolver.isResolving)
     }
+
+    @MainActor
+    func testAutomaticReadsWaitForTheStartThenGoOnOnce() async {
+        let priority = JarvisStartPriority()
+        let log = ReadLog()
+        await priority.clear()
+        let first = priority.hold()
+        let second = priority.hold()
+        let chat = Task { @MainActor in await priority.clear(); log.ran.append("chat") }
+        let home = Task { @MainActor in await priority.clear(); log.ran.append("home") }
+        let left = Task { @MainActor in await priority.clear(); log.ran.append(Task.isCancelled ? "left" : "read") }
+        for _ in 0..<20 { await Task.yield() }
+        XCTAssertEqual(log.ran, [])
+        left.cancel()
+        await left.value
+        XCTAssertEqual(log.ran, ["left"], "a read no longer wanted stops waiting")
+        first.release()
+        first.release()
+        for _ in 0..<20 { await Task.yield() }
+        XCTAssertEqual(log.ran, ["left"], "another start still holds, and letting go twice frees only its own")
+        second.release()
+        await chat.value
+        await home.value
+        XCTAssertEqual(log.ran.sorted(), ["chat", "home", "left"])
+        XCTAssertFalse(priority.isHeld)
+    }
+}
+
+@MainActor
+private final class ReadLog {
+    var ran: [String] = []
 }
 
 @MainActor

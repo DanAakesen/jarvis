@@ -151,6 +151,8 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     /// One Voice start at a time reads this device's setting. It is the gate between the tap and the microphone, so a
     /// second tap, End, or an answer that arrives late opens nothing.
     @ObservationIgnored private let startResolver = VoiceStartResolver()
+    /// Held while Dan's start is under way, so the app's own reads wait for it (`JarvisStartPriority`).
+    @ObservationIgnored private var startHold: JarvisStartPriority.Hold?
     /// Awaited before that read, so a choice still being saved in Settings is the one the call uses.
     @ObservationIgnored var beforeVoiceRead: (@MainActor () async throws -> Void)?
     /// True after a start was refused (Live 1.2 chosen but not available, or the setting could not be read). Coming back
@@ -390,6 +392,24 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     /// Dan opened Voice from another page (the Voice button, a Voice link, Home): the screen makes its one start.
     func voiceOpened() {
         automaticStart.opened()
+        // His start is coming: the app's own reads wait for it from here, before the Chat under the call begins its own.
+        if !isSessionActive, !live.isRunning { takeStartPriority() }
+    }
+
+    private func takeStartPriority() {
+        if startHold == nil { startHold = JarvisStartPriority.live.hold() }
+    }
+
+    /// Dan is not waiting for a start here any more, so what waited for it goes on.
+    func releaseStartPriority() {
+        startHold?.release()
+        startHold = nil
+    }
+
+    /// Lets go once no start is under way: none is reading the setting and no Live call is preparing or connecting.
+    private func settleStartPriority() {
+        guard !startResolver.isResolving, !live.isConnecting else { return }
+        releaseStartPriority()
     }
 
     /// The screen's one automatic start, taken at most once per opening and never while the cover is up.
@@ -533,8 +553,10 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         if let screenshotState {
             voiceState = screenshotState
             isAudioReady = true
+            releaseStartPriority()
             return
         }
+        defer { settleStartPriority() }
         guard canBeginStart else { return }
         automaticStart.started()
         if recovering {
@@ -553,6 +575,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         startRefused = false
         refusedStartDroppedHomeMessage = false
         if !fromCarPlay && resolvingModel {
+            takeStartPriority()
             let route = await startResolver.resolve(read: {
                 try await self.beforeVoiceRead?()
                 return try await Self.readVoiceSettings()
@@ -817,7 +840,10 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     private func syncLive() {
         guard liveTracking, !isSyncingLive else { return }
         isSyncingLive = true
-        defer { isSyncingLive = false }
+        defer {
+            isSyncingLive = false
+            settleStartPriority()
+        }
         if captions != live.captions { captions = live.captions }
         // A message lost mid-call leaves the call open, so Home hears of it here, not only when a start is refused.
         homeBriefingRefusal.report(
@@ -830,8 +856,10 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         } else {
             switch live.phase {
             case .connecting: next = .connecting
-            // A phone call, Siri or another app's recording holds the microphone: it is not listening.
-            case .live: next = live.isInterrupted ? .reconnecting(attempt: 0) : .listening
+            // A phone call, Siri or another app's recording holds the microphone, or the connection dropped: not
+            // listening.
+            case .live:
+                next = live.isInterrupted || live.isTransportDown ? .reconnecting(attempt: 0) : .listening
             case .degraded: next = .reconnecting(attempt: 0)
             // A start that failed before the call opened has a failure and no call; an old ended call the next start
             // still holds has neither, and is not the new one.
@@ -844,9 +872,11 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
             failLive()
             return
         }
-        let changed = voiceState != next || isMuted != live.isMuted
+        // Ready only once the microphone can be heard; until then the screen says it is opening it.
+        let ready = live.canSendAudio
+        let changed = voiceState != next || isMuted != live.isMuted || isAudioReady != ready
         if voiceState != next { voiceState = next }
-        if isAudioReady != live.isLive { isAudioReady = live.isLive }
+        if isAudioReady != ready { isAudioReady = ready }
         if isMuted != live.isMuted { isMuted = live.isMuted }
         // Working, as for a Realtime tool. A reconnect has cleared it above and it returns with the call.
         if next == .listening {
@@ -865,12 +895,14 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
             liveSuppress = false
         }
         guard live.isLive, let sessionID = liveActivitySessionID else { return }
+        // The Live Activity says Listening only when Voice does.
+        let shownState: VoiceSessionState = next == .listening && !ready ? .connecting : next
         if !liveActivityStarted {
             liveActivityStarted = true
             try? liveActivity.start(sessionID: sessionID)
-            liveActivity.update(state: voiceState, isMuted: isMuted)
+            liveActivity.update(state: shownState, isMuted: isMuted)
         } else if changed {
-            liveActivity.update(state: voiceState, isMuted: isMuted)
+            liveActivity.update(state: shownState, isMuted: isMuted)
         }
     }
 
@@ -917,6 +949,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         liveTracking = false
         liveBackgroundObserver = nil
         live.end(byDan: byDan)
+        settleStartPriority()
         liveUsageOffer.ownerEnded(returnToChat: returnToChat)
         liveSuppress = true
         typedDraft = ComposerDraft()
@@ -1109,6 +1142,8 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     var canEnd: Bool { !isEnding }
 
     func minimize() {
+        // He is looking at something else, so its reads go on while a start finishes behind it.
+        releaseStartPriority()
         guard isSessionActive else { return }
         isMinimized = true
     }
@@ -1170,6 +1205,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         endedByDan = true
         // A start still waiting for the setting is over: its answer, when it comes, belongs to no call.
         startResolver.cancel()
+        settleStartPriority()
         // Dan's End (or cancel) leaves with nothing staged: a start that was waiting takes no Home message.
         stagedHomeBriefing = nil
         callSettings = nil
@@ -1295,6 +1331,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         stagedHomeBriefing = nil
         callSettings = nil
         live.leave()
+        releaseStartPriority()
         guard startPending || endingClient != nil || liveOpened || isSessionActive || isMinimized else { return }
         sessionGeneration += 1
         isStarting = false

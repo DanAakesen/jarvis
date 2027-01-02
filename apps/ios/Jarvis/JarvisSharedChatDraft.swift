@@ -75,6 +75,8 @@ import Observation
     func follow() async {
         start()
         while !Task.isCancelled, generation == Self.accountGeneration {
+            await JarvisStartPriority.live.clear()
+            if Task.isCancelled { return }
             await sync()
             do { try await Task.sleep(for: .seconds(5)) } catch { return }
         }

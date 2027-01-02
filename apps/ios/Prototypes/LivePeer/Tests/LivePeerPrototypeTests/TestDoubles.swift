@@ -10,6 +10,18 @@ final class FakeMedia: LiveMedia {
 
     var offerSDP: String?
     var applyError: Error?
+    var onSendReadiness: (@MainActor (LiveSendReadiness) -> Void)?
+    private var readiness = LiveSendReadiness()
+
+    /// Moves send readiness the way the native adapter does and tells the session.
+    func report(_ change: (inout LiveSendReadiness) -> Void) {
+        change(&readiness)
+        onSendReadiness?(readiness)
+    }
+
+    static func sentAudio(_ packets: Double) -> [LiveStatsRecord] {
+        [LiveStatsRecord(type: "outbound-rtp", kind: "audio", numbers: ["packetsSent": packets])]
+    }
     private(set) var offers: [String] = []
     private(set) var appliedAnswers: [String] = []
     /// Every call to `setMicrophoneEnabled`, in order. A new libwebrtc audio track starts enabled.

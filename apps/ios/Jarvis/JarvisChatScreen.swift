@@ -363,6 +363,11 @@ struct JarvisChatScreen: View {
         .task(id: isActiveSession) {
             syncWarmOpenContext()
             guard isActiveSession else { return }
+            // Under a call, Chat's reads and PI's warm-up wait for the Live start; Dan leaving Voice lets them go.
+            if inCall {
+                await JarvisStartPriority.live.clear()
+                guard !Task.isCancelled, isActiveSession else { return }
+            }
             let wasColdLoad = !model.hasLoaded
             let context = warmOpenContext
             let chatModel = model
@@ -548,7 +553,8 @@ struct JarvisChatScreen: View {
             || fileImporterPresented || photosPickerPresented)
         .onAppear {
             adoptVoiceTypedHandoff()
-            guard isActiveSession else { return }
+            // While a Live start runs, the load task above warms PI once it is over.
+            guard isActiveSession, !(inCall && JarvisStartPriority.live.isHeld) else { return }
             model.warmPiIfNeeded()
         }
         .onChange(of: voiceHandoffTrigger) { _, _ in adoptVoiceTypedHandoff() }

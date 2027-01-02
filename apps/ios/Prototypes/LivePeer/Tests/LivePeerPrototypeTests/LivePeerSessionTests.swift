@@ -76,6 +76,71 @@ final class LivePeerSessionTests: XCTestCase {
         XCTAssertEqual(rig.broker.sent.first?.epoch, 7)
     }
 
+    // MARK: Being heard
+
+    func testDanIsHeardOnlyOnceTheTransportIsUpAndHisMicrophoneGoesOut() async {
+        let rig = await Rig.live()
+        XCTAssertFalse(rig.session.canSendAudio, "ready and an applied answer are not a working microphone")
+        rig.media.report { $0.connection(up: true) }
+        XCTAssertFalse(rig.session.canSendAudio)
+        rig.media.report { $0.read(FakeMedia.sentAudio(3)) }
+        XCTAssertTrue(rig.session.canSendAudio)
+        XCTAssertEqual(rig.events.last, .sendReadinessChanged)
+
+        rig.media.report { $0.connection(up: false) }
+        XCTAssertFalse(rig.session.canSendAudio)
+        XCTAssertTrue(rig.session.sendReadiness.isDisconnected)
+        rig.media.report { $0.connection(up: true) }
+        rig.media.report { $0.read(FakeMedia.sentAudio(3)) }
+        XCTAssertFalse(rig.session.canSendAudio, "audio must be seen going out again")
+        rig.media.report { $0.read(FakeMedia.sentAudio(4)) }
+        XCTAssertTrue(rig.session.canSendAudio)
+
+        rig.session.setAudioInterrupted(true)
+        rig.media.report { $0.awaitCapture() }
+        rig.session.setAudioInterrupted(false)
+        XCTAssertFalse(rig.session.canSendAudio, "the voice unit restarted and its audio is not seen yet")
+        rig.media.report { $0.read(FakeMedia.sentAudio(4)) }
+        rig.media.report { $0.read(FakeMedia.sentAudio(6)) }
+        XCTAssertTrue(rig.session.canSendAudio)
+    }
+
+    func testAMutedCallNeedsOnlyTheTransportAndUnmutingNeedsTheMicrophone() async {
+        let rig = await Rig.live()
+        rig.session.setMuted(true)
+        rig.media.report { $0.connection(up: true) }
+        XCTAssertTrue(rig.session.canSendAudio)
+        rig.session.setMuted(false)
+        XCTAssertFalse(rig.session.canSendAudio)
+        rig.media.report { $0.read(FakeMedia.sentAudio(1)) }
+        XCTAssertTrue(rig.session.canSendAudio)
+    }
+
+    func testEndDuringStartupAndAReplacedMediaSayNothing() async {
+        let rig = Rig()
+        rig.holdsOffers = true
+        let starting = rig.session.begin()
+        await rig.settle { rig.medias.last?.isOfferPending == true }
+        let first = rig.media
+        rig.session.hangUp()
+        first.releaseOffer()
+        await starting.value
+        first.report { $0.connection(up: true) }
+        first.report { $0.read(FakeMedia.sentAudio(1)) }
+        XCTAssertFalse(rig.session.canSendAudio)
+
+        rig.holdsOffers = false
+        rig.broker.replies = [Rig.ready(epoch: 2)]
+        await rig.session.start()
+        XCTAssertEqual(rig.session.phase, .live)
+        XCTAssertFalse(rig.session.canSendAudio, "a new media starts unproven")
+        let told = rig.events.count
+        first.report { $0.awaitCapture() }
+        first.report { $0.read(FakeMedia.sentAudio(9)) }
+        XCTAssertEqual(rig.events.count, told)
+        XCTAssertFalse(rig.session.canSendAudio)
+    }
+
     // MARK: Returning after a drop
 
     private func handoffs(_ rig: Rig) -> [LiveTypedHandoffOffer] {

@@ -156,6 +156,17 @@ final class LiveVoiceCall {
         return call?.session.isInterrupted ?? false
     }
 
+    /// Dan can be heard now: the transport is up and the microphone is going out (or he holds it muted).
+    var canSendAudio: Bool {
+        _ = revision
+        return call?.session.canSendAudio ?? false
+    }
+
+    var isTransportDown: Bool {
+        _ = revision
+        return call?.session.sendReadiness.isDisconnected ?? false
+    }
+
     var draft: String {
         _ = revision
         return call?.session.draft ?? ""
