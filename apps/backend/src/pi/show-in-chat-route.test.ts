@@ -41,7 +41,7 @@ function setup(channel: 'chat' | 'voice' = 'chat', appleMapsServer?: AppleMapsSe
   const auth = createPiAuth(config.auth.tenantId, secret);
   const saveVoiceWindow = vi.fn<NonNullable<ConversationStore['saveVoiceWindow']>>().mockResolvedValue(false);
   const store = { saveVoiceWindow, getMessageSessionId: async () => '7', getSession: async () => ({ channel }),
-    getHistory: async () => ({ messages: [{ id: '42', sessionId: '7', role: 'dan', text: 'At the Invented Hall.', at: NOW }] }),
+    getHistory: async () => ({ messages: ['42', '43'].map(id => ({ id, sessionId: '7', role: 'dan', text: 'At the Invented Hall.', at: NOW })) }),
   } as unknown as ConversationStore;
   const app = buildApp(config, undefined, {
     modules: [coreModule, createConversationModule(), ...(calendar ? [calendar] : []), ...extra,
@@ -202,11 +202,14 @@ describe('Apple Maps through the shared PI door', () => {
   async function chatWithPhone(calendar: ReturnType<typeof createGoogleModule>, placesFor: (command: Json) => Place[]) {
     const { app, registry, tool } = setup('chat', undefined, calendar);
     const owner = config.auth.ownerObjectId;
-    const { turn } = registry.open({ ownerObjectId: owner, sessionId: '7', messageId: '42', signal: new AbortController().signal });
-    const call = async (name: string, args: Json) => {
-      await tool('find_tools', { turn, query: name });
-      return tool('call_tool', { turn, name, arguments: args });
+    const grant = (messageId: string) => {
+      const { turn } = registry.open({ ownerObjectId: owner, sessionId: '7', messageId, signal: new AbortController().signal });
+      return async (name: string, args: Json) => {
+        await tool('find_tools', { turn, query: name });
+        return tool('call_tool', { turn, name, arguments: args });
+      };
     };
+    const call = grant('42');
     const headers = { authorization: 'Bearer a.b.c' };
     const lookups: string[] = [];
     const phone = app.workspaceCommands.connect(owner, (event, data) => {
@@ -224,7 +227,7 @@ describe('Apple Maps through the shared PI door', () => {
     });
     await app.inject({ method: 'POST', url: '/now/workspace/state', headers, payload: { sessionId: phone.sessionId,
       windows: [], contextPanelOpen: false, device: { kind: 'phone', appleMaps: true } } });
-    return { app, call, lookups };
+    return { app, call, grant, lookups };
   }
   function calendar(events: Json[], covering: Json[] = [], wrap?: (client: ReturnType<typeof createFakeGoogle>['client']) => ReturnType<typeof createFakeGoogle>['client']) {
     const seed = googleSeed();
@@ -290,6 +293,66 @@ describe('Apple Maps through the shared PI door', () => {
       expect(travelWrites).toBe(1);
       expect(google.findEvents('Drive to Invented Hall (estimate)')).toHaveLength(1);
     }
+  });
+
+  // One journey, whichever ends a later request names: the block written first is found, never written again.
+  it.each([
+    ['both ends after an unconfirmed drive to the appointment', {}, { fromEventId: 'office', toEventId: 'visit', from: 'Office' }],
+    ['the appointment alone after an unconfirmed drive between both', { fromEventId: 'office', from: 'Office', summary: 'Drive from Office to Invented Hall' }, { toEventId: 'visit' }],
+  ] as const)('adds no second drive for a later request naming %s', async (_case, first, later) => {
+    const office = { id: 'office', summary: 'Office day', start: { dateTime: '2026-11-24T08:00:00+01:00' }, end: { dateTime: '2026-11-24T09:30:00+01:00' } };
+    // An ordinary plan over the same time never stands in for travel (#3020).
+    const lunch = { id: 'plan', summary: 'Planning the Invented Hall trip', start: { dateTime: '2026-11-24T09:00:00+01:00' }, end: { dateTime: arriveBy } };
+    const posted: string[] = [];
+    let unreadable: string | undefined;
+    const { google, module } = calendar([office, lunch, { id: 'visit', summary: 'Visit', status: 'confirmed', location: 'Invented Hall',
+      start: { dateTime: arriveBy }, end: { dateTime: '2026-11-24T11:00:00+01:00' } }], [], client => ({ ...client,
+      request: async (service, path, options) => {
+        if (options?.method === 'POST') {
+          await client.request(service, path, options);
+          posted.push(String((options.body as Json).id));
+          if (posted.length > 1) return client.request(service, '/calendars/primary/events/' + posted.at(-1), {});
+          unreadable = posted[0];
+          throw new GoogleApiError('uncertain', 503);
+        }
+        if (unreadable && path.endsWith('/' + unreadable)) { unreadable = undefined; throw new GoogleApiError('unavailable', 503); }
+        return client.request(service, path, options);
+      } }));
+    const { grant } = await chatWithPhone(module, () => []);
+    const leg = { to: 'Invented Hall', summary: 'Drive to Invented Hall (estimate)',
+      startDateTime: '2026-11-24T08:45:00.000Z', endDateTime: '2026-11-24T09:00:00.000Z' };
+    const call = grant('42');
+    expect(await call('calendar_add_travel_buffer', { toEventId: 'visit', ...leg, ...first }))
+      .toMatchObject({ outcome: 'error', result: { outcomeUnknown: true } });
+
+    const retry = grant('43');
+    const again = { ...leg, ...later, summary: 'Drive from the office', startDateTime: '2026-11-24T08:40:00.000Z' };
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      expect(await retry('calendar_add_travel_buffer', again)).toMatchObject({ outcome: 'ok', result: { status: 'completed', changed: false, eventId: posted[0] } });
+    }
+    expect(posted).toHaveLength(1);
+    google.assertServed();
+  });
+
+  // Another destination, or another time, is another journey.
+  it.each([
+    ['leaving the first appointment for somewhere else', { fromEventId: 'office', from: 'Office', to: 'Invented Gym', summary: 'Drive to Invented Gym' },
+      { startDateTime: '2026-11-24T08:45:00.000Z', endDateTime: '2026-11-24T09:00:00.000Z' }],
+    ['arriving at the appointment hours earlier', { toEventId: 'visit', to: 'Invented Hall', summary: 'Early drive to Invented Hall' },
+      { startDateTime: '2026-11-24T05:00:00.000Z', endDateTime: '2026-11-24T05:15:00.000Z' }],
+  ] as const)('still adds the drive between two appointments beside a block %s', async (_case, other, time) => {
+    const { google, module } = calendar([
+      { id: 'office', summary: 'Office day', start: { dateTime: '2026-11-24T08:00:00+01:00' }, end: { dateTime: '2026-11-24T09:30:00+01:00' } },
+      { id: 'visit', summary: 'Visit', status: 'confirmed', location: 'Invented Hall', start: { dateTime: arriveBy },
+        end: { dateTime: '2026-11-24T11:00:00+01:00' } }]);
+    const { call } = await chatWithPhone(module, () => []);
+    const first = await call('calendar_add_travel_buffer', { ...other, ...time });
+    const pair = await call('calendar_add_travel_buffer', { fromEventId: 'office', toEventId: 'visit', from: 'Office', to: 'Invented Hall',
+      summary: 'Office to Invented Hall', startDateTime: '2026-11-24T08:45:00.000Z', endDateTime: '2026-11-24T09:00:00.000Z' });
+    expect(pair).toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
+    expect(pair.result.changed).toBeUndefined();
+    expect(pair.result.eventId).not.toBe(first.result.eventId);
+    google.assertServed();
   });
 
   // The owner may give the place by name or by the street address the card showed (#2525).

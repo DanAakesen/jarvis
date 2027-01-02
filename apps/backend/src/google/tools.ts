@@ -361,6 +361,16 @@ function coversDrive(event: Record<string, unknown>, from?: string, to?: string)
     details.some(line => words(line) === words(`From ${from} to ${to}.`));
 }
 
+/** The two ends a block's route line states, as this tool writes it. */
+function statedRoute(event: Record<string, unknown>): { from: string; to: string } | undefined {
+  const line = typeof event.description === 'string' ? event.description.split('\n')[0]! : '';
+  const route = /^From (.+?) to (.+)\.$/u.exec(line);
+  return route ? { from: route[1]!, to: route[2]! } : undefined;
+}
+
+/** The same place, also when one name adds a street or a town to the other. */
+const samePlace = (left: string, right: string) => words(left).includes(words(right)) || words(right).includes(words(left));
+
 function localDateParts(date: Date, timeZone: string): { year: number; month: number; day: number } {
   const parts = new Intl.DateTimeFormat('en-GB', {
     timeZone,
@@ -1786,6 +1796,22 @@ export function createGoogleModule(
                 if (existing) { id = candidate; break; }
               }
             }
+            // A leg written with one appointment is keyed by that end alone. Before adding the drive between both, take up the
+            // block either end already holds for these hours, unless it states another place to start from or go to.
+            if (!missingOnly && !existing && origin && destination) {
+              for (const [identity, sameJourney] of [
+                [destination, (block: Record<string, unknown>) => { const stated = statedRoute(block); return !stated || !from || samePlace(stated.from, from); }],
+                [origin, (block: Record<string, unknown>) => { const stated = statedRoute(block); return stated ? Boolean(to) && samePlace(stated.to, to!) : coversDrive(block, from, to); }],
+              ] as const) {
+                const block = await personalEvent(google, calendars, travelEventId(identity));
+                const times = block && block.status !== 'cancelled' && !declinedByDan(block) ? eventTimes(block, timeZone) : undefined;
+                if (times && times.start < end && times.end > start && sameJourney(block!)) {
+                  existing = block;
+                  id = travelEventId(identity);
+                  break;
+                }
+              }
+            }
             if (missingOnly && (existing || known)) await wakeWrites.record(id, undefined, aliases);
             if (known && !existing) {
               google.calendarCounts?.({ legsSkipped: 1 });
@@ -1822,7 +1848,13 @@ export function createGoogleModule(
               const times = eventTimes(event, timeZone);
               if (!times) return incompleteCalendar(google);
               if (times.start >= end || times.end <= start) continue;
-              if (!existing && object(event.start)?.dateTime && coversDrive(event, from, to)) {
+              // A drive between two appointments is keyed by both, so a later request naming only the arrival finds it here:
+              // Jarvis's own block that arrives at the same minute at the same place is this journey.
+              const stated = !existing && destination && !origin && to && +times.end === +end &&
+                madeByJarvis(String(event.id), event) && object(object(event.extendedProperties)?.private)?.[mailThreadProperty] === undefined
+                ? statedRoute(event) : undefined;
+              const sameArrival = Boolean(stated && samePlace(stated.to, to!) && (!from || samePlace(stated.from, from)));
+              if (!existing && object(event.start)?.dateTime && (sameArrival || coversDrive(event, from, to))) {
                 google.calendarCounts?.({ legsSkipped: 1 });
                 return { status: 'completed', changed: false, eventId: event.id, detail: 'Travel already exists.' };
               }

@@ -143,6 +143,8 @@ export interface PiVoiceTurnResult {
   /** A receipt or partial readout, distinct from a complete read or a successful model turn. */
   readonly retainedResult?: RetainedResult;
   readonly itemizedBooking?: true;
+  /** A calendar event this turn saved whose drive is still unconfirmed or missing, whatever the reply says. */
+  readonly travelGap?: 'unverified' | 'missing';
   /** Server-observed write tool receipts recorded by PI during this turn (never inferred from reply text or read tools). */
   readonly writeReceipts?: readonly PiTurnWriteOutcome[];
 }
@@ -436,6 +438,7 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
     let answeredFromResult = false;
     let itemizedBooking = false;
     let retainedResult: RetainedResult | undefined;
+    let travelGap: PiVoiceTurnResult['travelGap'];
     const engine = turn.fastPath?.reply ? 'fast_path' : 'pi';
     try {
       signal.throwIfAborted();
@@ -471,6 +474,7 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
               }
             : {}),
           onVisualAnswer() { visualShown = true; },
+          onTravelGap(state) { travelGap = state; },
           onEffects(possible) { effectsPossible = possible; },
           ...(options.onIncompleteCalendarBatch ? { onIncompleteCalendarBatch: () => options.onIncompleteCalendarBatch?.(turn.messageId) } : {}),
           ...(options.onCalendarBatchDispatch ? { onCalendarBatchDispatch: () => options.onCalendarBatchDispatch!(turn.messageId) } : {}),
@@ -561,6 +565,7 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
       ...(answeredFromResult ? { answeredFromResult: true } : {}),
       ...(itemizedBooking ? { itemizedBooking: true } : {}),
       ...(retainedResult ? { retainedResult } : {}),
+      ...(travelGap ? { travelGap } : {}),
       writeReceipts,
     };
   }
