@@ -4,7 +4,6 @@ public enum JarvisFactoryLocalizationKey: String, CaseIterable, Sendable {
     case title = "factory.title"
     case refresh = "factory.refresh"
     case refreshing = "factory.refreshing"
-    case board = "factory.board"
     case needsDan = "factory.needsDan"
     case releases = "factory.releases"
     case project = "factory.project"
@@ -98,6 +97,18 @@ public enum JarvisFactoryLocalizationKey: String, CaseIterable, Sendable {
     case eventConnecting = "factory.eventConnecting"
     case eventReconnecting = "factory.eventReconnecting"
     case projectLabel = "factory.projectLabel"
+    case focusDecisions = "factory.focus.decisions"
+    case focusTests = "factory.focus.tests"
+    case focusNoDecisions = "factory.focus.noDecisions"
+    case focusNoTests = "factory.focus.noTests"
+    case focusShowAll = "factory.focus.showAll"
+    case focusUnlisted = "factory.focus.unlisted"
+    case focusElsewhere = "factory.focus.elsewhere"
+    case focusProjectUnavailable = "factory.focus.projectUnavailable"
+    case focusProjectUnavailableMessage = "factory.focus.projectUnavailableMessage"
+    case focusOtherProjects = "factory.focus.otherProjects"
+    case focusSearchGitHub = "factory.focus.searchGitHub"
+    case focusBroaderSearch = "factory.focus.broaderSearch"
     case agentLabel = "factory.agentLabel"
     case model = "factory.model"
     case reasoning = "factory.reasoning"
@@ -207,27 +218,24 @@ public enum JarvisFactoryLocalization {
 
 public enum FactorySegment: String, CaseIterable, Identifiable, Sendable {
     case floor
-    case board
     case tasks
     case releases
 
     public var id: String { rawValue }
 }
 
-/// Preserve old Needs Dan links while showing those tasks in the Board's column.
+/// Old Board and Needs Dan links open Overview, the latter at what needs him.
 public struct FactoryNavigationTarget: Equatable, Sendable {
     public let segment: FactorySegment
     public let column: FactoryBoardColumnID?
 
     public init(legacySegment: String) {
-        let needsColumn = ["needs", "needsDan", "needs_dan"].contains(legacySegment)
         switch legacySegment {
         case "releases": segment = .releases
         case "tasks": segment = .tasks
-        case "board": segment = .board
-        default: segment = needsColumn ? .board : .floor
+        default: segment = .floor
         }
-        column = needsColumn ? .needsDan : nil
+        column = ["needs", "needsDan", "needs_dan"].contains(legacySegment) ? .needsDan : nil
     }
 }
 
@@ -479,15 +487,15 @@ private func isValidSubmissionID(_ value: String) -> Bool {
     ) != nil
 }
 
-/// What the Factory page may call "offline". Only a real network failure counts: a server error, a rejected token
-/// or an event stream the server closed while the phone was online must not show the offline notice.
+/// What the Factory page may call "offline". Only a lost network counts: a server error, a rejected token, a slow
+/// answer that timed out or an event stream the server closed while the phone was online must not show it.
 public enum JarvisFactoryConnectionPolicy {
     public static func isNetworkFailure(_ error: Error) -> Bool {
         if let error = error as? JarvisClientError {
-            return error == .networkFailure || error == .timedOut
+            return error == .networkFailure
         }
         if let error = error as? URLError {
-            return [.notConnectedToInternet, .networkConnectionLost, .dataNotAllowed, .timedOut, .cannotConnectToHost,
+            return [.notConnectedToInternet, .networkConnectionLost, .dataNotAllowed, .cannotConnectToHost,
                     .cannotFindHost, .dnsLookupFailed].contains(error.code)
         }
         return false

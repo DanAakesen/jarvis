@@ -1,6 +1,7 @@
 import Foundation
 
-/// One stored cache entry: the encoded value, when it was fetched and the validator (ETag) the server sent.
+/// One stored cache entry: the encoded value, when the request that fetched it began and the validator (ETag) the
+/// server sent.
 public struct JarvisCacheEntry: Codable, Equatable, Sendable {
     public let data: Data
     public let fetchedAt: Date
@@ -95,7 +96,9 @@ public actor JarvisFileCacheStorage: JarvisCacheStorage {
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         var options: Data.WritingOptions = .atomic
         #if os(iOS)
-        if key == "pinnedNotePaths" { options.insert(.completeFileProtectionUntilFirstUserAuthentication) }
+        if key == "pinnedNotePaths" || key == JarvisHomeBriefingStore.copyKey {
+            options.insert(.completeFileProtectionUntilFirstUserAuthentication)
+        }
         #endif
         do { try data.write(to: url, options: options) } catch { return }
         let old = file(account, key, legacy: true)

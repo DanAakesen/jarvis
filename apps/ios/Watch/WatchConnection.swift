@@ -21,11 +21,60 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
     @Published private(set) var dashboardError: String?
     /// Why the last health read failed, shown by the Health page; nil after a good read.
     @Published private(set) var healthError: String?
-    @Published private(set) var briefError: String?
     /// Counts sign-outs. Screens that hold values of their own clear them when it changes.
     @Published private(set) var signOutGeneration = 0
     /// True from `signOut()` until a dashboard read succeeds. Read this, never the error text.
     @Published private(set) var isSignedOut = false
+    /// The Home messages Dan pressed the eye for on this Watch, and which of them were not recorded.
+    @Published private(set) var seenMarks = WatchSeenMarks()
+    /// The Done taps the Watch holds, from the Smart Stack and the task screens.
+    @Published private(set) var taskDones: [WatchTaskDoneEntry] = []
+    /// Raised each time a Done is settled. Task rows read before it are not sent; screens read again.
+    @Published private(set) var taskRevision = 0
+    enum NotificationTap: Sendable {
+        case reminder(JarvisReminderAction)
+        case respond(JarvisNotificationAction, deleteFor: UUID? = nil)
+
+        var id: String {
+            switch self {
+            case .reminder(let tap): tap.id
+            case .respond(let action, _): action.key
+            }
+        }
+
+        func request(for session: UUID) throws -> WatchRequest {
+            switch self {
+            case .reminder(let tap): return try .answerReminder(tap, session: session)
+            case .respond(let action, let approved):
+                guard approved == nil || approved == session else { throw WatchFailure.failed }
+                return try .respond(to: action, session: session, confirmDelete: approved != nil)
+            }
+        }
+
+        var retry: Self {
+            if case .respond(let action, _) = self { return .respond(action) }
+            return self
+        }
+
+        var affectsTasks: Bool {
+            switch self {
+            case .reminder, .respond(.undo, _): true
+            default: false
+            }
+        }
+
+        /// An Undo review only reads. Every other send can change something.
+        var writes: Bool {
+            if case .respond(.undo, nil) = self { return false }
+            return true
+        }
+    }
+
+    typealias NotificationReceipt = WatchNotificationQueue<NotificationTap>.Receipt
+    @Published private(set) var notificationReceipt: NotificationReceipt?
+    private var notifications = WatchNotificationQueue<NotificationTap>()
+    private var reminderSession: UUID?
+    private var foreground = UUID()
     private(set) var credentialStorageFailed = false
     var onEvent: ((WatchEvent) -> Void)?
     var onDisconnect: (() -> Void)?
@@ -33,9 +82,9 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
     private var pending: [UUID: CheckedContinuation<WatchReply, Error>] = [:]
     private var deadlines: [UUID: Task<Void, Never>] = [:]
     private var dashboardRefreshing = false
-    private var briefRefreshing = false
-    private var cachedBrief: WatchBriefSummary?
     private var cacheGeneration = UUID()
+    private var flushing: Task<Void, Never>?
+    private var taskOutcomes: [UUID: WatchTaskDoneEntry.State] = [:]
     private var disconnectTask: Task<Void, Never>?
     private var credentialRevision = WatchCredentialRevision()
     override init() {
@@ -48,6 +97,8 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
             sample.hourlySteps = [0, 0, 0, 0, 0, 100, 500, 600, 300, 100, 200, 400, 700, 500, 400, 300, 600, 700, 420, 600]
             sample.gym = 3; sample.gymGoal = 4; sample.runs = 1; sample.runGoal = 2
             sample.dailyKcal = 480; sample.weeklyKcal = 2860; sample.tasksToday = 3
+            sample.taskSummary = JarvisTaskTodaySummary(date: JarvisInsightsDates.dayKey(Date()), dueToday: 2,
+                                                        overdue: 1, completedToday: 2)
             snapshot = sample
             dashboard = WatchPreview.dashboard()
             return
@@ -62,22 +113,25 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
            data.count <= WatchLimits.payloadBytes,
            let cached = try? JSONDecoder().decode(WatchDashboardSnapshot.self, from: data), cached.version == 1 {
             saveDashboard(cached)
-            cachedBrief = cached.brief
         }
+        publishTaskQueue()
         guard WCSession.isSupported() else { return }
         WCSession.default.delegate = self; WCSession.default.activate()
     }
-    func request(_ request: WatchRequest, waitForReadiness: Bool = true, timeout: Duration? = nil) async throws -> WatchReply {
+    /// `leaving` runs once nothing but the send itself is left; if it throws, nothing is sent.
+    func request(_ request: WatchRequest, waitForReadiness: Bool = true, timeout: Duration? = nil,
+                 leaving: (@MainActor () throws -> Void)? = nil) async throws -> WatchReply {
         let epoch = cacheGeneration
         do {
-            return try await send(request, waitForReadiness: waitForReadiness, timeout: timeout)
+            return try await send(request, waitForReadiness: waitForReadiness, timeout: timeout, leaving: leaving)
         } catch let failure as WatchFailure where failure == .signInRequired {
             // A sign-in failure from an earlier account (the epoch moved on) has already been handled.
             if epoch == cacheGeneration && !isSignedOut { signOut() }
             throw failure
         }
     }
-    private func send(_ request: WatchRequest, waitForReadiness: Bool, timeout: Duration?) async throws -> WatchReply {
+    private func send(_ request: WatchRequest, waitForReadiness: Bool, timeout: Duration?,
+                      leaving: (@MainActor () throws -> Void)?) async throws -> WatchReply {
         guard request.isValid else { throw WatchFailure.invalidRequest }
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("--watch-fixture") { return try WatchPreview.reply(to: request) }
@@ -94,6 +148,8 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
         guard pending[request.id] == nil else { throw WatchFailure.busy }
         let epoch = cacheGeneration
         let data = try WatchCodec.encode(WatchWire.request(request))
+        try Task.checkCancellation()
+        try leaving?()
         let reply: WatchReply = try await withTaskCancellationHandler {
             try Task.checkCancellation()
             return try await withCheckedThrowingContinuation { continuation in
@@ -182,21 +238,6 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
         guard let data = reply.data else { throw WatchFailure.failed }
         return try JSONDecoder().decode(T.self, from: data)
     }
-    /// The Workouts list. When the iPhone could not read Apple Health, what it did read is added to the last complete
-    /// list; `reliable` is false when there is no complete list to add it to.
-    func loadWorkouts() async throws -> (rows: [[String: JSONValue]], incomplete: Bool, reliable: Bool) {
-        let reply = try await request(.init(action: .workouts))
-        guard let data = reply.data else { throw WatchFailure.failed }
-        let rows = try JSONDecoder().decode([[String: JSONValue]].self, from: data)
-        let store = WatchSnapshotStore.appGroup()
-        guard reply.partial == true else {
-            try? store?.save(data, kind: .workouts)
-            return (rows, false, true)
-        }
-        let kept = store?.load(.workouts).flatMap { try? JSONDecoder().decode([[String: JSONValue]].self, from: $0) }
-        let merged = WatchTraining.keeping(kept ?? [], adding: rows, since: WatchTraining.listStart(now: Date()))
-        return (merged, true, kept != nil)
-    }
     func refresh() async {
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("--watch-fixture") { return }
@@ -204,8 +245,104 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
         guard reachable else { return }
         async let health: Void = refreshHealth()
         async let dashboard: Void = refreshDashboard()
-        async let brief: Void = refreshBrief()
-        _ = await (health, dashboard, brief)
+        _ = await (health, dashboard)
+        await flushTaskQueue()
+    }
+    /// A Done from a task row read at `revision`, with what it came to. Nil when a send settled since that read, so the
+    /// row is out of date and nothing was recorded.
+    func completeTask(_ task: VaultTask, readAt revision: Int) async -> WatchTaskDoneEntry.State? {
+        guard !isSignedOut, let queue = WatchTaskDoneQueue.appGroup(),
+              let entry = try? queue.enqueue(task, readAt: revision) else { return nil }
+        // Shown as waiting at once, also while an earlier send still holds the line.
+        publishTaskQueue()
+        await flushTaskQueue()
+        return taskOutcomes.removeValue(forKey: entry.requestID) ?? .queued
+    }
+    /// The list's messages about taps that did not complete, once Dan has seen them.
+    func dismissTaskDones(_ taskIDs: [String]) {
+        guard let queue = WatchTaskDoneQueue.appGroup(), !taskIDs.isEmpty else { return }
+        taskIDs.forEach(queue.dismiss)
+        publishTaskQueue()
+        WidgetCenter.shared.reloadAllTimelines()
+    }
+    /// Sends the Done taps the Watch holds. Calls run one after another, each in its own task: the wrist going down must
+    /// not drop the answer to a tap that cannot be sent again.
+    func flushTaskQueue() async {
+        let previous = flushing
+        let next = Task {
+            await previous?.value
+            await sendTaskQueue()
+        }
+        flushing = next
+        await next.value
+    }
+    private func sendTaskQueue() async {
+        publishTaskQueue()
+        // A tap is only sent for a sign-in the iPhone has just confirmed; `refresh()` sends it once it has.
+        guard reachable, sessionConfirmed, !isSignedOut, let queue = WatchTaskDoneQueue.appGroup() else { return }
+        let epoch = cacheGeneration
+        var settled = false
+        await queue.flush(isCurrent: { epoch == self.cacheGeneration }, send: { request, leaving in
+            try await self.request(request) {
+                // A sign-out while the link woke cleared the queue: the earlier account's tap is not sent.
+                guard epoch == self.cacheGeneration else { throw WatchFailure.signInRequired }
+                try leaving()
+                self.publishTaskQueue()
+                WidgetCenter.shared.reloadAllTimelines()
+            }
+        }, settled: { entry in
+            self.taskOutcomes[entry.requestID] = entry.state
+            if entry.state != .queued { settled = true }
+            if entry.state == .confirmed { self.removeFromPreview(entry.id) }
+            self.publishTaskQueue()
+            WidgetCenter.shared.reloadAllTimelines()
+        })
+        // Whatever the answer: the next card must come from what the server holds now.
+        if settled, epoch == cacheGeneration {
+            async let health: Void = refreshHealth()
+            async let dashboard: Void = refreshDashboard()
+            _ = await (health, dashboard)
+        }
+    }
+    private func publishTaskQueue() {
+        let queue = WatchTaskDoneQueue.appGroup()
+        let dones = queue?.entries() ?? []
+        let revision = queue?.revision ?? 0
+        if dones != taskDones { taskDones = dones }
+        if revision != taskRevision { taskRevision = revision }
+    }
+    private func removeFromPreview(_ taskID: String) {
+        guard var value = dashboard, let list = value.todayTasks, list.tasks.contains(where: { $0.id == taskID }) else { return }
+        value.todayTasks = .init(tasks: list.tasks.filter { $0.id != taskID }, totalCount: max(0, list.totalCount - 1))
+        saveDashboard(value)
+    }
+    /// The eye on a Home message (#2690), for exactly the revision drawn. The system delivers the receipt, also later;
+    /// until the briefing says seen or the iPhone gives it up, the message reads as waiting.
+    func sendSeen(_ receipt: JarvisHomeSeenReceipt) {
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("--watch-fixture") { seenMarks.press(receipt); return }
+        #endif
+        guard !isSignedOut else { return }
+        let info = receipt.userInfo
+        guard WCSession.isSupported(), WCSession.default.activationState == .activated, !info.isEmpty else {
+            seenMarks.notRecorded(receipt)
+            return
+        }
+        seenMarks.press(receipt)
+        WCSession.default.transferUserInfo(info)
+    }
+    /// A receipt the system could not deliver: the eye is offered again.
+    nonisolated func session(_ session: WCSession, didFinish userInfoTransfer: WCSessionUserInfoTransfer, error: Error?) {
+        guard error != nil, let receipt = JarvisHomeSeenReceipt(userInfo: userInfoTransfer.userInfo) else { return }
+        Task { @MainActor in self.seenNotRecorded(receipt) }
+    }
+    /// The iPhone will not record it: the eye is offered again.
+    nonisolated func session(_ session: WCSession, didReceiveUserInfo userInfo: [String: Any]) {
+        guard let receipt = JarvisHomeSeenReceipt(notRecordedUserInfo: userInfo) else { return }
+        Task { @MainActor in self.seenNotRecorded(receipt) }
+    }
+    private func seenNotRecorded(_ receipt: JarvisHomeSeenReceipt) {
+        if !isSignedOut { seenMarks.notRecorded(receipt) }
     }
     func maintainConnection() async {
         #if DEBUG
@@ -218,12 +355,14 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
             if WCSession.default.activationState == .notActivated { WCSession.default.activate() }
             let current = WCSession.default.activationState == .activated && WCSession.default.isReachable
             if current != reachable { updateReachability() }
-            if reachable && (first || dashboardError != nil || dashboard?.isCurrent(at: Date()) != true || snapshot?.isCurrent(at: Date()) != true) {
+            if reachable && (first || dashboardError != nil || dashboard?.isCurrent(at: Date()) != true || snapshot?.isCurrent(at: Date()) != true ||
+                             WatchTaskDoneQueue.appGroup()?.previewIsStale == true) {
                 await refresh()
             } else if reachable && snapshot?.trainingIncomplete == true {
                 // Ask again until the iPhone can read Apple Health and its uploaded rows.
                 await refreshHealth()
             }
+            await flushTaskQueue()
             first = false
             do { try await Task.sleep(for: .seconds(15)) } catch { return }
             connecting = false
@@ -241,17 +380,111 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
             healthError = (error as? WatchFailure)?.message ?? WatchFailure.failed.message
         }
     }
+    /// One live check can serve several taps. A Watch previously told to sign out must check again.
+    private var confirmedAccount: UUID? { !isSignedOut && sessionConfirmed ? reminderSession : nil }
+
+    func receiveNotification(_ tap: NotificationTap, receivedAt: Date = Date(), label: String? = nil,
+                             session: UUID? = nil, unconfirmed: Bool = false) {
+        guard notifications.enqueue(tap, key: tap.id, retry: tap.retry, receivedAt: receivedAt,
+                                    session: session ?? reminderSession, label: label,
+                                    unconfirmed: unconfirmed) else { return }
+        if confirmedAccount != nil { deliverNotification() }
+        else { Task { await refreshDashboard() } }
+    }
+
+    private func showNotification() {
+        guard notificationReceipt == nil, let next = notifications.receipts.first else { return }
+        notificationReceipt = next
+    }
+
+    func dismissNotification(_ id: UUID) {
+        guard notificationReceipt?.id == id else { return }
+        notifications.dismiss(id)
+        notificationReceipt = nil
+        // Let SwiftUI dismiss the previous alert before presenting the next one.
+        Task { await Task.yield(); showNotification() }
+    }
+
+    func notificationTitle(_ receipt: NotificationReceipt?) -> String {
+        receipt?.title(confirmed: confirmedAccount) ?? "Notification"
+    }
+
+    private func deliverNotification() {
+        let session = confirmedAccount
+        guard let item = notifications.next(confirmed: session, now: Date()), let session else {
+            showNotification()
+            return
+        }
+        let tap = item.tap
+        let epoch = cacheGeneration
+        let wake = foreground
+        Task {
+            let dispatched: Bool
+            do {
+                let reply = try await request(tap.request(for: session), leaving: {
+                    guard self.cacheGeneration == epoch, self.foreground == wake else { throw CancellationError() }
+                    try self.notifications.leaving(item, confirmed: self.confirmedAccount, now: Date())
+                })
+                guard let data = reply.data, epoch == cacheGeneration, reminderSession == session else {
+                    throw WatchFailure.failed
+                }
+                switch tap {
+                case .reminder:
+                    let result = try JSONDecoder().decode(JarvisReminderOutcome.self, from: data)
+                    dispatched = notifications.finish(item, message: result.message, retry: result.canRetry,
+                                                     showTasks: result.shouldOpenTasks, unconfirmed: !result.isSettled)
+                case .respond(let action, let approved):
+                    let result = try JSONDecoder().decode(JarvisNotificationResult.self, from: data)
+                    if case .undoPreview(let title) = result, case .undo = action, approved == nil {
+                        if wake == foreground, confirmedAccount == session {
+                            _ = notifications.finish(item, message: "Delete this task to undo its creation?\n" + title,
+                                                     confirmDelete: .respond(action, deleteFor: session))
+                        } else {
+                            _ = notifications.finish(item, message: "Task not deleted.", retry: true)
+                        }
+                        showNotification()
+                        deliverNotification()
+                        return
+                    }
+                    // A Retry whose read-back failed keeps its button. Checking again never repeats a saved change.
+                    dispatched = notifications.finish(
+                        item, message: result.message,
+                        retry: result.canRetry || (item.unconfirmed && result == .unverified),
+                        unconfirmed: !result.isSettled && (item.unconfirmed || tap.writes))
+                }
+            } catch {
+                guard epoch == cacheGeneration else { return }
+                dispatched = notifications.finish(item, message: "Couldn’t confirm the result. Check Jarvis on your iPhone.",
+                                                 retry: session == reminderSession,
+                                                 unconfirmed: item.unconfirmed || tap.writes)
+            }
+            showNotification()
+            if dispatched, tap.affectsTasks {
+                // A lost response can also mean the task changed. Invalidate rows before asking for a new preview.
+                WatchTaskDoneQueue.appGroup()?.invalidateTaskRows()
+                publishTaskQueue()
+                await refreshDashboard()
+            }
+            deliverNotification()
+        }
+    }
+
     func refreshDashboard() async {
         guard !dashboardRefreshing else { return }
         dashboardRefreshing = true
-        defer { dashboardRefreshing = false }
+        defer { dashboardRefreshing = false; deliverNotification() }
         let epoch = cacheGeneration
         do {
-            var value: WatchDashboardSnapshot = try await load(.dashboard)
+            let revision = WatchTaskDoneQueue.appGroup()?.revision ?? 0
+            let reply = try await request(.init(action: .dashboard))
+            guard let data = reply.data else { throw WatchFailure.failed }
+            let value = try JSONDecoder().decode(WatchDashboardSnapshot.self, from: data)
             guard epoch == cacheGeneration else { return }
-            if let cachedBrief, value.brief == nil || cachedBrief.generatedAt > value.brief!.generatedAt {
-                value.brief = cachedBrief
-            }
+            reminderSession = reply.reminderSession
+            notifications.confirmed(reminderSession)
+            notificationReceipt = notifications.receipts.first
+            // Only a preview asked for after the last send may offer Done again.
+            if value.todayTasks != nil { WatchTaskDoneQueue.appGroup()?.previewRead(at: revision) }
             saveDashboard(value)
             dashboardError = nil
             // Only a dashboard read proves the iPhone's backend session: other replies (health, voice, dictation) can be
@@ -271,25 +504,11 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
         await refreshDashboard()
     }
     /// The Watch left the front: whether the iPhone is still signed in must be read again before a link may open.
-    func sessionNeedsRecheck() { sessionConfirmed = false }
-    func refreshBrief(force: Bool = false) async {
-        guard !briefRefreshing else { return }
-        if !force, let cachedBrief, cachedBrief.isCurrent(at: Date()) { return }
-        briefRefreshing = true
-        defer { briefRefreshing = false }
-        let epoch = cacheGeneration
-        do {
-            let value: WatchBriefSummary = try await load(.brief)
-            guard epoch == cacheGeneration else { return }
-            cachedBrief = value
-            var current = dashboard ?? WatchDashboardSnapshot(now: value.generatedAt)
-            current.brief = value
-            saveDashboard(current)
-            briefError = nil
-        } catch {
-            if (error as? WatchFailure) == .signInRequired { return }
-            briefError = (error as? WatchFailure)?.message ?? WatchFailure.failed.message
-        }
+    func sessionNeedsRecheck() {
+        sessionConfirmed = false
+        foreground = UUID()
+        notifications.background()
+        notificationReceipt = notifications.receipts.first
     }
     func loadAgenda(offset: Int = 0) async throws -> WatchAgendaPage {
         try await page(.agenda, options: .init(offset: offset))
@@ -319,9 +538,10 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
         guard incoming.version == 1 else { return }
         var value = incoming
         if let old = snapshot {
-            guard incoming.generatedAt >= old.generatedAt else { return }
+            guard old.accepts(incoming) else { return }
             value = incoming.retaining(old)
         }
+        value.newestReadAt = max(incoming.newestReadAt ?? incoming.generatedAt, incoming.generatedAt)
         persist(value)
         WidgetCenter.shared.reloadAllTimelines()
     }
@@ -344,25 +564,25 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
         guard epoch == cacheGeneration,
               let updated = WatchHealthSnapshot.applying(reading, to: snapshot), updated != snapshot else { return }
         persist(updated)
-        WidgetCenter.shared.reloadTimelines(ofKind: WatchComplicationKind.steps)
+        WidgetCenter.shared.reloadTimelines(ofKind: WatchComplicationKind.today)
+        WidgetCenter.shared.reloadTimelines(ofKind: WatchComplicationKind.healthCard)
     }
     private func saveDashboard(_ incoming: WatchDashboardSnapshot) {
         guard incoming.version == 1 else { return }
         var value = incoming
         if let old = dashboard {
-            let onlyBrief = old.agenda == nil && old.bodyFat == nil && old.todayTasks == nil &&
-                old.upcomingTasks == nil && old.notes == nil && old.nutrition == nil
-            guard onlyBrief || incoming.generatedAt >= old.generatedAt else { return }
+            let empty = old.agenda == nil && old.bodyFat == nil && old.todayTasks == nil &&
+                old.upcomingTasks == nil && old.notes == nil && old.composition == nil
+            guard empty || incoming.generatedAt >= old.generatedAt else { return }
             var retained = false
             if value.agenda == nil, let v = old.agenda { value.agenda = v; retained = true }
             if value.bodyFat == nil, let v = old.bodyFat { value.bodyFat = v; retained = true }
             if value.todayTasks == nil, let v = old.todayTasks { value.todayTasks = v; retained = true }
             if value.upcomingTasks == nil, let v = old.upcomingTasks { value.upcomingTasks = v; retained = true }
             if value.notes == nil, let v = old.notes { value.notes = v; retained = true }
-            if value.nutrition == nil, let v = old.nutrition { value.nutrition = v; retained = true }
-            if let brief = old.brief, value.brief == nil || brief.generatedAt > value.brief!.generatedAt {
-                value.brief = brief
-            }
+            // Carries its own read time; yesterday's events never go on today's ring.
+            if value.composition == nil { value.composition = old.composition }
+            if value.dayEvents == nil, value.dayStart == old.dayStart { value.dayEvents = old.dayEvents }
             // The Home briefing is replaced, never kept longer than the iPhone says: the copy handed over last wins.
             value.homeBriefing = WatchHomeBriefing.newer(incoming.homeBriefing, old.homeBriefing)
             if retained { value.generatedAt = old.generatedAt }
@@ -385,18 +605,23 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
     /// cached value, the drafts on disk and the shared snapshots, and publishes `isSignedOut`. Drafts are also refused
     /// by their writers while signed out, because a failed request resumes after this returns.
     func signOut() {
+        notifications.signOut()
+        notificationReceipt = notifications.receipts.first
+        reminderSession = nil
         cacheGeneration = UUID()
         isSignedOut = true
         sessionConfirmed = false
         dashboardError = WatchFailure.signInRequired.message
         healthError = nil
-        briefError = nil
         for id in Array(pending.keys) { complete(id, .failure(WatchFailure.signInRequired)) }
         WatchLocalDrafts.discardAll()
         WatchDirectDictation.clear()
         onSignOut?()
-        snapshot = nil; dashboard = nil; cachedBrief = nil
+        snapshot = nil; dashboard = nil; seenMarks = .init()
         WatchSnapshotStore.appGroup()?.clear()
+        WatchTaskDoneQueue.appGroup()?.clear()
+        taskOutcomes = [:]
+        publishTaskQueue()
         JarvisSharedThemeProfile.clear()
         themeProfile = .init()
         signOutGeneration += 1
@@ -502,7 +727,6 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
             if let dashboardData, dashboardData.count <= WatchLimits.payloadBytes,
                let value = try? JSONDecoder().decode(WatchDashboardSnapshot.self, from: dashboardData) {
                 self.saveDashboard(value)
-                self.cachedBrief = self.dashboard?.brief
             }
         }
     }

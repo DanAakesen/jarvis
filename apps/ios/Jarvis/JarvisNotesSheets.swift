@@ -15,7 +15,6 @@ struct JarvisFolderChooserSheet: View {
     @Environment(\.jarvisTheme) private var theme
     let client: JarvisNotesClient
     let copy: JarvisNotesCopy
-    let initial: String
     @Binding var stagedFolders: [String]
     var allowsNewFolder = true
     let onChoose: (String) -> Void
@@ -37,7 +36,6 @@ struct JarvisFolderChooserSheet: View {
     ) {
         self.client = client
         self.copy = copy
-        self.initial = initial
         self.allowsNewFolder = allowsNewFolder
         _stagedFolders = stagedFolders
         self.onChoose = onChoose

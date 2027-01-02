@@ -5,16 +5,12 @@ import SwiftUI
 /// Chart sizes the Health cards draw with. Spacing, radius and text always come from the theme.
 enum JarvisHealthLayout {
     static let weekBarHeight: CGFloat = 96
-    static let miniBarHeight: CGFloat = 26
-    static let miniBarWidth: CGFloat = 5
     static let hypnogramHeight: CGFloat = 108
     static let hypnogramLabelWidth: CGFloat = 44
     static let trainingBarsHeight: CGFloat = 72
-    static let squareSize: CGFloat = 11
     static let dotSize: CGFloat = 8
     static let targetLineWidth: CGFloat = 1
     static let numberColumnWidth: CGFloat = 52
-    static let heartChartHeight: CGFloat = 96
     /// The Overview's sleep chart.
     static let overviewNightsHeight: CGFloat = 104
 }
@@ -60,20 +56,10 @@ struct JarvisHealthFormat {
         return magnitude
     }
 
-    /// 9000 reads as 9.0k; smaller values keep their digits.
-    func thousands(_ value: Double) -> String {
-        value >= 1000 ? number(value / 1000, fraction: 1) + "k" : number(value)
-    }
-
     /// 7.13 hours read as 7 h 08.
     func hours(_ value: Double) -> String {
         let minutes = Int((max(0, value) * 60).rounded())
         return String(format: "%d h %02d", minutes / 60, minutes % 60)
-    }
-
-    func minutes(_ value: Double) -> String {
-        let total = Int(max(0, value).rounded())
-        return total >= 60 ? String(format: "%d h %02d", total / 60, total % 60) : "\(total) min"
     }
 
     func day(_ day: String) -> String {

@@ -123,6 +123,33 @@ enum JarvisWidgetSamples {
         )
     }
 
+    /// Made-up release figures for the gallery: Now and a few uploads and server releases, one of them failed.
+    static var releases: JarvisReleaseWidgetData {
+        func figures(_ values: [Int], added: [Int] = [0, 0, 0, 0], removed: [Int] = [0, 0, 0, 0])
+            -> [JarvisReleaseWidgetData.Figure] {
+            values.indices.map { .init(total: values[$0], added: added[$0], removed: removed[$0]) }
+        }
+        let names: [(String, JarvisReleaseWidgetData.Mark)] = [
+            ("Server", .server), ("Build 12", .testflight), ("Build 11", .failed), ("Runner", .server),
+            ("Build 10", .testflight), ("Server", .server), ("Build 9", .testflight), ("Server", .unconfirmed),
+            ("Build 8", .testflight), ("Build 7", .testflight),
+        ]
+        let rows = names.enumerated().map { index, row in
+            JarvisReleaseWidgetData.Release(
+                id: String(index), name: row.0, mark: row.1,
+                at: now.addingTimeInterval(-Double(index + 1) * 40 * 60),
+                figures: figures(
+                    [12, 5 + index, 9 - index / 2, 4], added: [0, index % 3 == 0 ? 1 : 0, index % 2, 0],
+                    removed: [0, index % 3 == 1 ? 2 : 0, 0, 0]))
+        }
+        return JarvisReleaseWidgetData(
+            projectID: "1", doneHours: 48, timeZone: TimeZone.current.identifier, observedAt: now,
+            isServerStale: false, now: figures([12, 4, 10, 4], removed: [0, 1, 0, 0]),
+            today: figures([12, 4, 10, 4], added: [2, 5, 6, 3], removed: [0, 4, 2, 1]),
+            day: FactoryTimelineClock(timeZone: TimeZone.current.identifier, now: now, locale: .current).day(now),
+            todayFrom: nil, releases: rows)
+    }
+
     static func entry(
         gym: JarvisWidgetViewState<JarvisGymWidgetData>? = nil,
         factory: JarvisWidgetViewState<JarvisFactoryWidgetData>? = nil,
@@ -131,6 +158,7 @@ enum JarvisWidgetSamples {
         agenda: JarvisWidgetViewState<JarvisAgendaWidgetData>? = nil,
         briefing: JarvisWidgetViewState<JarvisHomeBriefingWidgetData>? = nil,
         delivery: JarvisWidgetViewState<JarvisDeliveryWidgetData>? = nil,
+        releases: JarvisWidgetViewState<JarvisReleaseWidgetData>? = nil,
         language: JarvisAppLanguage = .en
     ) -> JarvisWidgetEntry {
         var entry = JarvisWidgetEntry(
@@ -143,6 +171,7 @@ enum JarvisWidgetSamples {
         entry.agenda = agenda ?? .content(Self.agenda, isStale: false)
         entry.briefing = briefing ?? .content(Self.homeBriefing, isStale: false)
         entry.delivery = delivery ?? .content(Self.delivery, isStale: false)
+        entry.releases = releases ?? .content(Self.releases, isStale: false)
         // A populated gallery illustration; missing readings in real snapshots stay missing.
         switch entry.gym {
         case .loading: entry.composition = .loading

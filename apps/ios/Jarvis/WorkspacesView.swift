@@ -1,3 +1,4 @@
+import CryptoKit
 import JarvisCore
 import SwiftUI
 
@@ -9,6 +10,31 @@ private enum WorkspacesMetrics {
 }
 
 struct WorkspacesView: View {
+    @MainActor final class Memory {
+        var query = ""
+        var kind: SavedWorkspaceKind?
+        var items: [SavedWorkspaceItem]?
+        var hasMore = false
+    }
+
+    private let memory: Memory
+
+    init(runtime: WorkspaceRuntime, memory: Memory? = nil) {
+        let memory = memory ?? Memory()
+        self.runtime = runtime
+        self.memory = memory
+        _query = State(initialValue: memory.query)
+        _selectedKind = State(initialValue: memory.kind)
+        _previousQuery = State(initialValue: normalizedQuery(memory.query))
+        if let page = memory.items, runtime.workspacesClient != nil {
+            _items = State(initialValue: page)
+            _hasLoadedPage = State(initialValue: true)
+            _hasMore = State(initialValue: memory.hasMore)
+            _loadedFilterKey = State(initialValue: "\(normalizedQuery(memory.query))|\(memory.kind?.rawValue ?? "")")
+            _loadState = State(initialValue: .ready)
+        }
+    }
+
     @ObservedObject var runtime: WorkspaceRuntime
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.jarvisTheme) private var theme
@@ -18,6 +44,8 @@ struct WorkspacesView: View {
     @State private var query = ""
     @State private var selectedKind: SavedWorkspaceKind?
     @State private var reloadID = 0
+    @State private var handledReload = 0
+    @State private var previousQuery = ""
     @State private var loadedFilterKey = ""
     @State private var hasLoadedPage = false
     @State private var loadRequestID = UUID()
@@ -42,9 +70,19 @@ struct WorkspacesView: View {
                 .padding(.top, theme.spacing.large / 2)
                 .padding(.bottom, theme.spacing.large / 2)
         }
-        .task(id: "\(query)|\(selectedKind?.rawValue ?? "")|\(reloadID)") {
+        .onDisappear {
+            memory.query = query
+            memory.kind = selectedKind
+            memory.items = isCurrentFilter && hasLoadedPage ? items : nil
+            memory.hasMore = hasMore
+        }
+        .task(id: "\(filterKey)|\(reloadID)") {
             do {
-                let filterKey = "\(query)|\(selectedKind?.rawValue ?? "")"
+                let search = normalizedQuery(query)
+                let typing = !search.isEmpty && search != previousQuery
+                previousQuery = search
+                let force = handledReload != reloadID
+                handledReload = reloadID
                 if loadedFilterKey != filterKey {
                     items = []
                     hasLoadedPage = false
@@ -52,8 +90,11 @@ struct WorkspacesView: View {
                     hasMore = false
                     loadState = .loading
                 }
-                try await Task.sleep(for: .milliseconds(WorkspacesMetrics.searchDebounceMilliseconds))
-                await load(force: reloadID > 0)
+                if typing, !force {
+                    try await Task.sleep(for: .milliseconds(WorkspacesMetrics.searchDebounceMilliseconds))
+                }
+                try Task.checkCancellation()
+                await load(force: force)
             } catch {
                 return
             }
@@ -140,7 +181,7 @@ struct WorkspacesView: View {
         .padding(.bottom, theme.spacing.large / 2)
     }
 
-    private var filterKey: String { "\(query)|\(selectedKind?.rawValue ?? "")" }
+    private var filterKey: String { "\(normalizedQuery(query))|\(selectedKind?.rawValue ?? "")" }
     private var isCurrentFilter: Bool { loadedFilterKey == filterKey }
     private var isInitialLoading: Bool { !isCurrentFilter || (loadState == .loading && !hasLoadedPage) }
 
@@ -156,7 +197,7 @@ struct WorkspacesView: View {
                             id: kind.rawValue,
                             value: isCurrentFilter && hasLoadedPage ? items.filter { $0.kind == kind }.count : nil,
                             label: kindLabel(kind), systemImage: symbol(for: kind),
-                            isLoading: loadState == .loading || !isCurrentFilter
+                            isLoading: isInitialLoading
                         )
                     },
                     language: language
@@ -168,9 +209,6 @@ struct WorkspacesView: View {
             if isInitialLoading {
                 JarvisLoadingView(title: text(.loading), size: .inline)
                     .accessibilityIdentifier("workspaces.loading")
-            } else if loadState == .loading {
-                JarvisLoadingView(title: text(.loading), size: .inline)
-                    .accessibilityIdentifier("workspaces.refreshing")
             }
             if let notice {
                 Text(notice).font(JarvisFont.font(.bodySmall)).foregroundStyle(JarvisTextTone.secondary.style)
@@ -229,7 +267,6 @@ struct WorkspacesView: View {
             }
         }
         .listStyle(.plain)
-        .scrollContentBackground(.hidden)
         .refreshable { await load(force: true) }
     }
 
@@ -381,7 +418,9 @@ struct WorkspacesView: View {
         notice = nil
         let requestedQuery = normalizedQuery(query)
         let requestedKind = selectedKind
-        let repository: JarvisRepository<[SavedWorkspaceItem]> = await JarvisAppCache.repository(.workspaces, scope: requestedFilter) { _ in
+        // The file cache hex-encodes scope names. A full query can exceed a file name even before encoding.
+        let scope = requestedQuery.isEmpty ? requestedFilter : SHA256.hash(data: Data(requestedFilter.utf8)).map { String(format: "%02x", $0) }.joined()
+        let repository: JarvisRepository<[SavedWorkspaceItem]> = await JarvisAppCache.repository(.workspaces, scope: scope) { _ in
             .modified(try await client.search(query: requestedQuery, kind: requestedKind), validator: nil)
         }
         guard !Task.isCancelled, loadRequestID == requestID, filterKey == requestedFilter else { return }
@@ -389,14 +428,18 @@ struct WorkspacesView: View {
             guard !Task.isCancelled, loadRequestID == requestID, filterKey == requestedFilter else { return }
             switch update {
             case .cached(let page, let isStale):
-                if !hasLoadedPage { applyFirstPage(page) }
-                else if !isStale { loadState = .ready }
+                if !hasLoadedPage || !isStale { applyFirstPage(page) }
             case .fresh(let page):
                 applyFirstPage(page)
             case .refreshing:
                 break
             case .failed(let error, _):
                 signInRequired = (error as? JarvisClientError) == .signInRequired
+                if JarvisReadFailure.withdrawsValue(error) {
+                    items = []
+                    hasLoadedPage = false
+                    hasMore = false
+                }
                 loadState = hasLoadedPage ? .stale : .error
                 notice = hasLoadedPage ? text(.offlineNotice) : nil
             }
@@ -424,17 +467,19 @@ struct WorkspacesView: View {
             return
         }
         loadingOlder = true
+        let requestID = loadRequestID
         let requestedFilter = "\(query)|\(selectedKind?.rawValue ?? "")"
         defer { loadingOlder = false }
         do {
             let page = try await client.search(query: normalizedQuery(query), kind: selectedKind, before: oldest.createdAt)
-            guard !Task.isCancelled, requestedFilter == "\(query)|\(selectedKind?.rawValue ?? "")" else { return }
+            guard !Task.isCancelled, requestID == loadRequestID,
+                  requestedFilter == "\(query)|\(selectedKind?.rawValue ?? "")" else { return }
             let knownIDs = Set(items.map(\.id))
             items.append(contentsOf: page.filter { !knownIDs.contains($0.id) })
             hasMore = page.count >= JarvisWorkspacesClient.pageSize
             notice = nil
         } catch {
-            guard !Task.isCancelled, requestedFilter == filterKey else { return }
+            guard !Task.isCancelled, requestID == loadRequestID, requestedFilter == filterKey else { return }
             notice = text(.olderLoadFailed)
         }
     }
@@ -450,8 +495,7 @@ struct WorkspacesView: View {
         } catch {
             if let workspaceError = error as? WorkspacesClientError,
                workspaceError == .itemNotFound {
-                items.removeAll { $0.id == item.id }
-                notice = text(.itemUnavailable)
+                await forget(item, unavailable: true)
             } else {
                 notice = text(.openFailed)
             }
@@ -475,8 +519,7 @@ struct WorkspacesView: View {
         } catch {
             if let workspaceError = error as? WorkspacesClientError,
                workspaceError == .itemNotFound {
-                items.removeAll { $0.id == item.id }
-                notice = text(.itemUnavailable)
+                await forget(item, unavailable: true)
             } else {
                 notice = text(.pinFailed)
             }
@@ -503,8 +546,7 @@ struct WorkspacesView: View {
         } catch {
             if let workspaceError = error as? WorkspacesClientError,
                workspaceError == .itemNotFound {
-                items.removeAll { $0.id == item.id }
-                notice = text(.itemUnavailable)
+                await forget(item, unavailable: true)
             } else {
                 notice = text(.titleSaveFailed)
             }
@@ -513,33 +555,38 @@ struct WorkspacesView: View {
 
     private func remove(_ item: SavedWorkspaceItem) async {
         guard let client = runtime.workspacesClient, !busyItems.contains(item.id) else { return }
-        let requestedFilter = filterKey
         setBusy(item.id, true)
         defer {
             setBusy(item.id, false)
         }
         do {
             try await client.remove(item)
-            if filterKey == requestedFilter {
-                loadRequestID = UUID()
-                loadState = .ready
-            }
-            items.removeAll { $0.id == item.id }
-            await JarvisAppCache.invalidateAll(.workspaces)
-            if openedItemID == item.id {
-                openedFeedbackTask?.cancel()
-                openedItemID = nil
-            }
-            notice = text(.removed)
+            await forget(item, unavailable: false)
         } catch {
             if let workspaceError = error as? WorkspacesClientError,
                workspaceError == .itemNotFound {
-                items.removeAll { $0.id == item.id }
-                notice = text(.itemUnavailable)
+                await forget(item, unavailable: true)
             } else {
                 notice = text(.removeFailed)
             }
         }
+    }
+
+    /// A confirmed deletion also retires searches that began before it, including a saved page
+    /// if the owner left while the request was in flight. A transient failure keeps both copies.
+    private func forget(_ item: SavedWorkspaceItem, unavailable: Bool) async {
+        if items.contains(where: { $0.id == item.id }) {
+            loadRequestID = UUID()
+            items.removeAll { $0.id == item.id }
+            loadState = .ready
+        }
+        memory.items?.removeAll { $0.id == item.id }
+        if openedItemID == item.id {
+            openedFeedbackTask?.cancel()
+            openedItemID = nil
+        }
+        notice = text(unavailable ? .itemUnavailable : .removed)
+        await JarvisAppCache.invalidateAll(.workspaces)
     }
 
     private func replace(_ updated: SavedWorkspaceItem) {
@@ -572,12 +619,7 @@ struct WorkspacesView: View {
     }
 
     private func date(from value: String) -> Date {
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = fractional.date(from: value) { return date }
-        let standard = ISO8601DateFormatter()
-        standard.formatOptions = [.withInternetDateTime]
-        return standard.date(from: value) ?? .distantPast
+        JarvisInsightsDates.parse(value) ?? .distantPast
     }
 
     private func formatWhen(_ value: String) -> String {

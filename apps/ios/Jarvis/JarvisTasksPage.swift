@@ -17,7 +17,12 @@ struct JarvisTasksPage: View {
     let onSort: (JarvisTaskSort) -> Void
     let onPin: (VaultTask, Bool) -> Void
     let onChanged: () -> Void
+    /// Puts a list the page read itself on screen.
+    let onListRead: (VaultTaskList) -> Void
     let onRefresh: () async -> Void
+    /// Reads the tasks again if the copy at hand predates that moment or disagrees with a pin change; nil reads only
+    /// what pin changes require, however old the copy is.
+    let onRevalidate: (Date?) async -> Void
     let onRetry: () -> Void
     let onOpenSource: (VaultTask) -> Void
 
@@ -25,11 +30,20 @@ struct JarvisTasksPage: View {
     @Environment(\.jarvisTheme) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
-    @StateObject private var controller = JarvisTasksController()
-    @State private var openID: String?
-    @State private var draft: JarvisTaskDraft?
-    @State private var isCreating = false
+    @Environment(\.jarvisShell) private var shell
+    @ObservedObject var controller: JarvisTasksController
+    let onLeave: () -> Void
+    private var openID: String? {
+        get { controller.openID }
+        nonmutating set { controller.openID = newValue }
+    }
+    private var draft: JarvisTaskDraft? {
+        get { controller.draft }
+        nonmutating set { controller.draft = newValue }
+    }
+    private var isCreating: Bool { controller.isCreating }
     @State private var openSwipe: JarvisOpenSwipeRow?
+    @State private var leftAt: Date?
     @State private var editingGroceries = false
     @FocusState private var composing: Bool
     #if DEBUG && targetEnvironment(simulator)
@@ -103,9 +117,13 @@ struct JarvisTasksPage: View {
                         content(sections)
                     }
                     .padding(.horizontal, JarvisTaskMetrics.pageGutter)
-                    .padding(.bottom, showsFloating ? JarvisTaskMetrics.touch + JarvisTaskMetrics.inset * 2 : 0)
+                    // While the call dock is shown, its room already ends the rows above the floating add button.
+                    .padding(.bottom, showsFloating && shell?.callDockTop == nil
+                        ? JarvisTaskMetrics.touch + JarvisTaskMetrics.inset * 2 : 0)
                     .environment(\.jarvisOpenSwipeRow, $openSwipe)
                 }
+                .jarvisDockArea()
+                .jarvisRememberScroll(controller.scroll, key: scope.rawValue, ready: list != nil)
                 .overlay(alignment: .bottom) {
                     if showsFloating { floating }
                 }
@@ -129,12 +147,34 @@ struct JarvisTasksPage: View {
                 )
             }
         }
-        .onChange(of: list?.items.map(\.id) ?? []) { _, ids in controller.prune(keeping: Set(ids)) }
+        .onChange(of: controller.listRevision) { onChanged() }
+        .onChange(of: list?.items.map(\.id), initial: true) { _, ids in
+            guard let ids else { return }
+            controller.prune(keeping: Set(ids))
+            if let id = openID, !ids.contains(id) { openID = nil }
+        }
         .onChange(of: scenePhase) { _, phase in
             // A complete or delete that is still waiting for its Undo is sent before the app can be closed.
-            if phase == .background { controller.flushPendingForBackground() }
+            if phase == .background {
+                controller.flushPendingForBackground()
+                leftAt = Date()
+            }
+            // Another device may have changed tasks and pins while the app was away.
+            if phase == .active, let since = leftAt {
+                leftAt = nil
+                Task { await onRevalidate(since) }
+            }
         }
-        .onDisappear { controller.flushPending() }
+        // Also after an unchanged sync, so a required read that failed is retried while the page is open.
+        .onReceive(NotificationCenter.default.publisher(for: .jarvisNotePreferencesSynced)) { _ in
+            if JarvisSharedNotes.shared.taskPinChanges.readNeeded(for: list?.items) != nil {
+                Task { await onRevalidate(nil) }
+            }
+        }
+        .onDisappear {
+            onLeave()
+            controller.flushPending()
+        }
         .task {
             await JarvisGroceryCoordinator.shared.reload()
             await JarvisGroceryCoordinator.shared.resume()
@@ -302,6 +342,7 @@ struct JarvisTasksPage: View {
             .id(task.id)
         } else {
             let isPinned = pinned.contains(task.pinKey)
+            let pinTitle = isPinned ? copy.unpinTask : copy.pinTask
             JarvisTaskListRow(
                 task: task,
                 detail: JarvisTaskFormat.scope(task.scope, copy: copy),
@@ -309,11 +350,15 @@ struct JarvisTasksPage: View {
                 isLate: isLate, isLocked: locked, completeLabel: copy.complete,
                 identifier: "notes.task.row.\(task.id)",
                 onToggle: { controller.requestComplete(task, title: JarvisTaskTitle.plain(task.text), context) },
-                onOpen: { open(task) }
+                onOpen: { open(task) },
+                pin: JarvisTaskPinControl(
+                    isPinned: isPinned, title: pinTitle, identifier: "notes.task.row.\(task.id).pin",
+                    isDisabled: locked
+                ) { onPin(task, !isPinned) }
             )
             .jarvisTaskSwipe(leading: leadingActions(task), trailing: trailingActions(task), isEnabled: !locked)
             .contextMenu {
-                Button(isPinned ? copy.unpin : copy.pin, systemImage: isPinned ? JarvisTaskMetrics.unpin : JarvisTaskMetrics.pin) {
+                Button(pinTitle, systemImage: isPinned ? JarvisTaskMetrics.unpin : JarvisTaskMetrics.pin) {
                     onPin(task, !isPinned)
                 }
                 Button(copy.openNote, systemImage: JarvisTaskMetrics.sourceIcon) { onOpenSource(task) }
@@ -395,17 +440,17 @@ struct JarvisTasksPage: View {
     }
 
     private func submit() {
-        guard let value = draft else { return }
+        guard var value = draft else { return }
         // Return on an empty or too short title leaves the card and its keyboard bar as they are.
         guard !isCreating, value.isValid(today: today), !controller.createUnconfirmed else { return }
+        value.sentOn = value.sentOn ?? today
+        draft = value
         let result = value.resolved(today: today)
-        isCreating = true
         Task {
             let created = await controller.create(
                 text: result.title, scope: result.scope, due: result.due, time: result.time,
                 priority: result.priority == .normal ? nil : result.priority, context
             )
-            isCreating = false
             if created { cancelDraft() }
         }
     }
@@ -413,11 +458,43 @@ struct JarvisTasksPage: View {
     @ViewBuilder private var newTaskGroup: some View {
         VStack(alignment: .leading, spacing: JarvisTaskMetrics.gapSmall) {
             JarvisGroupHeading(title: copy.newTask)
+            if controller.createUnconfirmed { unconfirmedNotice }
             JarvisPanel(isFlush: true) {
                 JarvisTaskNewCard(
                     draft: draftBinding, today: today, copy: copy, isSaving: isCreating, focus: $composing,
                     onSubmit: submit, onCancel: cancelDraft
                 )
+            }
+        }
+    }
+
+    /// The way out of an unclear Add: look at a freshly read list first, then choose to send it once more.
+    private var unconfirmedNotice: some View {
+        let canAdd = controller.add.canAddAgain(showing: list, filter: scope)
+        let isChecking = controller.add.isChecking
+        let hint: JarvisNotesLocalizationKey = list?.truncated == true ? .addListPartial : .addUnconfirmedHint
+        return JarvisStatusBanner(
+            systemImage: JarvisTaskMetrics.problem,
+            title: copy[canAdd ? .addCheckedTitle : isChecking ? .addChecking : .addUnconfirmedTitle],
+            message: canAdd ? copy[.addCheckedHint] : controller.checkFailure ?? copy[hint],
+            actionTitle: isChecking ? nil : copy[canAdd ? .addAgain : .checkList],
+            action: {
+                guard canAdd else { return checkList() }
+                guard draft?.isValid(today: today) == true else { return }
+                controller.allowAnotherAdd(showing: list, filter: scope)
+                submit()
+            }
+        )
+        .accessibilityIdentifier("notes.task.new.unconfirmed")
+    }
+
+    /// The task may be a Work or a Personal one, so the fresh list is shown with both and without the keyboard.
+    private func checkList() {
+        Task {
+            await controller.checkAdd(context) { fresh in
+                scope = .all
+                composing = false
+                onListRead(fresh)
             }
         }
     }
@@ -431,12 +508,12 @@ struct JarvisTasksPage: View {
     @ViewBuilder private var floating: some View {
         HStack(alignment: .bottom, spacing: JarvisTaskMetrics.gap) {
             if let toast = controller.toast {
-                toastView(toast)
+                toastView(toast).jarvisDockRaised()
             } else {
                 Spacer(minLength: 0)
             }
             if draft == nil, openID == nil, !editingGroceries {
-                addButton
+                addButton.jarvisScreenPanel()
             }
         }
         .padding(.horizontal, JarvisTaskMetrics.pageGutter)

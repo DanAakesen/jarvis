@@ -17,14 +17,14 @@ private func homeWidget<Content: View>(
             .modifier(JarvisWidgetContentInset(family: family))
             .jarvisWidgetPresentation()
             .jarvisSharedThemeProfile()
-            .widgetURL(JarvisWidgetLink.url(for: kind.topic))
+            .widgetURL(JarvisWidgetLink.url(for: kind, entry: entry))
     }
     .configurationDisplayName(name.text(language: .default))
     .supportedFamilies([family])
     .contentMarginsDisabled()
 }
 
-private struct JarvisWidgetContentInset: ViewModifier {
+struct JarvisWidgetContentInset: ViewModifier {
     @Environment(\.jarvisTheme) private var theme
     let family: WidgetFamily
 
@@ -45,7 +45,7 @@ private func lockWidget<Content: View>(
 ) -> some WidgetConfiguration {
     StaticConfiguration(kind: kind.rawValue, provider: JarvisHomeWidgetProvider(topic: kind.topic)) { entry in
         view(entry)
-            .widgetURL(link(entry) ?? JarvisWidgetLink.url(for: kind.topic))
+            .widgetURL(link(entry) ?? JarvisWidgetLink.url(for: kind, entry: entry))
     }
     .configurationDisplayName(name.text(language: .default))
     .supportedFamilies(families)
@@ -57,15 +57,21 @@ struct JarvisAgendaSmallWidget: Widget {
     }
 }
 
-struct JarvisDeliverySmallWidget: Widget {
+struct JarvisReleasesSmallWidget: Widget {
     var body: some WidgetConfiguration {
-        homeWidget(.deliverySmall, name: .delivery, family: .systemSmall) { JarvisDeliverySmallWidgetView(entry: $0) }
+        homeWidget(.releasesSmall, name: .factoryToday, family: .systemSmall) { JarvisReleasesSmallWidgetView(entry: $0) }
     }
 }
 
-struct JarvisDeliveryMediumWidget: Widget {
+struct JarvisReleasesMediumWidget: Widget {
     var body: some WidgetConfiguration {
-        homeWidget(.deliveryMedium, name: .delivery, family: .systemMedium) { JarvisDeliveryMediumWidgetView(entry: $0) }
+        homeWidget(.releasesMedium, name: .releases, family: .systemMedium) { JarvisReleasesMediumWidgetView(entry: $0) }
+    }
+}
+
+struct JarvisReleasesLargeWidget: Widget {
+    var body: some WidgetConfiguration {
+        homeWidget(.releasesLarge, name: .releases, family: .systemLarge) { JarvisReleasesLargeWidgetView(entry: $0) }
     }
 }
 
@@ -117,18 +123,6 @@ struct JarvisGymMediumWidget: Widget {
 struct JarvisGymLargeWidget: Widget {
     var body: some WidgetConfiguration {
         homeWidget(.gymLarge, name: .displayNameGym, family: .systemLarge) { JarvisGymLargeWidgetView(entry: $0) }
-    }
-}
-
-struct JarvisFactoryStatusWidget: Widget {
-    var body: some WidgetConfiguration {
-        homeWidget(.factoryStatus, name: .factory, family: .systemSmall) { JarvisFactoryStatusWidgetView(entry: $0) }
-    }
-}
-
-struct JarvisFactoryDoneWidget: Widget {
-    var body: some WidgetConfiguration {
-        homeWidget(.factoryDone, name: .done, family: .systemSmall) { JarvisFactoryDoneWidgetView(entry: $0) }
     }
 }
 

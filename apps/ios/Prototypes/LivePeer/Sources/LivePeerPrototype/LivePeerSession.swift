@@ -62,7 +62,7 @@ import JarvisCore
 //   any motion, and every press, hold, history and effect record stays. The lookup's own later `work.finished` refines it
 //   once (and never brings it back to the lists); a stale, duplicate, unmatched or bulk result, `unknown_work`, a timeout, a
 //   lost socket or provider motion says nothing of the kind. A complete `session.resumed` list speaks only for the retained
-//   lookups of its own grant.
+//   lookups of its own grant, except after a return: the host closed the earlier grant's runs, so they are settled too.
 // - Reply notices. The relay's `reply.unavailable` is told for any message this connection accepted, once, under its own
 //   conversation, never attached to a later press: `timeout` is the relay's word that nothing came (and the core's `.unanswered`
 //   for the newest press), `ambiguous` is only uncertainty about the reply (the storage outcome was lost), shown as such and
@@ -76,6 +76,13 @@ public protocol LiveMedia: AnyObject {
     /// Builds the peer connection and its local offer. Whether video exists is decided here and cannot change mid-call.
     func makeOffer(withVideo: Bool) async throws -> String
     func apply(answer: String) async throws
+    /// Told every change of whether this media can send Dan's audio. The session sets it before the offer.
+    var onSendReadiness: (@MainActor (LiveSendReadiness) -> Void)? { get set }
+    /// Tells whether the system holds the audio: at once, then every report in order, until the media is released. The
+    /// session follows each new media, so nothing can happen between reading the state and hearing its changes.
+    func followAudioInterruption(_ follower: @escaping @MainActor (Bool) -> Void)
+    /// Audio already sent proves nothing from here: only packets sent after this count.
+    func awaitFreshAudio()
     /// Enables or disables sending the microphone track. Capture keeps running; the track carries silence.
     func setMicrophoneEnabled(_ enabled: Bool)
     /// Plays or silences the remote audio track locally. The broker cannot cut model speech (W5).
@@ -112,8 +119,19 @@ public protocol LiveBroker: AnyObject {
     /// quietly: a broker that cannot send it (an older host, a reference outside the host's grammar, or an offer on a socket
     /// that already carries a call) answers `.denied(.briefingUnavailable)` and nothing is offered. A host that no longer
     /// holds the message answers `.denied(.staleBriefing)`. Neither is retried without the message or with another one.
-    func connect(offerSDP: String, share: LiveShareSource?, reserveVideo: Bool, homeBriefing: JarvisHomeBriefingRef?) async
-        -> LiveConnectOutcome
+    /// `resume` asks to return to the conversation a dropped call left open. A host that no longer holds it answers
+    /// `.denied(.conversationUnavailable)` and starts nothing.
+    /// `onlyIfIdle` asks, with `resume`, for a new call in that conversation only if no other call runs. A broker whose
+    /// host cannot check that answers `.denied(.idleCheckUnsupported)` and nothing is offered.
+    func connect(
+        offerSDP: String, share: LiveShareSource?, reserveVideo: Bool, homeBriefing: JarvisHomeBriefingRef?, resume: String?,
+        onlyIfIdle: Bool
+    ) async -> LiveConnectOutcome
+    /// Whether the host of the open channel said it can check that no other call runs. The default says it cannot.
+    var canStartOnlyIfIdle: Bool { get }
+    /// Closes the channel without ending the call there, so the host keeps its conversation for Dan's return. The
+    /// default does nothing.
+    func drop()
     func send(_ frame: LiveControlFrame)
     /// Dan ended a call that is still connecting. A broker that can tell the host (an entry that has an End before
     /// `ready`) does so; the default does nothing, which is how the fixture broker and the existing tests behave.
@@ -127,9 +145,13 @@ public protocol LiveBroker: AnyObject {
 }
 
 extension LiveBroker {
+    public var canStartOnlyIfIdle: Bool { false }
+
     public func connect(offerSDP: String) async -> LiveConnectOutcome {
-        await connect(offerSDP: offerSDP, share: nil, reserveVideo: false, homeBriefing: nil)
+        await connect(offerSDP: offerSDP, share: nil, reserveVideo: false, homeBriefing: nil, resume: nil, onlyIfIdle: false)
     }
+
+    public func drop() {}
 
     public func cancelConnect() {}
 
@@ -218,6 +240,8 @@ public struct LiveBinding: Equatable, Sendable {
 
 public enum LivePeerEvent: Equatable, Sendable {
     case phase(LivePhase)
+    /// `sendReadiness` moved: whether Dan can be heard may have changed.
+    case sendReadinessChanged
     /// Nothing of Live exists for this call: the host runs the existing Realtime path.
     case fellBack(LiveCode)
     /// `handoff` is the offer an actual end makes for the unsent words and any press without a confirmed outcome. It is
@@ -319,6 +343,17 @@ public final class LivePeerSession {
     public private(set) var isMuted = false
     public private(set) var isInterrupted = false
     public private(set) var isMapsSpeaking = false
+    /// What the current media says about sending Dan's audio. Reset for every new media and when the call ends.
+    public private(set) var sendReadiness = LiveSendReadiness()
+    public typealias AudioDeadline = @MainActor @Sendable () async -> Void
+    public static let defaultAudioDeadline: AudioDeadline = { try? await Task.sleep(for: .seconds(15)) }
+    private let audioDeadline: AudioDeadline
+    private var audioWait: Task<Void, Never>?
+    /// Dan can be heard now: see `LiveSendReadiness`. A microphone he or Apple Maps holds needs only the transport.
+    public var canSendAudio: Bool {
+        acceptsAudio && !isInterrupted && sendReadiness.isConnected
+            && (sendReadiness.isSending || isMuted || isMapsSpeaking)
+    }
     /// Dan's typed draft. Read only; `setDraft` changes it. Which press a draft still is, is known by its input session
     /// and edit count and never by its words (`LiveTypedComposer`).
     public var draft: String { typedDraft.text }
@@ -383,6 +418,8 @@ public final class LivePeerSession {
     private let typedOwner: String?
     // The signed-in session the press scope is made under. Without it no press has a scope, so none can be matched.
     private let typedOwnerEpoch: Int?
+    // The conversation kept past this process, for a relaunched app. Nil once the call may no longer change it.
+    private var recovery: VoiceLiveRecovery?
     private var typedDraft = LiveTypedComposer()
     // The press most recently sent: the one the core is waiting on while `typed.isSending`.
     private var typedLastSubmitted: String?
@@ -443,6 +480,8 @@ public final class LivePeerSession {
     /// `typedOwner` is the signed-in owner `reconcileTyped` proof must name; without one no proof is ever accepted.
     /// `typedOwnerEpoch` is the signed-in session of that owner: a press is scoped by it and the conversation it was made
     /// in, and only proof read for that same session settles it. Without one no press has a scope, so none is matched.
+    /// `recovery` keeps the conversation a relaunched app's next plain start returns to; without it nothing is kept.
+    /// `audioDeadline` bounds how long a live call may be unable to send Dan's audio (see `settleAudioWait`).
     public init(
         makeMedia: @escaping @MainActor () -> any LiveMedia,
         broker: any LiveBroker,
@@ -450,14 +489,18 @@ public final class LivePeerSession {
         requestIDs: (@MainActor () -> String)? = nil,
         typedOwner: String? = nil,
         typedOwnerEpoch: Int? = nil,
+        recovery: VoiceLiveRecovery? = nil,
+        audioDeadline: @escaping AudioDeadline = LivePeerSession.defaultAudioDeadline,
         onEvent: @escaping @MainActor (LivePeerEvent) -> Void
     ) {
+        self.audioDeadline = audioDeadline
         self.makeMedia = makeMedia
         self.broker = broker
         self.typedChannel = typedChannel
         self.requestIDs = requestIDs
         self.typedOwner = typedOwner
         self.typedOwnerEpoch = typedOwnerEpoch
+        self.recovery = recovery
         self.onEvent = onEvent
     }
 
@@ -469,6 +512,25 @@ public final class LivePeerSession {
     /// The grant the broker's answer named for this call; nil until it answered and after the call ended. A frame that
     /// names another grant is not this call's, whatever session and epoch it carries.
     public var callGrantID: String? { identity == nil ? nil : grant }
+
+    /// The conversation a dropped call left open: Dan's next `start()` returns to it. Nil while a call runs, after an
+    /// actual end, and once the host said it cannot hand it back.
+    public var resumableConversationID: String? {
+        !endOffered && (phase == .ended || phase == .fellBack) ? knownSession : nil
+    }
+
+    /// The conversation Dan's next `start()` asks to return to: a dropped call's, or one whose call ended without him
+    /// (a stopped service, a lost session, a failure, or a host that could not hand it back and cannot check for other
+    /// calls). A return never takes over a call on another device; only Dan's End or the host's word that it cannot be
+    /// continued makes the next start a new call.
+    public var continuableConversationID: String? {
+        resumableConversationID ?? (phase == .ended || phase == .fellBack ? continuationID : nil)
+    }
+
+    private var continuationID: String?
+    /// The conversation the start under way asked to return to.
+    private var returningTo: String?
+    private static let endsContinuedAfter: Set<LiveCode> = ["shutdown", "session_lost", "failed"]
 
     /// Work the broker keeps running without a media session: after a lost or replaced peer, and until it finishes,
     /// is stopped, or Dan hangs up. A host lookup is kept past a hangup too (the broker does not stop it), until the next
@@ -499,10 +561,22 @@ public final class LivePeerSession {
         homeBriefing briefing: JarvisHomeBriefingRef? = nil
     ) async {
         guard phase == .idle || phase == .ended || phase == .fellBack else { return }
+        // A dropped call's conversation is asked for by name. A return that does not get through leaves it with the host
+        // for Dan's next start; only the host saying it is gone (or revoked) ends it.
+        var resume = continuableConversationID
+        // A relaunched app holds nothing in memory: it returns to the saved conversation instead of replacing whatever
+        // runs. A Home message opens its own new conversation.
+        if resume == nil, briefing == nil, let saved = recovery?.conversationID {
+            knownSession = saved
+            resume = saved
+        }
+        var onlyIfIdle = false
         generation += 1
         callSerial += 1
         let mine = generation
         let call = callSerial
+        returningTo = resume
+        defer { if callSerial == call { returningTo = nil } }
         identity = nil
         grant = nil
         awaitingGrant = []
@@ -526,10 +600,20 @@ public final class LivePeerSession {
         setPhase(.connecting)
         var withVideo = offerVideo
         let declared = offerVideo ? share : nil
+        func startFailed(_ reason: LiveCode) {
+            guard resume != nil else { return fallBack(reason) }
+            homeBriefing = carriedBriefing
+            homeBriefingStatus = carriedBriefingStatus
+            // A stopping service drops the call session, so there is nothing left to hand back. Dan's words go to Chat, and
+            // his next start still asks for this conversation.
+            let gone = reason == "shutdown"
+            finish(LiveEnd(reason: reason, reconnectable: !gone), keeping: gone ? .none : .all)
+        }
         while true {
             let attempt = makeMedia()
             media = attempt
             micEnabled = nil
+            follow(attempt)
             applyCapture()
             let outcome: LiveConnectOutcome
             do {
@@ -537,15 +621,15 @@ public final class LivePeerSession {
                 guard mine == generation else { attempt.close(); return }
                 if let broken = LiveOfferShape.check(offer) {
                     attempt.close()
-                    if mine == generation { fallBack(broken) }
+                    if mine == generation { startFailed(broken) }
                     return
                 }
                 outcome = await broker.connect(
                     offerSDP: offer, share: withVideo ? declared : nil, reserveVideo: withVideo && reserving,
-                    homeBriefing: briefing)
+                    homeBriefing: briefing, resume: resume, onlyIfIdle: onlyIfIdle)
             } catch {
                 attempt.close()
-                if mine == generation { fallBack(.localFailure) }
+                if mine == generation { startFailed(.localFailure) }
                 return
             }
             guard mine == generation else { abandon(outcome, attempt, call: call); return }
@@ -554,19 +638,43 @@ public final class LivePeerSession {
                 attempt.close()
                 withVideo = false
                 if let declared { onEvent(.shareRefused(declared, .videoNotPermitted)) }
+            case .denied(.conversationUnavailable) where resume != nil && !onlyIfIdle && broker.canStartOnlyIfIdle:
+                // The host no longer holds that call. The same start asks, on a new socket, for a new one in the same
+                // conversation, only if no other call runs.
+                attempt.close()
+                broker.drop()
+                onlyIfIdle = true
             case let .denied(reason):
                 attempt.close()
-                // A revoked grant stops everything the broker kept; any other refusal says nothing about it.
-                finish(LiveEnd(reason: reason, reconnectable: false), keeping: reason == .revoked ? .none : .all)
+                let gone = reason == .revoked || reason == .conversationUnavailable
+                if resume != nil, !gone, reason != "replaced" {
+                    // The host may have claimed it for this offer; it keeps it only if the channel goes without End.
+                    broker.drop()
+                    return startFailed(reason)
+                }
+                // A revoked grant or a conversation the host no longer holds keeps none of its work; any other refusal
+                // says nothing about it. This end is actual, so Dan's words go to their Chat once. A host that cannot
+                // check for other calls is still only asked to return next time.
+                let unchecked = reason == .conversationUnavailable && !onlyIfIdle
+                finish(
+                    LiveEnd(reason: reason, reconnectable: false), keeping: gone ? .none : .all,
+                    continuing: unchecked ? resume : nil)
                 return
             case let .fallback(reason):
                 attempt.close()
-                fallBack(reason)
+                startFailed(reason)
                 return
             case let .ready(ready):
                 do { try await attempt.apply(answer: ready.sdpAnswer) } catch {
-                    abandon(outcome, attempt, call: call)
-                    if mine == generation { fallBack(.localFailure) }
+                    if resume != nil, mine == generation {
+                        // A hang-up would end the conversation; dropping the channel leaves it for Dan's next start.
+                        attempt.close()
+                        broker.drop()
+                        startFailed(.localFailure)
+                    } else {
+                        abandon(outcome, attempt, call: call)
+                        if mine == generation { fallBack(.localFailure) }
+                    }
                     return
                 }
                 guard mine == generation else { abandon(outcome, attempt, call: call); return }
@@ -592,6 +700,7 @@ public final class LivePeerSession {
                 // From here the call's end, if resumable, stays open until the host gives up resuming.
                 endOffered = false
                 knownSession = ready.jarvisSessionId
+                recovery?.save(ready.jarvisSessionId)
                 identity = (ready.jarvisSessionId, ready.epoch)
                 grant = ready.grantId
                 videoNegotiated = ready.video
@@ -624,7 +733,8 @@ public final class LivePeerSession {
                 let early = held
                 held = []
                 early.forEach(receive)
-                reconcileRetained()
+                reconcileRetained(returned: resume != nil)
+                settleAudioWait()
                 return
             }
         }
@@ -661,6 +771,7 @@ public final class LivePeerSession {
             // and the host can then only log the hangup as an orphan.
             let held = HeldPeer(media, then: whenPeerReleased)
             media = nil
+            sendReadiness = LiveSendReadiness()
             held.quiet()
             sendHangup(settled: { held.release() })
             finish(LiveEnd(reason: .hangup, reconnectable: false))
@@ -675,8 +786,8 @@ public final class LivePeerSession {
         onEvent(.transcript(fragment))
     }
 
-    /// The peer connection failed or closed under the call. Work the broker kept is not reported ended: the broker owns
-    /// that, and the next call says which calls still run (`session.resumed`).
+    /// The peer connection failed or closed under the call, or it never became able to send Dan's audio. Work the broker
+    /// kept is not reported ended: the broker owns that, and the next call says which calls still run (`session.resumed`).
     public func transportLost() {
         guard phase == .live || phase == .degraded else { return }
         finish(LiveEnd(reason: .transportLost, reconnectable: true), keeping: .all)
@@ -687,9 +798,20 @@ public final class LivePeerSession {
     /// Mute, a system interruption and Apple Maps speaking are three separate holds on the microphone. Ending one
     /// never lifts another, and a new call starts with the microphone held until every hold is clear. Typed
     /// interruption touches none of them.
-    public func setMuted(_ muted: Bool) { isMuted = muted; applyCapture() }
-    public func setAudioInterrupted(_ interrupted: Bool) { isInterrupted = interrupted; applyCapture() }
-    public func setMapsSpeaking(_ speaking: Bool) { isMapsSpeaking = speaking; applyCapture() }
+    public func setMuted(_ muted: Bool) { changeHold { isMuted = muted } }
+    public func setAudioInterrupted(_ interrupted: Bool) { changeHold { isInterrupted = interrupted } }
+    public func setMapsSpeaking(_ speaking: Bool) { changeHold { isMapsSpeaking = speaking } }
+
+    private var isMicrophoneHeld: Bool { isMuted || isInterrupted || isMapsSpeaking }
+
+    private func changeHold(_ change: () -> Void) {
+        let held = isMicrophoneHeld
+        change()
+        applyCapture()
+        // The silence sent while the microphone was held says nothing about whether it is heard now.
+        if held, !isMicrophoneHeld { media?.awaitFreshAudio() }
+        settleAudioWait()
+    }
 
     /// Held by the app until it is sent or handed over. No end clears it: a handoff Chat has confirmed does
     /// (`confirmTypedHandoff`), and only if Dan has not changed the words since. A resumable end (a lost peer, a
@@ -1065,10 +1187,26 @@ public final class LivePeerSession {
 
     /// The host gave up resuming this conversation (Dan left Voice, or nothing will start another call): that was the
     /// actual end. The unsent words and the uncertainty are offered once, as `.typedHandoff`. Nothing happens while a call
-    /// is running, when the end was already offered, or when there is nothing to hand over.
+    /// is running, when the end was already offered, or when there is nothing to hand over. Dan's next start is a new call.
     public func abandonResumption() {
+        guard !acceptsAudio, phase != .connecting else { return }
+        continuationID = nil
+        recovery?.save(nil)
+        guard !endOffered else { return }
+        endOffered = true
+        offerTypedHandoff(for: knownSession)
+    }
+
+    /// The call is being shut down without Dan ending it (access was lost): what is saved stays as it is, and nothing
+    /// this session does or hears later changes it.
+    public func stopSavingConversation() { recovery = nil }
+
+    /// The host dropped the call it was keeping for a return (a stopping service): the words go to Chat now, and Dan's
+    /// next start still asks for this conversation.
+    public func hostDroppedCall() {
         guard !acceptsAudio, phase != .connecting, !endOffered else { return }
         endOffered = true
+        continuationID = knownSession
         offerTypedHandoff(for: knownSession)
     }
 
@@ -1327,6 +1465,42 @@ public final class LivePeerSession {
 
     private var acceptsAudio: Bool { phase == .live || phase == .degraded }
 
+    // A media that is no longer the call's says nothing about it.
+    private func follow(_ attempt: any LiveMedia) {
+        sendReadiness = LiveSendReadiness()
+        attempt.onSendReadiness = { [weak self, weak attempt] next in
+            guard let self, let attempt, self.media === attempt, next != self.sendReadiness else { return }
+            self.sendReadiness = next
+            self.settleAudioWait()
+            self.onEvent(.sendReadinessChanged)
+        }
+        // From here only this media says whether the system holds the audio, starting with how it is now.
+        isInterrupted = false
+        attempt.followAudioInterruption { [weak self, weak attempt] held in
+            guard let self, let attempt, self.media === attempt else { return }
+            self.setAudioInterrupted(held)
+        }
+    }
+
+    /// A live call that cannot send Dan's audio, with nothing holding his microphone and no dropped connection to wait
+    /// for (the peer recovers or fails on its own), is ended as lost after a bounded wait: Voice never stays on opening
+    /// the microphone, and Start voice returns to the conversation.
+    private func settleAudioWait() {
+        guard acceptsAudio, !isInterrupted, !canSendAudio, !sendReadiness.isDisconnected else {
+            audioWait?.cancel()
+            audioWait = nil
+            return
+        }
+        guard audioWait == nil else { return }
+        let mine = generation
+        audioWait = Task { @MainActor [weak self, audioDeadline] in
+            await audioDeadline()
+            guard !Task.isCancelled, let self, self.generation == mine else { return }
+            self.audioWait = nil
+            self.transportLost()
+        }
+    }
+
     private func applyCapture() {
         let enabled = acceptsAudio && !isMuted && !isInterrupted && !isMapsSpeaking
         guard enabled != micEnabled else { return }
@@ -1467,12 +1641,13 @@ public final class LivePeerSession {
     /// own grant's ledger only: for work kept under this grant, a provider call that is not listed is over, and a host
     /// lookup that is not listed is no longer running with an outcome the device does not know (the answer, if any, is in
     /// the host's store, not in a frame). Work kept under an earlier grant is not this list's to settle and stays as it
-    /// was: nothing is inferred about it.
-    private func reconcileRetained() {
+    /// was: nothing is inferred about it. A return (`returned`) is the exception: the host closed the earlier grant's
+    /// runs with the lost channel before it handed the conversation back, so its work is settled too.
+    private func reconcileRetained(returned: Bool) {
         let confirmed = resumedKeys ?? []
         resumedKeys = nil
         guard acceptsAudio, let grant else { return }
-        let unlisted = retained.subtracting(confirmed).filter { callGrant[$0] == grant }
+        let unlisted = retained.subtracting(confirmed).filter { returned || callGrant[$0] == grant }
         let gone = unlisted.filter { !$0.isHostLookup }.compactMap { known[$0] }.ordered()
         let unknown = unlisted.filter(\.isHostLookup).compactMap { known[$0] }.ordered()
         retained.subtract(unlisted)
@@ -1579,8 +1754,10 @@ public final class LivePeerSession {
     private func fallBack(_ reason: LiveCode) {
         generation += 1
         media = nil
+        sendReadiness = LiveSendReadiness()
         micEnabled = nil
         setPhase(.fellBack)
+        settleAudioWait()
         // The existing Realtime path takes over: whatever a resumable end was holding is the actual end.
         if !endOffered {
             endOffered = true
@@ -1597,11 +1774,22 @@ public final class LivePeerSession {
         }
     }
 
-    private func finish(_ end: LiveEnd, keeping: Keeping = .none) {
+    private func finish(_ end: LiveEnd, keeping: Keeping = .none, continuing: String? = nil) {
         guard phase == .connecting || acceptsAudio else { return }
+        // Set before the end is reported, so whoever hears it knows whether the next start is a return. A call that was
+        // live, or a return still being set up, keeps its conversation when another call replaces it: that call may be
+        // running, so the next start only asks to return. A new call that never opened has none.
+        let replaced = end.reason == "replaced" && (identity != nil || returningTo != nil) ? knownSession : nil
+        continuationID = end.reconnectable
+            ? nil : continuing ?? replaced ?? (Self.endsContinuedAfter.contains(end.reason) ? knownSession : nil)
+        // A new call that never opened decides nothing about the conversation saved before it, unless Dan ended it.
+        if end.reason == .hangup || identity != nil || returningTo != nil {
+            recovery?.save(continuationID ?? (end.reconnectable ? knownSession : nil))
+        }
         generation += 1
         media?.close()
         media = nil
+        sendReadiness = LiveSendReadiness()
         identity = nil
         grant = nil
         awaitingGrant = []
@@ -1657,6 +1845,7 @@ public final class LivePeerSession {
         work = [:]
         currentLookups = []
         setPhase(.ended)
+        settleAudioWait()
         detached.forEach { onEvent(.workDetached($0)) }
         ended.forEach { onEvent(.workFinished($0, outcome: .sessionEnded)) }
         if let share { onEvent(.releaseShare(share)) }

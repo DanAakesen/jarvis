@@ -179,20 +179,34 @@ public struct JarvisCombinedGymLogStore: JarvisGymLogStore {
         return savedKind == health.workoutKind
     }
 
+    private static func read(_ store: any JarvisGymLogStore, since: Date) async -> Result<[JarvisGymLogEntry], Error> {
+        do {
+            try Task.checkCancellation()
+            return .success(try await store.entries(since: since))
+        } catch { return .failure(error) }
+    }
+
     public func entries(since: Date) async throws -> [JarvisGymLogEntry] {
+        // The training store nests saved + device inside primary, with synced as the other source.
+        // Read independent sources together, then retain the same matching and failure precedence.
+        async let main = Self.read(primary, since: since)
+        var supplementary: [Result<[JarvisGymLogEntry], Error>] = []
+        for store in others { supplementary.append(await Self.read(store, since: since)) }
+        let primaryRead = await main
+        try Task.checkCancellation()
         var firstError: Error?
         var primaryEntries: [JarvisGymLogEntry] = []
         var succeeded = false
         do {
-            primaryEntries = try await primary.entries(since: since)
+            primaryEntries = try primaryRead.get()
             succeeded = true
         } catch {
             firstError = error
         }
         var merged = primaryEntries
-        for store in others {
+        for result in supplementary {
             do {
-                let extra = try await store.entries(since: since)
+                let extra = try result.get()
                 succeeded = true
                 var matched = Set<Int>()
                 for candidate in extra {
@@ -243,7 +257,7 @@ public struct JarvisCombinedGymLogStore: JarvisGymLogStore {
                     )
                 }
             } catch {
-                firstError = firstError ?? error
+                // The rows already read stand; only the primary's failure is ever reported.
             }
         }
         if !succeeded, let firstError { throw firstError }

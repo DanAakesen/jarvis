@@ -35,9 +35,79 @@ final class JarvisNavigationUITests: XCTestCase {
         XCTAssertTrue(waitUntil(timeout: 3) { !self.moreSheet.exists }, "More did not close after the background")
         tapNavigation("today", opens: .today)
         // Last, because a pin moves More along the bar: holding a title still lifts it and drops it onto the bar.
+        removeEveryPin()
+        var order = barOrder()
+        let gap = order.firstIndex(of: "more") ?? 2
         openMore()
         holdInPlace()
-        pinNotes()
+        pinNotes(at: gap)
+        closeMore(at: slot(gap + 1, of: 4))
+        order.insert("notes", at: gap)
+        expectBarOrder(order, "Notes did not land in the slot before More")
+        tapNavigation("chat", opens: .chat)
+        // Later tests open Notes from More, so it goes back there.
+        removeEveryPin()
+    }
+
+    /// Arranging the bar with real gestures. A page held in More drops into the slot it is over, and on a full bar
+    /// only a pin takes it. Holding any icon arranges the bar and drags that icon in the same gesture, a pin's minus
+    /// removes only that pin, a tap outside only finishes, and the order is kept over a restart.
+    func testArrangingTheBottomBar() {
+        let arguments = ["--ui-test-navigation", "--ui-test-today"]
+        launch(arguments)
+        let search = element("search.open")
+        XCTAssertTrue(search.waitForExistence(timeout: 10), "Home has no Search button")
+        let searchFrame = search.frame
+        removeEveryPin()
+        expectBarOrder(["today", "chat", "more"], "Without pins the bar is Home, Chat, More")
+
+        openMore()
+        drag(.notes, to: slot(2, of: 4))
+        drag(.calendar, to: slot(0, of: 5))
+        closeMore(at: slot(4, of: 5))
+        expectBarOrder(["calendar", "today", "chat", "notes", "more"], "A page did not drop into the slot it was over")
+
+        openMore()
+        drag(.health, to: slot(1, of: 5), pins: false)
+        closeMore(at: slot(4, of: 5))
+        expectBarOrder(["calendar", "today", "chat", "notes", "more"], "A drop over Home on a full bar removed a pin")
+        openMore()
+        drag(.health, to: slot(3, of: 5))
+        closeMore(at: slot(4, of: 5))
+        expectBarOrder(["calendar", "today", "chat", "health", "more"], "Health did not replace the pin it was dropped on")
+
+        holdAndDrag("navigation.more", to: slot(0, of: 5))
+        let done = element("navigation.edit.done")
+        XCTAssertTrue(done.waitForExistence(timeout: 5), "Holding More did not arrange the bar")
+        expectBarOrder(["more", "calendar", "today", "chat", "health"], "More did not move in the same gesture")
+        XCTAssertFalse(moreSheet.exists, "Dragging More opened it")
+        XCTAssertFalse(element("navigation.remove.today").exists, "A fixed icon offers a minus")
+        element("navigation.remove.calendar").tap()
+        expectBarOrder(["more", "today", "chat", "health"], "The minus did not remove only Calendar")
+        XCTAssertTrue(done.exists, "Removing a pin left the edit")
+        // While arranging, a drag needs no long hold; one that ends above the bar changes nothing.
+        holdAndDrag("navigation.chat", to: slot(0, of: 4), hold: 0.2)
+        expectBarOrder(["chat", "more", "today", "health"], "Chat did not move")
+        holdAndDrag("navigation.pin.health", to: point(app.frame.midX, app.frame.midY), hold: 0.2)
+        expectBarOrder(["chat", "more", "today", "health"], "A drop off the bar changed it")
+
+        point(searchFrame.midX, searchFrame.midY).tap()
+        XCTAssertTrue(waitUntil(timeout: 5) { !done.exists }, "A tap outside did not finish arranging")
+        XCTAssertFalse(element("search.field").waitForExistence(timeout: 2), "The finishing tap reached Search")
+        XCTAssertTrue(screen(.today).exists, "Arranging left Home")
+        point(searchFrame.midX, searchFrame.midY).tap()
+        XCTAssertTrue(element("search.field").waitForExistence(timeout: 5), "The next tap did not reach Search")
+        element("search.close").tap()
+        navButton("chat").tap()
+        XCTAssertTrue(screen(.chat).waitForExistence(timeout: 5), "Chat did not open after arranging")
+
+        app.terminate()
+        launch(arguments)
+        expectBarOrder(["chat", "more", "today", "health"], "The order was not kept over a restart")
+        // Leave the bar as the other tests expect it.
+        holdAndDrag("navigation.today", to: slot(0, of: 4))
+        removeEveryPin()
+        expectBarOrder(["today", "chat", "more"], "The bar was not put back")
     }
 
     /// Opens every page the navigation reaches (#2435: Usage, Proactive and Notes crashed on open): Home and Chat
@@ -46,6 +116,8 @@ final class JarvisNavigationUITests: XCTestCase {
     /// the app is launched again so the remaining pages are still checked in the same run.
     func testEveryDestinationOpens() {
         launch(["--ui-test-navigation", "--ui-test-today"])
+        // A pinned page is not in More, so every pin comes off first.
+        removeEveryPin()
         tapNavigation("chat", opens: .chat)
         tapNavigation("today", opens: .today)
         for page in Self.morePages { openFromMore(page) }
@@ -87,36 +159,81 @@ final class JarvisNavigationUITests: XCTestCase {
         }
     }
 
-    /// The Home briefing card (the Today card's replacement) steps between the fixture's messages, takes a vote and
-    /// drops a dismissed message, with no way to ask for a new briefing.
-    func testHomeBriefingCardStepsVotesAndDismisses() {
+    /// The Home briefing card (the Today card's replacement) swipes between the fixture's messages, from its text and
+    /// its foot, and takes the eye on the one shown, which then leaves. One message left stays through a swipe. There is
+    /// no paging row, vote, dismissal, Health button or way to ask for a new briefing.
+    func testHomeBriefingCardPagesAndMarksOnlyTheShownMessage() {
         launch(["--ui-test-navigation", "--ui-test-today"])
         let item = element("today.briefing.item")
         XCTAssertTrue(item.waitForExistence(timeout: 10), "The Home briefing card shows a message")
         let first = item.label
-        let position = element("today.briefing.position")
-        XCTAssertTrue(position.waitForExistence(timeout: 5), "More than one message shows its position")
-        let dismiss = element("today.briefing.dismiss")
-        XCTAssertLessThan(dismiss.frame.minY, item.frame.minY, "The answer buttons lie over the card's top, above the message's first line")
-        XCTAssertGreaterThanOrEqual(dismiss.frame.maxX, item.frame.maxX, "The answer buttons sit at the card's top right")
-        XCTAssertGreaterThan(position.frame.minY, item.frame.maxY - 1, "Paging sits under the message")
-        element("today.briefing.next").tap()
-        XCTAssertTrue(waitUntil(timeout: 5) { self.element("today.briefing.item").label != first }, "Next shows another message")
-        element("today.briefing.up").tap()
-        XCTAssertTrue(waitUntil(timeout: 5) { self.element("today.briefing.up").isSelected }, "A vote is shown as chosen")
-        let before = position.label
-        element("today.briefing.dismiss").tap()
-        XCTAssertTrue(waitUntil(timeout: 5) { self.element("today.briefing.position").label != before }, "A dismissed message goes")
+        XCTAssertEqual(item.value as? String, "1 of 3", "VoiceOver hears where it is")
+        let eye = element("today.briefing.seen")
+        XCTAssertLessThan(eye.frame.minY, item.frame.minY, "The eye lies over the card's top, above the message's first line")
+        XCTAssertGreaterThanOrEqual(eye.frame.maxX, item.frame.maxX, "The eye sits at the card's top right")
+        item.swipeLeft()
+        XCTAssertTrue(waitUntil(timeout: 5) { self.element("today.briefing.item").label != first }, "A swipe shows another message")
+        XCTAssertEqual(element("today.briefing.item").value as? String, "2 of 3")
+        XCTAssertFalse(element("today.briefing.seen").isSelected, "Swiping marks nothing")
+        let second = element("today.briefing.item").label
+        element("today.briefing.seen").tap()
+        XCTAssertTrue(waitUntil(timeout: 5) { self.element("today.briefing.item").value as? String == "2 of 2" },
+                      "The seen message leaves")
+        XCTAssertNotEqual(element("today.briefing.item").label, second, "The next one takes its place")
+        element("today.briefing.item").swipeRight()
+        XCTAssertTrue(waitUntil(timeout: 5) { self.element("today.briefing.item").label == first }, "Swiping back returns")
+        XCTAssertFalse(element("today.briefing.seen").isSelected, "Only the pressed message is marked")
+        // The blank part of the foot, beside Continue in Chat.
+        let footY = element("today.briefing.chat").frame.midY
+        let text = element("today.briefing.item").frame
+        point(text.minX + text.width * 0.4, footY).press(forDuration: 0.05, thenDragTo: point(text.minX, footY))
+        XCTAssertTrue(waitUntil(timeout: 5) { self.element("today.briefing.item").value as? String == "2 of 2" },
+                      "The foot pages too")
+        element("today.briefing.seen").tap()
+        XCTAssertTrue(waitUntil(timeout: 5) { self.element("today.briefing.item").label == first },
+                      "The one left takes its place")
+        element("today.briefing.item").swipeLeft()
+        element("today.briefing.item").swipeRight()
+        XCTAssertEqual(element("today.briefing.item").label, first, "One message stays through a swipe")
+        XCTAssertFalse(element("today.briefing.seen").isSelected, "Swiping marks nothing")
+        // The card takes a sideways drag also with one message, so one across Continue in Chat never presses it. With
+        // the card's swipe off, the button gets the whole drag and opens Chat.
+        let chat = element("today.briefing.chat")
+        XCTAssertTrue(waitUntil(timeout: 5) { chat.isEnabled }, "Continue in Chat is offered")
+        let button = chat.frame
+        point(button.minX + 10, button.midY)
+            .press(forDuration: 0.05, thenDragTo: point(button.maxX - 10, button.midY))
+        XCTAssertFalse(screen(.chat).waitForExistence(timeout: 3), "A swipe is not a press")
+        for gone in ["today.briefing.previous", "today.briefing.next", "today.briefing.position", "today.briefing.up",
+                     "today.briefing.down", "today.briefing.dismiss", "today.briefing.openHealth"] {
+            XCTAssertFalse(element(gone).exists, gone)
+        }
         XCTAssertFalse(app.buttons["Look again"].exists, "The card cannot ask for a new briefing")
+        element("today.briefing.seen").tap()
+        XCTAssertTrue(element("today.briefing.caughtUp").waitForExistence(timeout: 5), "All seen says so")
+        XCTAssertFalse(element("today.briefing.seen").exists, "No eye without a message")
+    }
+
+    /// Continue in Chat after paging carries the message on screen, not the one the card opened on.
+    func testHomeBriefingContinueCarriesThePagedMessage() {
+        launch(["--ui-test-navigation", "--ui-test-today"])
+        XCTAssertTrue(element("today.briefing.item").waitForExistence(timeout: 10), "The Home briefing card shows a message")
+        element("today.briefing.item").swipeLeft()
+        XCTAssertTrue(waitUntil(timeout: 5) { self.element("today.briefing.item").value as? String == "2 of 3" })
+        element("today.briefing.chat").tap()
+        XCTAssertTrue(screen(.chat).waitForExistence(timeout: 5), "Chat opens")
+        let named = NSPredicate(format: "label ENDSWITH %@", ": The Novaro invoice is due Friday")
+        XCTAssertTrue(app.staticTexts.matching(named).firstMatch.waitForExistence(timeout: 5), "Chat names that message")
     }
 
     func testHomeDeliveryCardOpensTheFactory() {
         launch(["--ui-test-navigation", "--ui-test-today", "--ui-test-delivery"])
         let card = element("home.delivery")
         XCTAssertTrue(card.waitForExistence(timeout: 10), "Home shows the delivery card")
-        for _ in 0..<3 where !card.isHittable { element("today.list").swipeUp() }
-        card.tap()
-        XCTAssertTrue(screen(.softwareFactory).waitForExistence(timeout: 10), "The card opens the Factory")
+        let decisions = element("home.delivery.decisions")
+        for _ in 0..<3 where !decisions.isHittable { element("today.list").swipeUp() }
+        decisions.tap()
+        XCTAssertTrue(screen(.softwareFactory).waitForExistence(timeout: 10), "The count opens the Factory")
     }
 
     /// Every catalogued view's body type stays well below the size that overflowed the iPhone main thread's 1 MB stack
@@ -275,6 +392,31 @@ final class JarvisNavigationUITests: XCTestCase {
             // The orb and controls rise in; let them settle.
             _ = waitUntil(timeout: 3) { false }
             picture(name)
+        }
+    }
+
+    /// The zoom choices stay clear of Stop camera, also at a large accessibility size (#2995). Synthetic fixture with
+    /// five choices, no camera or live session.
+    func testVoiceCameraZoomNeverCoversStop() {
+        for size in [nil, "UICTContentSizeCategoryAccessibilityXL"] as [String?] {
+            app.terminate()
+            app.launchArguments = [
+                "--screenshot-chat-fixture", "--screenshot-voice-fixture", "--screenshot-voice-state=listening",
+                "--screenshot-voice-video=expanded",
+            ] + (size.map { ["-UIPreferredContentSizeCategoryName", $0] } ?? [])
+            app.launch()
+            let stop = element("voice.video.stop")
+            guard stop.waitForExistence(timeout: 30) else {
+                attachTree("voice-camera-zoom-no-stop")
+                return XCTFail("Stop camera is missing")
+            }
+            XCTAssertTrue(stop.isHittable, "Stop camera is covered")
+            for zoom in [".5", "1", "2", "3", "5"] {
+                let choice = element("camera.zoom.\(zoom)")
+                XCTAssertTrue(choice.waitForExistence(timeout: 5), "Zoom \(zoom) is missing")
+                XCTAssertFalse(choice.frame.intersects(stop.frame), "Zoom \(zoom) overlaps Stop camera")
+            }
+            picture(size == nil ? "design-voice-camera-zoom" : "design-voice-camera-zoom-large")
         }
     }
 
@@ -2353,25 +2495,84 @@ final class JarvisNavigationUITests: XCTestCase {
         }
     }
 
-    /// Holds Notes in the wheel until it lifts, drags it onto the navigation and expects it pinned there.
-    private func pinNotes() {
-        let row = element("navigation.notes")
-        guard row.waitForExistence(timeout: 3), let bar = iconFrames["today"] else {
-            return XCTFail("The More wheel has no Notes row")
-        }
-        let before = row.frame.midY
-        point(row.frame.minX + 60, before).press(forDuration: 0.8, thenDragTo: point(app.frame.midX, bar.midY),
-                                                 withVelocity: XCUIGestureVelocity(400), thenHoldForDuration: 0.3)
+    /// Holds Notes in the wheel until it lifts, drops it into slot `index` of the bar it makes and expects it pinned.
+    private func pinNotes(at index: Int) {
+        drag(.notes, to: slot(index, of: 4))
         let pinned = element("navigation.pin.notes").waitForExistence(timeout: 5)
         if !pinned { attachTree("pin-notes") }
         XCTAssertTrue(pinned, "Holding Notes and dropping it on the navigation did not pin it")
-        // The lift holds the wheel still: Notes is back where it was, More is still open and no page opened.
-        XCTAssertTrue(moreSheet.exists, "Pinning closed More")
-        XCTAssertFalse(screen(.notes).exists, "Pinning Notes also opened it")
-        XCTAssertTrue(row.exists && abs(row.frame.midY - before) < 5,
-                      "The More wheel scrolled while a title was lifted (Notes \(before) -> \(row.exists ? row.frame.midY : -1))")
         // A picture only: the pin has moved More, so the icon positions read at launch no longer hold.
         snapshot("pin-notes")
+    }
+
+    /// Holds a page in the open wheel until it lifts, drags it to `target` and lets go. More stays open and the page
+    /// does not open. A page that lands on the bar leaves the wheel; otherwise the wheel stays where it was.
+    private func drag(_ page: Page, to target: XCUICoordinate, pins: Bool = true) {
+        revealInWheel("navigation.\(page.rawValue)")
+        let row = element("navigation.\(page.rawValue)")
+        guard row.waitForExistence(timeout: 3) else {
+            return XCTFail("The More wheel has no \(page.rawValue) row")
+        }
+        let before = row.frame.midY
+        point(row.frame.minX + 60, before).press(forDuration: 0.8, thenDragTo: target,
+                                                 withVelocity: XCUIGestureVelocity(400), thenHoldForDuration: 0.3)
+        XCTAssertTrue(moreSheet.exists, "Dropping \(page.rawValue) closed More")
+        XCTAssertFalse(screen(page).exists, "Dropping \(page.rawValue) also opened it")
+        if pins {
+            XCTAssertTrue(waitUntil(timeout: 2) { !row.exists }, "\(page.rawValue) is on the bar and still in More")
+        } else {
+            XCTAssertTrue(waitUntil(timeout: 2) { row.exists && abs(row.frame.midY - before) < 5 },
+                          "The More wheel scrolled while \(page.rawValue) was lifted")
+        }
+    }
+
+    /// The centre of slot `index` on a centred bar of `count` 44 pt icons 26 pt apart.
+    private func slot(_ index: Int, of count: Int) -> XCUICoordinate {
+        point(app.frame.midX + (CGFloat(index) - CGFloat(count - 1) / 2) * 70, iconFrames["today"]?.midY ?? 0)
+    }
+
+    /// Holds a bar icon, then drags it to `target` in the same gesture.
+    private func holdAndDrag(_ identifier: String, to target: XCUICoordinate, hold: TimeInterval = 0.8) {
+        element(identifier).coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+            .press(forDuration: hold, thenDragTo: target, withVelocity: XCUIGestureVelocity(400),
+                   thenHoldForDuration: 0.3)
+    }
+
+    /// Holds Home to arrange the bar, takes every pin off with its minus and finishes with a tap above the bar.
+    private func removeEveryPin() {
+        navButton("today").press(forDuration: 0.8)
+        let done = element("navigation.edit.done")
+        XCTAssertTrue(done.waitForExistence(timeout: 5), "Holding Home did not arrange the bar")
+        let minuses = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'navigation.remove.'"))
+        for _ in 0..<2 where minuses.firstMatch.waitForExistence(timeout: 2) { minuses.firstMatch.tap() }
+        XCTAssertEqual(minuses.count, 0, "A minus did not remove its pin")
+        point(app.frame.midX, app.frame.midY).tap()
+        XCTAssertTrue(waitUntil(timeout: 5) { !done.exists }, "A tap outside did not finish arranging")
+        refreshIconFrames()
+    }
+
+    /// Closes More with its icon, wherever the bar has it now.
+    private func closeMore(at more: XCUICoordinate) {
+        more.tap()
+        XCTAssertTrue(waitUntil(timeout: 3) { !self.moreSheet.exists }, "More did not close")
+        refreshIconFrames()
+    }
+
+    private func refreshIconFrames() {
+        for id in icons { iconFrames[id] = navButton(id).frame }
+    }
+
+    /// The bar's icons from left to right, by page.
+    private func barOrder() -> [String] {
+        app.buttons.matching(NSPredicate(format: "identifier IN {'navigation.today', 'navigation.chat', "
+            + "'navigation.more'} OR identifier BEGINSWITH 'navigation.pin.'"))
+            .allElementsBoundByIndex.sorted { $0.frame.midX < $1.frame.midX }
+            .map { String($0.identifier.split(separator: ".").last ?? "") }
+    }
+
+    private func expectBarOrder(_ expected: [String], _ message: String) {
+        _ = waitUntil(timeout: 5) { self.barOrder() == expected }
+        XCTAssertEqual(barOrder(), expected, message)
     }
 
     /// A picture without checks. Taking it can time out on a busy Simulator ("Failed to get screenshot"); that is an

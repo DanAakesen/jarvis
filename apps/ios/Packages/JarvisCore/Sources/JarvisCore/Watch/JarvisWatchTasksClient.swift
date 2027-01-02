@@ -34,6 +34,33 @@ public struct WatchTaskMutationFailure: Error, Codable, Equatable, Sendable {
         message: "The save could not be confirmed. Refresh tasks before retrying. Your original submission is kept.",
         retryable: true, outcomeUnknown: true
     )
+
+    /// Nothing left the iPhone, so the Watch may keep the tap and send it later.
+    public static let notSent = WatchTaskMutationFailure(
+        code: "not_sent", message: "The iPhone is offline. Nothing was sent.", retryable: true, outcomeUnknown: false
+    )
+
+    /// What the Watch is told when the iPhone could not complete a task. A conflict or another 4xx answer wrote nothing;
+    /// anything else may have.
+    static func completion(_ error: any Error) -> Self {
+        let refused = Self(code: "invalid_task", message: "Jarvis refused this task. Open it on your iPhone.",
+                           retryable: false, outcomeUnknown: false)
+        switch error as? JarvisNotesClientError {
+        case .taskConflict:
+            return .init(code: "task_conflict", message: "This task changed. Refresh it before trying again.",
+                         retryable: false, outcomeUnknown: false)
+        case .invalidRequest: return refused
+        default: break
+        }
+        switch error as? JarvisClientError {
+        case .httpStatus(let status) where (400..<500).contains(status) && status != 408: return refused
+        case .notOwner: return refused
+        case .rateLimited:
+            return .init(code: "rate_limited", message: "Too many task requests. Wait a moment, then retry.",
+                         retryable: true, outcomeUnknown: false)
+        default: return .unknown
+        }
+    }
 }
 
 public enum JarvisWatchTasksClientError: Error, Equatable, Sendable {
@@ -57,6 +84,20 @@ public final class JarvisWatchTasksClient: Sendable {
             throw JarvisWatchTasksClientError.failure(.unknown)
         }
         return task
+    }
+
+    /// A Done the Watch sent. `online` is the iPhone's network path before anything leaves it: without one the request
+    /// is never made.
+    public func complete(_ task: VaultTask, done: Bool, online: Bool) async throws -> VaultTaskWrite {
+        guard online else { throw WatchTaskMutationFailure.notSent }
+        let notes = JarvisNotesClient(client: client)
+        do {
+            return try await WatchDashboardReader.boundedRead { try await notes.setTaskDone(task, done: done) }
+        } catch JarvisClientError.signInRequired {
+            throw WatchFailure.signInRequired
+        } catch {
+            throw WatchTaskMutationFailure.completion(error)
+        }
     }
 
     private func mutate(method: HTTPMethod, body: Data) async throws -> VaultTask {

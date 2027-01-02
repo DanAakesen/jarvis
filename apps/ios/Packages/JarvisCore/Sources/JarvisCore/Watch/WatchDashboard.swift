@@ -11,9 +11,12 @@ public struct WatchDashboardSnapshot: Codable, Equatable, Sendable {
     public var todayTasks: WatchTaskPreviewList?
     public var upcomingTasks: WatchTaskPreviewList?
     public var notes: [VaultNoteSummary]?
-    public var nutrition: WatchNutritionSnapshot?
+    /// Weight, lean mass and body fat for 30 days, exactly as the iPhone's widget computed them.
+    public var composition: JarvisWidgetComposition?
+    /// Today's timed events, past ones too, for the date ring.
+    public var dayEvents: [WatchDayEvent]?
     public var brief: WatchBriefSummary?
-    /// The iPhone's Home briefing (`/home/briefing`, via its briefing store), which the glance shows. Separate from
+    /// The iPhone's Home briefing (`/home/briefing`, via its briefing store). Separate from
     /// `brief`, the Daily brief. Nil in a snapshot from an iPhone that does not send it.
     public var homeBriefing: WatchHomeBriefing?
     /// Actual source timestamps when provided; generatedAt only describes this companion read.
@@ -95,77 +98,6 @@ public struct WatchBodyFatPoint: Codable, Equatable, Identifiable, Sendable {
             else { updatedAt = nil }
             return Self(date: day, percent: percent, updatedAt: updatedAt)
         }.sorted { $0.date < $1.date }.suffix(max(0, min(limit, 100))).map { $0 }
-    }
-}
-
-public struct WatchProteinRemaining: Equatable, Sendable {
-    public let grams: Double
-    /// Progress toward the saved daily protein goal, from zero to one.
-    public let fraction: Double
-    public let isUpperBound: Bool
-}
-
-public struct WatchNutritionSnapshot: Codable, Equatable, Sendable {
-    public var date: String
-    public var updatedAt: Date?
-    public var carbsGrams: Double?
-    public var fatGrams: Double?
-    public var proteinGrams: Double?
-    public var carbsGoalGrams: Double?
-    public var fatGoalGrams: Double?
-    public var proteinGoalGrams: Double?
-    public var energyKcal: Double?
-    public var partialNutrients: [String]
-
-    public init(date: String, carbsGrams: Double? = nil, fatGrams: Double? = nil,
-                proteinGrams: Double? = nil, carbsGoalGrams: Double? = nil,
-                fatGoalGrams: Double? = nil, proteinGoalGrams: Double? = nil,
-                partialNutrients: [String] = [], updatedAt: Date? = nil, energyKcal: Double? = nil) {
-        self.date = date; self.updatedAt = updatedAt
-        self.carbsGrams = Self.quantity(carbsGrams); self.fatGrams = Self.quantity(fatGrams)
-        self.proteinGrams = Self.quantity(proteinGrams)
-        self.carbsGoalGrams = Self.goal(carbsGoalGrams); self.fatGoalGrams = Self.goal(fatGoalGrams)
-        self.proteinGoalGrams = Self.goal(proteinGoalGrams); self.partialNutrients = partialNutrients
-        self.energyKcal = Self.quantity(energyKcal)
-    }
-
-    public init(date: String, items: [[String: JSONValue]], carbsGoalGrams: Double? = nil,
-                fatGoalGrams: Double? = nil, proteinGoalGrams: Double? = nil) {
-        let row = items.first { row in
-            guard case .string(let day)? = row["meal_date"],
-                  case .number(let meals)? = row["meal_count"] else { return false }
-            return JarvisHealthLogic.day(day) == date && meals > 0
-        }
-        func number(_ key: String) -> Double? {
-            guard case .number(let value)? = row?[key] else { return nil }
-            return value
-        }
-        let partial: [String]
-        if case .array(let names)? = row?["partial_nutrients"] {
-            partial = names.compactMap { if case .string(let name) = $0 { return name }; return nil }
-        } else { partial = [] }
-        let updatedAt: Date?
-        if case .string(let stamp)? = row?["latest_updated_at"] { updatedAt = WatchDashboardDates.instant(stamp) }
-        else { updatedAt = nil }
-        self.init(date: date, carbsGrams: number("carbohydrates_grams"), fatGrams: number("fat_grams"),
-                  proteinGrams: number("protein_grams"), carbsGoalGrams: carbsGoalGrams,
-                  fatGoalGrams: fatGoalGrams, proteinGoalGrams: proteinGoalGrams,
-                  partialNutrients: partial, updatedAt: updatedAt, energyKcal: number("energy_kcal"))
-    }
-    public func proteinRemaining(at now: Date, calendar: Calendar = .current) -> WatchProteinRemaining? {
-        guard date == JarvisTodayTaskLists.dayKey(now, calendar: calendar),
-              let goal = Self.goal(proteinGoalGrams), let logged = Self.quantity(proteinGrams) else { return nil }
-        let remaining = max(0, goal - logged)
-        let partial = partialNutrients.contains { ["protein", "protein_grams"].contains($0.lowercased()) }
-        return WatchProteinRemaining(grams: ceil(remaining), fraction: min(logged, goal) / goal,
-                                     isUpperBound: remaining > 0 && partial)
-    }
-
-    private static func quantity(_ value: Double?) -> Double? {
-        value.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
-    }
-    private static func goal(_ value: Double?) -> Double? {
-        value.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
     }
 }
 
@@ -286,13 +218,13 @@ public struct WatchDashboardReader: Sendable {
     private let client: JarvisClient
     public init(client: JarvisClient) { self.client = client }
 
-    public func dashboard(now: Date = Date(), calendar: Calendar = .current,
-                          carbsGoalGrams: Double? = nil, fatGoalGrams: Double? = nil,
-                          proteinGoalGrams: Double? = nil) async throws -> WatchDashboardSnapshot {
+    public func dashboard(now: Date = Date(), calendar: Calendar = .current) async throws -> WatchDashboardSnapshot {
         var snapshot = WatchDashboardSnapshot(now: now, calendar: calendar)
-        // A fixed five independent sections share an 18-second deadline. Brief generation is a separate read.
+        // A fixed four independent sections share an 18-second deadline. Brief generation is a separate read.
         try await withThrowingTaskGroup(of: Part.self) { group in
-            group.addTask { try await self.part { .agenda(try await self.agenda(now: now, calendar: calendar).entries) } }
+            group.addTask {
+                try await self.part { .agenda(try await self.calendarEntries(now: now, calendar: calendar)) }
+            }
             group.addTask { try await self.part { .bodyFat(try await self.bodyFat(now: now, calendar: calendar)) } }
             group.addTask {
                 try await self.part {
@@ -301,17 +233,12 @@ public struct WatchDashboardReader: Sendable {
                 }
             }
             group.addTask { try await self.part { .notes(try await self.notes().notes) } }
-            group.addTask {
-                try await self.part {
-                    .nutrition(try await self.nutrition(now: now, calendar: calendar, carbsGoalGrams: carbsGoalGrams,
-                                                      fatGoalGrams: fatGoalGrams, proteinGoalGrams: proteinGoalGrams))
-                }
-            }
             for try await part in group {
                 switch part {
                 case .agenda(let entries):
                     let end = calendar.date(byAdding: .day, value: 1, to: snapshot.dayStart) ?? now
-                    snapshot.agenda = entries.filter { $0.start < end }
+                    snapshot.agenda = JarvisTodayAgenda.upcoming(entries, now: now).filter { $0.start < end }
+                    snapshot.dayEvents = WatchDayEvent.today(entries, dayStart: snapshot.dayStart, calendar: calendar)
                 case .bodyFat(let points):
                     snapshot.bodyFat = points
                     snapshot.sourceUpdatedAt["bodyFat"] = points.compactMap(\.updatedAt).max()
@@ -321,16 +248,21 @@ public struct WatchDashboardReader: Sendable {
                 case .notes(let notes):
                     snapshot.notes = notes
                     snapshot.sourceUpdatedAt["notes"] = notes.compactMap { WatchDashboardDates.instant($0.updatedAt) }.max()
-                case .nutrition(let value):
-                    snapshot.nutrition = value
-                    snapshot.sourceUpdatedAt["nutrition"] = value.updatedAt
                 case .unavailable: break
                 }
             }
         }
         guard snapshot.agenda != nil || snapshot.bodyFat != nil || snapshot.todayTasks != nil ||
-                snapshot.notes != nil || snapshot.nutrition != nil else { throw WatchFailure.failed }
+                snapshot.notes != nil else { throw WatchFailure.failed }
         return try snapshot.bounded()
+    }
+
+    /// The ring's counts for the owner's day. A refusal, an outage or an older backend throws, never zeros.
+    public func taskSummary() async throws -> JarvisTaskTodaySummary {
+        let response = try await client.performAuthenticatedRequest(
+            method: .get, path: ["vault", "tasks", "today-summary"], idempotent: true)
+        do { return try JSONDecoder().decode(JarvisTaskTodaySummary.self, from: response.body) }
+        catch { throw JarvisClientError.responseDecodingFailure }
     }
 
     public func taskLists(now: Date = Date(), calendar: Calendar = .current) async throws -> JarvisTodayTaskLists {
@@ -369,14 +301,8 @@ public struct WatchDashboardReader: Sendable {
     }
 
     public func agenda(now: Date = Date(), calendar: Calendar = .current, offset: Int = 0) async throws -> WatchAgendaPage {
-        guard (0...200).contains(offset),
-              let end = calendar.date(byAdding: .day, value: 7, to: calendar.startOfDay(for: now)) else {
-            throw WatchFailure.invalidRequest
-        }
-        let all = JarvisTodayAgenda.upcoming(
-            try await JarvisBackendCalendarSource(client: client).entries(from: calendar.startOfDay(for: now), to: end),
-            now: now
-        )
+        guard (0...200).contains(offset) else { throw WatchFailure.invalidRequest }
+        let all = JarvisTodayAgenda.upcoming(try await calendarEntries(now: now, calendar: calendar), now: now)
         guard offset <= all.count else { throw WatchFailure.invalidRequest }
         var entries = Array(all.dropFirst(offset).prefix(20))
         while true {
@@ -405,37 +331,25 @@ public struct WatchDashboardReader: Sendable {
             .filter { $0.date >= period.startDate && $0.date <= period.endDate }
     }
 
+    /// His own notes only; pages are counted on the server's list, before agent files are left out.
     public func notes(offset: Int = 0) async throws -> WatchNotesPage {
         guard (0...10_000).contains(offset) else { throw WatchFailure.invalidRequest }
         let result = try await JarvisNotesClient(client: client).notes(offset: offset)
-        var notes = result.notes
+        var notes = Array(result.notes.enumerated().filter { WatchNoteFilter.isOwn($0.element) })
+        var trimmed = false
         while true {
-            let next = offset + (notes.count == result.notes.count ? result.limit : notes.count)
-            let page = WatchNotesPage(notes: notes, offset: offset,
-                                     nextOffset: result.hasMore || notes.count < result.notes.count ? next : nil)
+            let next = offset + (trimmed ? (notes.last.map { $0.offset + 1 } ?? 0) : result.limit)
+            let page = WatchNotesPage(notes: notes.map(\.element), offset: offset,
+                                      nextOffset: trimmed || result.hasMore ? next : nil)
             if try JSONEncoder().encode(page).count <= WatchLimits.payloadBytes { return page }
-            guard !notes.isEmpty else { throw WatchFailure.failed }
+            guard notes.count > 1 else { throw WatchFailure.failed }
             notes.removeLast()
-            if notes.isEmpty, !result.notes.isEmpty { throw WatchFailure.failed }
+            trimmed = true
         }
     }
 
     public func note(path: String, page: WatchPageRequest = .init()) async throws -> WatchNoteDetail {
         try WatchNoteDetail(note: await JarvisNotesClient(client: client).readNote(path: path), page: page)
-    }
-
-    public func nutrition(now: Date = Date(), calendar: Calendar = .current,
-                          carbsGoalGrams: Double? = nil, fatGoalGrams: Double? = nil,
-                          proteinGoalGrams: Double? = nil) async throws -> WatchNutritionSnapshot {
-        let date = JarvisTodayTaskLists.dayKey(now, calendar: calendar)
-        guard let period = JarvisHealthPeriod(startDate: date, endDate: date) else { throw WatchFailure.invalidRequest }
-        let health = JarvisHealthClient(client: client)
-        async let read = health.query(.init(source: .nutritionDays, period: period, limit: 1))
-        async let target = try? health.nutritionTargets().targets.proteinGrams
-        let items = try await WatchHealthHistory.items(from: read)
-        let protein = await target
-        return WatchNutritionSnapshot(date: date, items: items, carbsGoalGrams: carbsGoalGrams,
-                                      fatGoalGrams: fatGoalGrams, proteinGoalGrams: proteinGoalGrams ?? protein)
     }
 
     public func brief() async throws -> WatchBriefSummary {
@@ -457,9 +371,15 @@ public struct WatchDashboardReader: Sendable {
         }
     }
 
+    private func calendarEntries(now: Date, calendar: Calendar) async throws -> [JarvisTodayCalendarEntry] {
+        let start = calendar.startOfDay(for: now)
+        guard let end = calendar.date(byAdding: .day, value: 7, to: start) else { throw WatchFailure.invalidRequest }
+        return try await JarvisBackendCalendarSource(client: client).entries(from: start, to: end)
+    }
+
     private enum Part: Sendable {
         case agenda([JarvisTodayCalendarEntry]), bodyFat([WatchBodyFatPoint]), tasks(JarvisTodayTaskLists)
-        case notes([VaultNoteSummary]), nutrition(WatchNutritionSnapshot), unavailable
+        case notes([VaultNoteSummary]), unavailable
     }
     private func part(_ operation: @escaping @Sendable () async throws -> Part) async throws -> Part {
         do { return try await Self.boundedRead(operation) }

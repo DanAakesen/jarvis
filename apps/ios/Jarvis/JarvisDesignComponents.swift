@@ -7,6 +7,20 @@ import SwiftUI
 
 // MARK: - Lines and counts
 
+/// The page's own ground behind a heading that stays while the list scrolls under it, with the same crop of a
+/// personal backdrop, so rows do not show through.
+extension View {
+    func jarvisPinnedGround() -> some View {
+        background {
+            GeometryReader { proxy in
+                JarvisBackdropLayer(windowOrigin: proxy.frame(in: .global).origin)
+                    .clipped()
+            }
+            .accessibilityHidden(true)
+        }
+    }
+}
+
 /// A hairline in the `line` colour.
 struct JarvisDivider: View {
     var isStrong = false
@@ -23,15 +37,18 @@ struct JarvisDivider: View {
 /// A small count beside a heading or tab (`.jv-count`): the tag type in semibold on fill-selected, tabular figures.
 struct JarvisCount: View {
     let value: Int
+    /// The real number can be higher, as when the server cut the list behind it: reads "12+".
+    var isMinimum = false
     @Environment(\.jarvisDesign) private var design
     @ScaledMetric(relativeTo: .caption) private var side: CGFloat = 20
 
-    init(_ value: Int) {
+    init(_ value: Int, isMinimum: Bool = false) {
         self.value = value
+        self.isMinimum = isMinimum
     }
 
     var body: some View {
-        Text(value, format: .number)
+        Text(isMinimum ? "\(value.formatted())+" : value.formatted())
             .font(JarvisFont.font(.tag, weight: .semibold))
             .monospacedDigit()
             .foregroundStyle(design.palette.inkMuted)
@@ -201,6 +218,7 @@ struct JarvisField: View {
     var placeholder = ""
     var error: String?
     var identifier = ""
+    var isMultiline = false
     @FocusState private var isFocused: Bool
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
@@ -212,11 +230,15 @@ struct JarvisField: View {
             if !label.isEmpty {
                 Text(label).jarvisType(.caption).foregroundStyle(palette.inkMuted)
             }
-            TextField(label, text: $text, prompt: Text(placeholder).foregroundStyle(palette.inkFaint))
-                .font(JarvisFont.font(size: 14))
+            TextField(label.isEmpty ? placeholder : label, text: $text,
+                      prompt: Text(placeholder).foregroundStyle(palette.inkFaint),
+                      axis: isMultiline ? .vertical : .horizontal)
+                .lineLimit(isMultiline ? 3...6 : 1...1)
+                .font(JarvisFont.font(size: isMultiline ? 15 : 14))
                 .foregroundStyle(palette.ink)
                 .focused($isFocused)
-                .padding(.horizontal, 8)
+                .padding(.horizontal, isMultiline ? 11 : 8)
+                .padding(.vertical, isMultiline ? 9 : 0)
                 .frame(minHeight: 32)
                 .background {
                     shape.fill(palette.fillField)
@@ -476,6 +498,8 @@ private struct JarvisDesignButtonBody: View {
                                               startPoint: .top, endPoint: .bottom))
                 case .ghost:
                     shape.fill(configuration.isPressed ? palette.fillControl : Color.clear)
+                case .positive:
+                    shape.fill(palette.positive)
                 case .standard, .danger:
                     shape.fill(configuration.isPressed ? palette.fillSelected : palette.fillControl)
                         .overlay { shape.strokeBorder(palette.line, lineWidth: 1) }
@@ -490,7 +514,7 @@ private struct JarvisDesignButtonBody: View {
     private var ink: Color {
         let palette = design.palette
         switch role {
-        case .primary: return palette.onAccent
+        case .primary, .positive: return palette.onAccent
         case .ghost: return configuration.isPressed ? palette.ink : palette.inkMuted
         case .danger: return palette.critical
         case .standard: return palette.ink
@@ -718,8 +742,14 @@ extension JarvisKpiTile where Foot == EmptyView {
 
 // MARK: - Toast, empty, loading, failed, offline
 
+private enum JarvisToastMetrics {
+    /// The most a stacked notice's message takes before it scrolls.
+    static let stackedMessageLimit: CGFloat = 96
+}
+
 /// A short confirmation with an optional action (`.jv-ptoast`): surface-raised, a strong ring and the float shadow.
-/// `onDismiss` adds a small close button for a toast that stays until it is dealt with.
+/// `onDismiss` adds a small close button for a toast that stays until it is dealt with. A stacked toast is such a
+/// notice: its whole text beside the close button, and the action below.
 struct JarvisToast: View {
     let text: String
     var systemImage: String?
@@ -727,51 +757,112 @@ struct JarvisToast: View {
     var action: (() -> Void)?
     var dismissLabel: String?
     var onDismiss: (() -> Void)?
+    /// Seconds left to act, drawn as a line that runs out under the toast.
+    var countdown: TimeInterval?
+    var isStacked = false
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var remaining: CGFloat = 1
+    /// A stacked message's own height, bounded below; it starts at the bound so its text is always laid out.
+    @State private var messageHeight = JarvisToastMetrics.stackedMessageLimit
+
+    @ViewBuilder private var message: some View {
+        if let systemImage {
+            Image(systemName: systemImage).font(JarvisFont.font(size: 14, weight: .medium))
+                .foregroundStyle(design.palette.inkMuted).accessibilityHidden(true)
+        }
+        let label = Text(text).font(JarvisFont.font(size: 13)).foregroundStyle(design.palette.ink)
+        if isStacked {
+            // A long reason scrolls within its bound, so close and the action stay in reach with large text or a
+            // keyboard.
+            ScrollView {
+                label
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .onGeometryChange(for: CGFloat.self, of: { $0.size.height }, action: { messageHeight = $0 })
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            .frame(height: min(messageHeight, JarvisToastMetrics.stackedMessageLimit))
+        } else {
+            label.lineLimit(2)
+            Spacer(minLength: 0)
+        }
+    }
+
+    @ViewBuilder private var actionButton: some View {
+        if let actionTitle, let action {
+            Button(action: action) {
+                Text(actionTitle).font(JarvisFont.font(size: 13, weight: .semibold)).foregroundStyle(design.palette.accentInk)
+                    .padding(.horizontal, 10)
+                    .frame(minWidth: JarvisSwiftUITheme.baseline.size.touchTarget,
+                           minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    @ViewBuilder private var closeButton: some View {
+        if let dismissLabel, let onDismiss {
+            Button(action: onDismiss) {
+                Image(systemName: "xmark").font(JarvisFont.font(size: 12, weight: .semibold))
+                    .foregroundStyle(design.palette.inkMuted)
+                    .frame(minWidth: JarvisSwiftUITheme.baseline.size.touchTarget,
+                           minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(dismissLabel)
+        }
+    }
+
+    @ViewBuilder private var content: some View {
+        if isStacked {
+            VStack(alignment: .trailing, spacing: 0) {
+                HStack(spacing: 8) {
+                    message
+                    closeButton
+                }
+                actionButton
+            }
+        } else {
+            HStack(spacing: 8) {
+                message
+                actionButton
+                closeButton
+            }
+        }
+    }
 
     var body: some View {
         let palette = design.palette
         let shape = RoundedRectangle(cornerRadius: theme.radius.scaled(14), style: .continuous)
-        HStack(spacing: 8) {
-            if let systemImage {
-                Image(systemName: systemImage).font(JarvisFont.font(size: 14, weight: .medium))
-                    .foregroundStyle(palette.inkMuted).accessibilityHidden(true)
-            }
-            Text(text).font(JarvisFont.font(size: 13)).foregroundStyle(palette.ink).lineLimit(2)
-            Spacer(minLength: 0)
-            if let actionTitle, let action {
-                Button(action: action) {
-                    Text(actionTitle).font(JarvisFont.font(size: 13, weight: .semibold)).foregroundStyle(palette.accentInk)
-                        .padding(.horizontal, 10)
-                        .frame(minWidth: JarvisSwiftUITheme.baseline.size.touchTarget,
-                               minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-            }
-            if let dismissLabel, let onDismiss {
-                Button(action: onDismiss) {
-                    Image(systemName: "xmark").font(JarvisFont.font(size: 12, weight: .semibold))
-                        .foregroundStyle(palette.inkMuted)
-                        .frame(minWidth: JarvisSwiftUITheme.baseline.size.touchTarget,
-                               minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(dismissLabel)
-            }
-        }
+        content.jarvisTypeBoundary()
         .padding(.leading, 14)
         .padding(.trailing, 6)
         .frame(minHeight: 44)
+        .overlay(alignment: .bottomLeading) {
+            if let countdown {
+                Rectangle().fill(palette.accent)
+                    .frame(height: 2)
+                    .scaleEffect(x: reduceMotion ? 1 : remaining, anchor: .leading)
+                    .task {
+                        remaining = 1
+                        JarvisMotion.animate(.linear(duration: countdown), profileScale: 1,
+                                             reduceMotion: reduceMotion) { remaining = 0 }
+                    }
+                    .accessibilityHidden(true)
+            }
+        }
+        .clipShape(shape)
         .background {
             JarvisFloatingFill(shape: shape)
                 .overlay { shape.strokeBorder(palette.lineStrong, lineWidth: 1) }
                 .shadow(color: .black.opacity(colorScheme == .dark ? 0.6 : 0.16), radius: 15, y: 14)
         }
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: isStacked ? .contain : .combine)
     }
 }
 
@@ -786,10 +877,27 @@ struct JarvisEmptyState: View {
     var action: (() -> Void)?
     var isActionDisabled = false
     var isPadded = true
+    /// A drawn page (Mail) centres a small symbol over the sentence.
+    var symbol: String?
     @Environment(\.jarvisDesign) private var design
 
     var body: some View {
         let palette = design.palette
+        if let symbol {
+            VStack(spacing: 10) {
+                Image(systemName: symbol).font(JarvisFont.glyph(size: 28)).accessibilityHidden(true)
+                Text(title).font(JarvisFont.font(size: 14)).multilineTextAlignment(.center)
+            }
+            .foregroundStyle(palette.inkFaint)
+            .padding(.horizontal, 40)
+            .frame(maxWidth: .infinity)
+            .accessibilityElement(children: .combine)
+        } else {
+            sentence(palette)
+        }
+    }
+
+    private func sentence(_ palette: JarvisDesignPalette) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(title).font(JarvisFont.font(size: 14.5, weight: .semibold)).foregroundStyle(palette.ink)
             if let message {
@@ -930,14 +1038,12 @@ extension View {
     }
 }
 
-/// A skeleton line (`.jv-skel`): the track colour with a shimmer of fill-selected every 1.4 s; still under Reduce
-/// Motion.
+/// A skeleton line (`.jv-skel`) in the track colour.
 struct JarvisSkeletonLine: View {
     var width: CGFloat?
     var height: CGFloat = 12
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let palette = design.palette
@@ -958,8 +1064,39 @@ enum JarvisTaskPriority: Sendable {
     case high, medium, normal
 }
 
+/// The pin of an open task row (#2904). The pin is shared with every device.
+struct JarvisTaskPinControl {
+    let isPinned: Bool
+    /// "Pin task" or "Unpin task".
+    let title: String
+    let identifier: String
+    var isDisabled = false
+    let action: () -> Void
+}
+
+/// Pin or unpin at the end of a task row: a quiet outline until pinned, then filled in the accent.
+struct JarvisTaskPinButton: View {
+    let pin: JarvisTaskPinControl
+    @Environment(\.jarvisDesign) private var design
+
+    var body: some View {
+        Button(action: pin.action) {
+            Image(systemName: pin.isPinned ? "pin.fill" : "pin")
+                .font(JarvisFont.font(size: 13, weight: .medium))
+                .foregroundStyle(pin.isPinned ? design.palette.accent : design.palette.inkFaint)
+                .frame(width: 32, height: JarvisSwiftUITheme.baseline.size.touchTarget)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(pin.isDisabled)
+        .accessibilityLabel(pin.title)
+        .accessibilityIdentifier(pin.identifier)
+    }
+}
+
 /// A task row (`.jv-task`, phone size 46 pt): priority mark, checkbox, title (500) with an optional second line,
-/// and meta in ink-faint, critical when late. Done rows strike the title through.
+/// meta in ink-faint, critical when late, and the pin. Done rows strike the title through. With accessibility text
+/// sizes the title wraps and the meta moves under it.
 struct JarvisTaskRow: View {
     let title: String
     var detail: String?
@@ -970,7 +1107,16 @@ struct JarvisTaskRow: View {
     var isNotSent = false
     var identifier = ""
     let onToggle: () -> Void
+    /// Makes the text a button that opens the task.
+    var onOpen: (() -> Void)?
+    var openIdentifier = ""
+    var pin: JarvisTaskPinControl?
+    /// A title that wraps over as many lines as it needs, its date on its own line and more air around both
+    /// (Home's Tasks card).
+    var isRoomy = false
     @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
         let palette = design.palette
@@ -988,25 +1134,49 @@ struct JarvisTaskRow: View {
             .accessibilityLabel(title)
             .accessibilityAddTraits(isDone ? .isSelected : [])
             .accessibilityIdentifier(identifier)
-            VStack(alignment: .leading, spacing: 1) {
+            if let onOpen {
+                Button(action: onOpen) { summary.contentShape(Rectangle()) }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier(openIdentifier)
+            } else {
+                summary
+            }
+            if let pin { JarvisTaskPinButton(pin: pin) }
+        }
+        .padding(.leading, 12)
+        .padding(.trailing, pin == nil ? 12 : 4)
+        .frame(minHeight: isRoomy ? 56 : 46)
+    }
+
+    private var summary: some View {
+        let palette = design.palette
+        let wraps = isRoomy || typeSize.isAccessibilitySize
+        return HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: isRoomy ? theme.spacing.xSmall : 1) {
                 Text(title)
                     .font(JarvisFont.font(size: 14, weight: .medium))
                     .foregroundStyle(isDone ? palette.inkFaint : palette.ink)
                     .strikethrough(isDone, color: palette.inkFaint)
-                    .lineLimit(1)
+                    .lineLimit(wraps ? nil : 1)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: wraps)
                 if let detail {
                     Text(detail).font(JarvisFont.font(size: 11.5)).foregroundStyle(palette.inkFaint).lineLimit(1)
                 }
+                if wraps { metaText }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             if isNotSent { JarvisNotSentMark() }
-            if let meta {
-                Text(meta).font(JarvisFont.font(size: 12)).monospacedDigit()
-                    .foregroundStyle(isLate ? palette.critical : palette.inkFaint)
-            }
+            if !wraps { metaText }
         }
-        .padding(.horizontal, 12)
-        .frame(minHeight: 46)
+        .padding(.vertical, isRoomy ? theme.spacing.medium : 0)
+    }
+
+    @ViewBuilder private var metaText: some View {
+        if let meta {
+            Text(meta).font(JarvisFont.font(size: 12)).monospacedDigit()
+                .foregroundStyle(isLate ? design.palette.critical : design.palette.inkFaint)
+        }
     }
 }
 
@@ -1174,15 +1344,6 @@ struct JarvisComposer<MenuContent: View>: View {
             JarvisComposerTrailingButton(slot: .send, title: "Send", identifier: "composer.send",
                                          isDisabled: !hasText, action: onSend)
         }
-    }
-}
-
-extension JarvisComposer where MenuContent == EmptyView {
-    init(placeholder: String, text: Binding<String>, isBusy: Bool = false, isAnimated: Bool = true,
-         onSend: @escaping () -> Void, onVoice: (() -> Void)? = nil, onStop: (() -> Void)? = nil,
-         hideKeyboardTitle: String? = nil) {
-        self.init(placeholder: placeholder, text: text, isBusy: isBusy, isAnimated: isAnimated, onSend: onSend,
-                  onVoice: onVoice, onStop: onStop, hideKeyboardTitle: hideKeyboardTitle, menu: { EmptyView() })
     }
 }
 
@@ -1631,6 +1792,48 @@ struct JarvisStatusTag: View {
     }
 }
 
+/// A count that opens the work it counts: the state dot, the words and a chevron. Emphasised, it is tinted in its
+/// state colour, for the thing to do first.
+struct JarvisCountLink: View {
+    let title: String
+    let role: JarvisFactoryColorRole
+    var isEmphasised = false
+    var identifier = ""
+    var hint = ""
+    let action: () -> Void
+    @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
+
+    var body: some View {
+        let palette = design.palette
+        let shape = RoundedRectangle(cornerRadius: theme.radius.card, style: .continuous)
+        Button(action: action) {
+            HStack(spacing: 8) {
+                JarvisStatusDot(tone: .factory(role))
+                Text(title)
+                    .font(JarvisFont.font(size: 14, weight: isEmphasised ? .semibold : .medium))
+                    .foregroundStyle(palette.ink)
+                    .multilineTextAlignment(.leading)
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.right")
+                    .font(JarvisFont.font(size: 11, weight: .semibold))
+                    .foregroundStyle(palette.inkFaint)
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
+            .background {
+                shape.fill(isEmphasised ? JarvisPalette.shared.factoryColors.color(role).opacity(0.16) : palette.fillSelected)
+            }
+            .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint(hint)
+        .accessibilityIdentifier(identifier)
+    }
+}
+
 /// In-place expanded operational detail card (`.jv-po-open` on Proactive & Status): subtle accent tint over surface,
 /// crisp 1 pt accent border, bold title + close button, and body content.
 struct JarvisOpsOpenCard<Content: View>: View {
@@ -1903,8 +2106,7 @@ struct JarvisFeedbackPair: View {
 
 // MARK: - First run and the gate (ScreenPhoneFirstRun, ScreenPhoneFirstRunPermissions)
 
-/// The still logo of the gate and the opening (`.jv-pflogo`): 190 pt on the opening, 104 pt (`isSmall`) on the
-/// other gate screens.
+/// The still logo of the gate screens (`.jv-pflogo`): 104 pt (`isSmall`), 190 pt elsewhere.
 struct JarvisBrandMark: View {
     var isSmall = false
 
@@ -1917,18 +2119,107 @@ struct JarvisBrandMark: View {
     }
 }
 
+/// A source flying into the opening's orb, or resting in its still list: the line icon and name on a raised chip.
+struct JarvisSourceChip: View {
+    let icon: JarvisIconName
+    let title: String
+    var isLit = false
+    var isCompact = false
+    @Environment(\.jarvisDesign) private var design
+
+    var body: some View {
+        let palette = design.palette
+        let shape = RoundedRectangle(cornerRadius: isCompact ? 9 : 11, style: .continuous)
+        HStack(spacing: isCompact ? 6 : 8) {
+            JarvisIcon(icon)
+                .font(JarvisFont.font(size: isCompact ? 13 : 16, weight: .medium))
+                .foregroundStyle(palette.accent)
+            Text(title)
+                .font(JarvisFont.font(size: isCompact ? 14 : 17, weight: .semibold))
+                .foregroundStyle(palette.ink)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, isCompact ? 12 : 16)
+        .frame(height: isCompact ? 32 : 40)
+        .background {
+            shape.fill(palette.surfaceRaised)
+                .overlay { shape.strokeBorder(palette.accent.opacity(isLit ? 1 : 0.45), lineWidth: 1) }
+        }
+        .fixedSize()
+    }
+}
+
+/// A count on an icon's upper trailing corner, such as Mail's unread messages: accent, tabular figures and a thin ring
+/// of the page colour, so it stands apart from the glyph and from whatever is behind the row. Like the icon it keeps
+/// one size at every text size; whoever draws it says the full number to VoiceOver.
+struct JarvisCountBadge: View {
+    let count: Int
+    @Environment(\.jarvisDesign) private var design
+
+    var body: some View {
+        let palette = design.palette
+        Text(JarvisBadgeCounts.compact(count))
+            .font(JarvisFont.font(size: 10, weight: .semibold))
+            .monospacedDigit()
+            .foregroundStyle(palette.onAccent)
+            .padding(.horizontal, 5)
+            .frame(minWidth: 18, minHeight: 18)
+            .background(palette.accent, in: Capsule())
+            .padding(JarvisControlMetrics.countBadgeRing)
+            .background(palette.page, in: Capsule())
+            .fixedSize()
+            .dynamicTypeSize(.large)
+            .transaction { $0.animation = nil }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+    }
+}
+
+/// The opening's progress marks: accent for a current answer, critical for a failed read, faint for nothing to read
+/// here, the track while waiting. The screen that shows them says the same in words to VoiceOver.
+struct JarvisStepTicks: View {
+    let statuses: [JarvisOpeningStepStatus]
+    @Environment(\.jarvisDesign) private var design
+
+    var body: some View {
+        HStack(spacing: 7) {
+            ForEach(statuses.indices, id: \.self) { index in
+                Capsule()
+                    .fill(color(statuses[index]))
+                    .frame(width: 32, height: 3)
+            }
+        }
+        .accessibilityHidden(true)
+    }
+
+    private func color(_ status: JarvisOpeningStepStatus) -> Color {
+        let palette = design.palette
+        return switch status {
+        // 20% ink: the reference's 13% track all but vanishes on a black backdrop.
+        case .pending: palette.ink.opacity(0.2)
+        case .fresh: palette.accent
+        case .unavailable, .disabled: palette.inkFaint
+        case .failed: palette.critical
+        }
+    }
+}
+
 enum JarvisGateTextRole {
+    /// The opening's Ready line: 38 pt semibold.
+    case display
     /// The page title: 30 pt semibold.
     case title
     /// A step heading: 19 pt semibold.
     case heading
+    /// The counts under the Ready line: 17 pt medium, muted.
+    case lead
     /// Body text: 14 pt, muted.
     case body
     /// The small print under the buttons: 12 pt, faint.
     case small
 }
 
-/// Centred text of the gate and first-run pages (`.jv-pf h1`, `h2`, `p`, `small`).
+/// Centred text of the opening, gate and first-run pages (`.jv-pf h1`, `h2`, `p`, `small`).
 struct JarvisGateText: View {
     let text: String
     var role: JarvisGateTextRole = .body
@@ -1942,19 +2233,35 @@ struct JarvisGateText: View {
     var body: some View {
         let palette = design.palette
         Text(text)
-            .font(JarvisFont.font(size: size, weight: role == .title || role == .heading ? .semibold : .regular))
-            .tracking(role == .title ? -0.6 : 0)
+            .font(JarvisFont.font(size: size, weight: weight))
+            .tracking(role == .title || role == .display ? -0.6 : 0)
             .lineSpacing(role == .small ? 2 : 3)
-            .foregroundStyle(role == .body ? palette.inkMuted : role == .small ? palette.inkFaint : palette.ink)
+            .foregroundStyle(color(palette))
             .multilineTextAlignment(.center)
             .fixedSize(horizontal: false, vertical: true)
-            .accessibilityAddTraits(role == .title || role == .heading ? .isHeader : [])
+            .accessibilityAddTraits(isHeading ? .isHeader : [])
+    }
+
+    private var isHeading: Bool { role == .display || role == .title || role == .heading }
+
+    private var weight: JarvisFontWeight {
+        isHeading ? .semibold : role == .lead ? .medium : .regular
+    }
+
+    private func color(_ palette: JarvisDesignPalette) -> Color {
+        switch role {
+        case .display, .title, .heading: palette.ink
+        case .lead, .body: palette.inkMuted
+        case .small: palette.inkFaint
+        }
     }
 
     private var size: CGFloat {
         switch role {
+        case .display: 38
         case .title: 30
         case .heading: 19
+        case .lead: 17
         case .body: 14
         case .small: 12
         }
@@ -1968,10 +2275,13 @@ enum JarvisLargeButtonRole {
     case plain
     /// No background, accent text: the skip.
     case text
+    /// Critical fill, white text: the sheet's one action that sends work back.
+    case destructive
 }
 
 /// The full-width button of the gate and first run (`.jv-pfbtn`): 48 pt tall with a 14 pt radius, low on the page.
 /// `.text` is the borderless skip under it. `isBusy` shows the progress mark and ignores presses.
+/// At accessibility text sizes the title wraps instead of being cut.
 struct JarvisLargeButton: View {
     let title: String
     var role: JarvisLargeButtonRole = .primary
@@ -1979,6 +2289,7 @@ struct JarvisLargeButton: View {
     var isBusy = false
     var identifier = ""
     let action: () -> Void
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
         Button {
@@ -1990,7 +2301,10 @@ struct JarvisLargeButton: View {
                 } else if let leading {
                     leading.accessibilityHidden(true)
                 }
-                Text(title).lineLimit(1).minimumScaleFactor(0.8)
+                Text(title)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                    .minimumScaleFactor(0.8)
+                    .multilineTextAlignment(.center)
             }
         }
         .buttonStyle(JarvisLargeButtonStyle(role: role))
@@ -2028,6 +2342,8 @@ private struct JarvisLargeButtonBody: View {
                     shape.fill(palette.accent.mix(with: .white, by: configuration.isPressed ? 0.14 : 0))
                 case .plain:
                     shape.fill(configuration.isPressed ? palette.fillSelected : palette.fillControl)
+                case .destructive:
+                    shape.fill(isEnabled ? palette.critical : palette.fillControl)
                 case .text:
                     Color.clear
                 }
@@ -2041,6 +2357,7 @@ private struct JarvisLargeButtonBody: View {
         case .primary: design.palette.onAccent
         case .plain: design.palette.ink
         case .text: design.palette.accentInk
+        case .destructive: isEnabled ? .white : design.palette.inkFaint
         }
     }
 }
@@ -2117,6 +2434,7 @@ struct JarvisPermissionItem: Identifiable {
 /// The list of a first-run step (`.jv-pflist`): rows of an icon, a name and a short description in one raised card.
 struct JarvisPermissionList: View {
     let items: [JarvisPermissionItem]
+    var selection: ((String) -> Binding<Bool>)?
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
 
@@ -2126,7 +2444,7 @@ struct JarvisPermissionList: View {
         VStack(spacing: 0) {
             ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
                 if index > 0 { JarvisDivider() }
-                HStack(spacing: 11) {
+                let label = HStack(spacing: 11) {
                     JarvisIcon(item.icon)
                         .font(JarvisFont.font(size: 18))
                         .foregroundStyle(palette.inkMuted)
@@ -2139,10 +2457,18 @@ struct JarvisPermissionList: View {
                     }
                     Spacer(minLength: 0)
                 }
+                Group {
+                    if let selection {
+                        Toggle(isOn: selection(item.id)) { label }
+                            .toggleStyle(JarvisToggleStyle())
+                            .accessibilityIdentifier("firstRun.notifications." + item.id)
+                    } else {
+                        label.accessibilityElement(children: .combine)
+                    }
+                }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 7)
                 .frame(minHeight: 52)
-                .accessibilityElement(children: .combine)
             }
         }
         .background {
@@ -2153,13 +2479,16 @@ struct JarvisPermissionList: View {
     }
 }
 
-/// The page of the gate and first run (`.jv-pf`): the flat page with its dot grid, a centred column of content and
+/// The page of the gate and first run (`.jv-pf`): the flat page with its backdrop, a centred column of content and
 /// the buttons low on the screen, where a thumb rests. Nothing to press sits at the top.
 struct JarvisGatePage<Content: View, Actions: View>: View {
+    /// Sign-in sits above centre: the spare height splits 0.7 over the content to 1 under it.
+    let isRaised: Bool
     let content: Content
     let actions: Actions
 
-    init(@ViewBuilder content: () -> Content, @ViewBuilder actions: () -> Actions) {
+    init(isRaised: Bool = false, @ViewBuilder content: () -> Content, @ViewBuilder actions: () -> Actions) {
+        self.isRaised = isRaised
         self.content = content()
         self.actions = actions()
     }
@@ -2168,13 +2497,24 @@ struct JarvisGatePage<Content: View, Actions: View>: View {
         ZStack {
             JarvisScreenBackground()
             VStack(spacing: 0) {
-                content.frame(maxWidth: .infinity, maxHeight: .infinity)
+                if isRaised {
+                    spare(7)
+                    content.frame(maxWidth: .infinity)
+                    spare(10)
+                } else {
+                    content.frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
                 actions
             }
             .padding(.horizontal, 28)
             .padding(.bottom, 34)
             .ignoresSafeArea(edges: .bottom)
         }
+    }
+
+    /// Equal shares of the spare height only, so large text and error notes close them up first.
+    private func spare(_ shares: Int) -> some View {
+        ForEach(0..<shares, id: \.self) { _ in Spacer(minLength: 0) }
     }
 }
 
@@ -2225,5 +2565,132 @@ extension View {
         sheet(isPresented: isPresented) {
             JarvisPickerPanel(isPresented: isPresented, showsDone: showsDone, content: content)
         }
+    }
+}
+
+// MARK: - Factory rows (ScreenPhoneFactory)
+
+/// A 26 pt glyph tile at the start of a row.
+struct JarvisIconTile: View {
+    let systemImage: String
+    @Environment(\.jarvisDesign) private var design
+
+    var body: some View {
+        let palette = design.palette
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        Image(systemName: systemImage)
+            .font(JarvisFont.font(size: 13, weight: .medium))
+            .foregroundStyle(palette.inkMuted)
+            .frame(width: 26, height: 26)
+            .background { shape.fill(palette.fillControl).overlay { shape.strokeBorder(palette.line, lineWidth: 1) } }
+            .accessibilityHidden(true)
+    }
+}
+
+/// One line of a breakdown that opens its share: glyph, name, a bar against the largest and the count.
+struct JarvisBreakdownRow: View {
+    let systemImage: String
+    let title: String
+    let count: Int
+    /// The share of the largest line, 0 to 1.
+    let share: Double
+    let color: Color
+    var identifier = ""
+    var accessibilityTitle: String?
+    let action: () -> Void
+    @Environment(\.jarvisDesign) private var design
+    @ScaledMetric(relativeTo: .caption) private var nameWidth: CGFloat = 56
+
+    var body: some View {
+        let palette = design.palette
+        Button(action: action) {
+            HStack(spacing: 7) {
+                Image(systemName: systemImage).font(JarvisFont.font(size: 12))
+                    .foregroundStyle(palette.inkFaint).frame(width: 14)
+                    .accessibilityHidden(true)
+                Text(title).font(JarvisFont.font(size: 12)).foregroundStyle(palette.inkMuted)
+                    .lineLimit(1).minimumScaleFactor(0.8)
+                    .frame(width: nameWidth, alignment: .leading)
+                Capsule().fill(palette.track)
+                    .overlay(alignment: .leading) {
+                        GeometryReader { proxy in
+                            Capsule().fill(color).frame(width: proxy.size.width * min(max(share, 0), 1))
+                        }
+                    }
+                    .frame(height: 5)
+                Text(String(count)).font(JarvisFont.font(size: 12, weight: .semibold)).monospacedDigit()
+                    .foregroundStyle(palette.ink)
+                    .frame(minWidth: 18, alignment: .trailing)
+            }
+            .padding(.horizontal, 4)
+            .frame(minHeight: 26)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(accessibilityTitle ?? "\(count) \(title)")
+        .accessibilityIdentifier(identifier)
+    }
+}
+
+/// Where work is along its stages: a 5 pt dot each, red on the current one when it fails.
+struct JarvisStagePips: View {
+    let count: Int
+    let current: Int
+    var isFailing = false
+    @Environment(\.jarvisDesign) private var design
+
+    var body: some View {
+        let palette = design.palette
+        HStack(spacing: 3) {
+            ForEach(0..<count, id: \.self) { index in
+                if index > current {
+                    Circle().fill(palette.track).overlay { Circle().strokeBorder(palette.lineStrong, lineWidth: 1) }
+                } else {
+                    Circle().fill(index == current && isFailing ? palette.critical : palette.accent)
+                }
+            }
+            .frame(width: 5, height: 5)
+        }
+        .accessibilityHidden(true)
+    }
+}
+
+/// A foldable group of a list: state dot, name, count and a chevron, without a panel around it.
+struct JarvisListGroupHeader: View {
+    let title: String
+    let count: Int
+    let tone: JarvisStatusDot.Tone
+    let isExpanded: Bool
+    var isDisabled = false
+    var identifier = ""
+    let action: () -> Void
+    @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let palette = design.palette
+        Button(action: action) {
+            HStack(spacing: 8) {
+                JarvisStatusDot(tone: tone)
+                Text(title).jarvisType(.subheading).foregroundStyle(palette.ink)
+                    .multilineTextAlignment(.leading)
+                JarvisCount(count)
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.down").font(JarvisFont.font(size: 11, weight: .semibold))
+                    .foregroundStyle(palette.inkFaint)
+                    .rotationEffect(.degrees(isExpanded ? 0 : -90))
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, theme.spacing.xSmall)
+            .frame(maxWidth: .infinity, minHeight: JarvisSwiftUITheme.baseline.size.touchTarget, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(isDisabled)
+        .accessibilityAddTraits(.isHeader)
+        .accessibilityValue(isExpanded ? "Expanded" : "Collapsed")
+        .accessibilityIdentifier(identifier)
+        .jarvisMotion(.fast, value: isExpanded)
     }
 }

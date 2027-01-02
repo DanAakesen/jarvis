@@ -382,14 +382,18 @@ public struct ChatTurnObservationCoordinator: Equatable, Sendable {
 }
 
 /// One request the owner has not sent and Retry still holds: words from Home or Search that arrived while a reply was
-/// running, or a failed request that only Retry carried when a newer turn started.
+/// running, a failed request that only Retry carried when a newer turn started, or Mail's question waiting for the
+/// running reply.
 public struct ChatKeptRequest<Payload>: Identifiable {
     public let id: UUID
     public let payload: Payload
+    /// Sent by itself once Chat is idle, unlike every other kept request, which only Retry sends.
+    public let sendsWhenIdle: Bool
 
-    public init(id: UUID = UUID(), payload: Payload) {
+    public init(id: UUID = UUID(), payload: Payload, sendsWhenIdle: Bool = false) {
         self.id = id
         self.payload = payload
+        self.sendsWhenIdle = sendsWhenIdle
     }
 }
 
@@ -397,8 +401,8 @@ extension ChatKeptRequest: Equatable where Payload: Equatable {}
 extension ChatKeptRequest: Sendable where Payload: Sendable {}
 
 /// Requests kept apart from the composer, oldest first. Each is its own message: nothing is joined into the draft or
-/// into another request, a later submission never clears them, and only an explicit release (Retry, Dismiss) or the end
-/// of the account session removes one. Nothing here sends: sending is always the owner's Retry.
+/// into another request, a later submission never clears them, and only an explicit release (Retry, Dismiss), the one
+/// take of a request that waits for Chat to be idle, or the end of the account session removes one. Nothing here sends.
 public struct ChatKeptRequestList<Payload> {
     public private(set) var requests: [ChatKeptRequest<Payload>] = []
 
@@ -409,9 +413,9 @@ public struct ChatKeptRequestList<Payload> {
 
     /// Adds a request behind the ones already kept. A request that is already kept (same id) is not added twice.
     @discardableResult
-    public mutating func keep(_ payload: Payload, id: UUID = UUID()) -> UUID {
+    public mutating func keep(_ payload: Payload, id: UUID = UUID(), sendsWhenIdle: Bool = false) -> UUID {
         if !requests.contains(where: { $0.id == id }) {
-            requests.append(ChatKeptRequest(id: id, payload: payload))
+            requests.append(ChatKeptRequest(id: id, payload: payload, sendsWhenIdle: sendsWhenIdle))
         }
         return id
     }
@@ -423,7 +427,7 @@ public struct ChatKeptRequestList<Payload> {
         guard let index = requests.firstIndex(where: { $0.id == id }) else { return false }
         var payload = requests[index].payload
         change(&payload)
-        requests[index] = ChatKeptRequest(id: id, payload: payload)
+        requests[index] = ChatKeptRequest(id: id, payload: payload, sendsWhenIdle: requests[index].sendsWhenIdle)
         return true
     }
 
@@ -434,6 +438,12 @@ public struct ChatKeptRequestList<Payload> {
         return requests.remove(at: index).payload
     }
 
+    /// Takes the oldest request that waits for Chat to be idle, exactly once, so two screens never send it twice.
+    public mutating func takeWaiting() -> Payload? {
+        guard let index = requests.firstIndex(where: \.sendsWhenIdle) else { return nil }
+        return requests.remove(at: index).payload
+    }
+
     public mutating func removeAll() {
         requests.removeAll()
     }
@@ -441,6 +451,23 @@ public struct ChatKeptRequestList<Payload> {
 
 extension ChatKeptRequestList: Equatable where Payload: Equatable {}
 extension ChatKeptRequestList: Sendable where Payload: Sendable {}
+
+/// History from `cursor` up to `newest` was read and holds no Chat message.
+public struct ChatVoiceOnlyHistory: Equatable, Sendable {
+    public let newest: Int64
+    public let cursor: String
+
+    public init(newest: Int64, cursor: String) {
+        self.newest = newest
+        self.cursor = cursor
+    }
+
+    /// Where a search about to read before `before` goes on: past this stretch when it has reached it.
+    public func resume(before: String) -> String {
+        guard let next = Int64(before), let end = Int64(cursor), next <= newest, next > end else { return before }
+        return cursor
+    }
+}
 
 /// Pure epoch-scoped recovery ledger backing `ChatTurnRecoveryStore`.
 /// Synchronously isolates remembered turns, pre-ack handoff tracking, unconfirmed post-dispatch payloads, and
@@ -457,6 +484,16 @@ public struct ChatTurnRecoveryLedger<PendingPayload> {
     public private(set) var undispatchedRetrySubmissionID: UUID?
     public private(set) var preAckSubmissionID: UUID?
     public private(set) var keptRequests = ChatKeptRequestList<PendingPayload>()
+    /// An accepted reply whose stream was lost and whose end nothing has confirmed yet. While it is set, a request
+    /// that waits for Chat to be idle stays kept, on this screen or a rebuilt one, and can still be released.
+    public private(set) var unsettledReply: ActiveChatTurn?
+    /// The conversation this account session last used, so a rebuilt screen stays in it without reading it again.
+    public private(set) var chatSessionID: String?
+    /// A stretch of History already read that holds no Chat message, so a later search goes on from where the last
+    /// one stopped instead of reading it again.
+    public private(set) var voiceOnlyHistory: ChatVoiceOnlyHistory?
+    /// The Home message chosen for the next message, so a recreated Chat still shows it beside the synced draft.
+    public private(set) var homeFollowUp: ChatHomeFollowUp?
     /// Root messages of the turns this device started. Any other running turn belongs to another device, so a model
     /// recreated mid-turn still tells its own turn from one it only attached to.
     public private(set) var ownedTurnMessageIDs: [String] = []
@@ -489,7 +526,11 @@ public struct ChatTurnRecoveryLedger<PendingPayload> {
         undispatchedRetrySubmissionID = nil
         preAckSubmissionID = nil
         keptRequests.removeAll()
+        unsettledReply = nil
+        chatSessionID = nil
+        voiceOnlyHistory = nil
         ownedTurnMessageIDs = []
+        homeFollowUp = nil
     }
 
     /// Synchronously advances to `epoch`. Returns `true` when the epoch changed and prior epoch state was cleared.
@@ -505,7 +546,11 @@ public struct ChatTurnRecoveryLedger<PendingPayload> {
         undispatchedRetrySubmissionID = nil
         preAckSubmissionID = nil
         keptRequests.removeAll()
+        unsettledReply = nil
+        chatSessionID = nil
+        voiceOnlyHistory = nil
         ownedTurnMessageIDs = []
+        homeFollowUp = nil
         return true
     }
 
@@ -519,11 +564,20 @@ public struct ChatTurnRecoveryLedger<PendingPayload> {
         undispatchedRetrySubmissionID = nil
         preAckSubmissionID = nil
         keptRequests.removeAll()
+        unsettledReply = nil
+        chatSessionID = nil
+        voiceOnlyHistory = nil
         ownedTurnMessageIDs = []
+        homeFollowUp = nil
     }
 
     public func isCurrent(epoch: Int) -> Bool {
         !isInvalidated && epoch == activeEpoch
+    }
+
+    public mutating func setHomeFollowUp(_ followUp: ChatHomeFollowUp?, epoch: Int) {
+        guard isCurrent(epoch: epoch) else { return }
+        homeFollowUp = followUp
     }
 
     @discardableResult
@@ -653,9 +707,35 @@ public struct ChatTurnRecoveryLedger<PendingPayload> {
 
     /// Keeps a request apart behind the ones already kept. Touches nothing else in the ledger.
     @discardableResult
-    public mutating func keepRequest(_ payload: PendingPayload, id: UUID = UUID(), epoch: Int) -> UUID? {
+    public mutating func keepRequest(
+        _ payload: PendingPayload, id: UUID = UUID(), epoch: Int, sendsWhenIdle: Bool = false
+    ) -> UUID? {
         guard isCurrent(epoch: epoch) else { return nil }
-        return keptRequests.keep(payload, id: id)
+        return keptRequests.keep(payload, id: id, sendsWhenIdle: sendsWhenIdle)
+    }
+
+    public mutating func setChatSessionID(_ id: String, epoch: Int) {
+        guard isCurrent(epoch: epoch) else { return }
+        chatSessionID = id
+    }
+
+    public mutating func setVoiceOnlyHistory(_ span: ChatVoiceOnlyHistory, epoch: Int) {
+        guard isCurrent(epoch: epoch) else { return }
+        voiceOnlyHistory = span
+    }
+
+    /// Nil clears it. False when nothing changed or the epoch moved on.
+    @discardableResult
+    public mutating func setUnsettledReply(_ turn: ActiveChatTurn?, epoch: Int) -> Bool {
+        guard isCurrent(epoch: epoch), unsettledReply != turn else { return false }
+        unsettledReply = turn
+        return true
+    }
+
+    @discardableResult
+    public mutating func takeWaitingRequest(epoch: Int) -> PendingPayload? {
+        guard isCurrent(epoch: epoch), unsettledReply == nil else { return nil }
+        return keptRequests.takeWaiting()
     }
 
     /// Moves the unconfirmed post-dispatch submission into the kept requests in one step, so the request is in exactly
@@ -796,6 +876,14 @@ public final class ChatTurnRecoveryStore<PendingPayload> {
         ledger.isCurrent(epoch: epoch)
     }
 
+    public func homeFollowUp(epoch: Int) -> ChatHomeFollowUp? {
+        ledger.isCurrent(epoch: epoch) ? ledger.homeFollowUp : nil
+    }
+
+    public func setHomeFollowUp(_ followUp: ChatHomeFollowUp?, epoch: Int) {
+        ledger.setHomeFollowUp(followUp, epoch: epoch)
+    }
+
     public func rememberedTurn(epoch: Int) -> ActiveChatTurn? {
         guard ledger.isCurrent(epoch: epoch) else { return nil }
         return ledger.rememberedTurn
@@ -837,10 +925,47 @@ public final class ChatTurnRecoveryStore<PendingPayload> {
     }
 
     @discardableResult
-    public func keepRequest(_ payload: PendingPayload, id: UUID = UUID(), epoch: Int) -> UUID? {
-        guard let kept = ledger.keepRequest(payload, id: id, epoch: epoch) else { return nil }
+    public func keepRequest(
+        _ payload: PendingPayload, id: UUID = UUID(), epoch: Int, sendsWhenIdle: Bool = false
+    ) -> UUID? {
+        guard let kept = ledger.keepRequest(payload, id: id, epoch: epoch, sendsWhenIdle: sendsWhenIdle) else {
+            return nil
+        }
         notifyObservers()
         return kept
+    }
+
+    public func chatSessionID(epoch: Int) -> String? {
+        ledger.isCurrent(epoch: epoch) ? ledger.chatSessionID : nil
+    }
+
+    public func setChatSessionID(_ id: String, epoch: Int) {
+        ledger.setChatSessionID(id, epoch: epoch)
+    }
+
+    public func voiceOnlyHistory(epoch: Int) -> ChatVoiceOnlyHistory? {
+        ledger.isCurrent(epoch: epoch) ? ledger.voiceOnlyHistory : nil
+    }
+
+    public func setVoiceOnlyHistory(_ span: ChatVoiceOnlyHistory, epoch: Int) {
+        ledger.setVoiceOnlyHistory(span, epoch: epoch)
+    }
+
+    public func unsettledReply(epoch: Int) -> ActiveChatTurn? {
+        ledger.isCurrent(epoch: epoch) ? ledger.unsettledReply : nil
+    }
+
+    /// Observers hear of the change, so a waiting request goes once the reply is settled.
+    public func setUnsettledReply(_ turn: ActiveChatTurn?, epoch: Int) {
+        guard ledger.setUnsettledReply(turn, epoch: epoch) else { return }
+        notifyObservers()
+    }
+
+    /// Takes the oldest request waiting for Chat to be idle, exactly once.
+    public func takeWaitingRequest(epoch: Int) -> PendingPayload? {
+        guard let payload = ledger.takeWaitingRequest(epoch: epoch) else { return nil }
+        notifyObservers()
+        return payload
     }
 
     /// Settles the unconfirmed submission by keeping it apart, whole, where a rebuilt screen and model read it again.

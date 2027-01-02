@@ -17,12 +17,25 @@ final class WatchModel: ObservableObject {
     struct AudioFailure: Equatable {
         let message: String
         let action: AudioAction
+        /// Voice could not reach the iPhone, which carries it. The session shows its own screen for this.
+        var phoneLost = false
     }
     @Published var messages: [Message] = []
     @Published private var composer = WatchComposer()
     var draft: String {
         get { composer.draft }
         set { composer.draft = newValue }
+    }
+    /// The draft's editor works on a copy; there is none while a turn, a call or dictation is running.
+    func editDraft() -> WatchDraftEdit? {
+        guard !busy, !startingVoice, voiceID == nil, dictationState == .idle, !isSignedOut else { return nil }
+        return composer.editDraft()
+    }
+    func saveDraft(_ text: String, from edit: WatchDraftEdit) { composer.save(text, from: edit) }
+    func discardDraft(_ edit: WatchDraftEdit) {
+        // Words still on their way from dictation must not bring the draft back.
+        cancelDictation()
+        composer.discard(edit)
     }
     @Published var busy = false
     @Published var error: String?
@@ -45,6 +58,10 @@ final class WatchModel: ObservableObject {
     @Published private(set) var waitingForVoiceConnection = false
     @Published private(set) var startingVoice = false
     @Published var muted = false
+    /// The messages that were there when this call started, so live voice shows only what is said in it.
+    @Published private(set) var voiceBaseline: Set<String> = []
+    /// Set when a call ends, so the session opens on the exchange instead of the orb.
+    @Published var revealsConversation = false
     @Published private(set) var dictationState: DictationState = .idle
     let connection = WatchConnection.shared
     private let audio = VoiceAudioEngine()
@@ -148,6 +165,8 @@ final class WatchModel: ObservableObject {
             self.historyRequest = UUID()
             self.messages = []
             self.composer = WatchComposer()
+            self.voiceBaseline = []
+            self.revealsConversation = false
             self.unsentTurns = []
             self.error = nil
             self.audioFailure = nil
@@ -377,6 +396,7 @@ final class WatchModel: ObservableObject {
             guard epoch == voiceGeneration else { return }
             let request = WatchRequest(action: .startVoice, flag: true)
             // Accept early state events while the phone opens the socket.
+            voiceBaseline = Set(messages.map(\.id))
             voiceID = request.id; voiceState = "Connecting"; endingVoice = false
             seenVoiceDeliveryIDs.removeAll(keepingCapacity: true)
             var reply: WatchReply?
@@ -745,7 +765,8 @@ final class WatchModel: ObservableObject {
                     ? "Voice ended while the iPhone was out of reach."
                     : self.voiceFailureMessage(failure)
                 self.stopLocalVoice(state: "Disconnected", captureEndReason: "companion_disconnected")
-                self.audioFailure = .init(message: message, action: .voice)
+                self.audioFailure = .init(message: message, action: .voice,
+                                          phoneLost: (failure as? WatchFailure) != .invalidRequest)
             } else {
                 self.voiceLogger.info("Voice: iPhone reachable again after \(gapMs) ms")
                 self.audioBackpressure.progressed(at: Date())
@@ -761,6 +782,7 @@ final class WatchModel: ObservableObject {
         capture?.cancel(); capture = nil; heartbeat?.cancel(); heartbeat = nil
         audioSends.removeAll()
         audio.stop(); voiceID = nil; voiceState = state; muted = false
+        revealsConversation = true
         // The shared conversation can already contain the complete turn when the live link ends mid-caption.
         Task { await history() }
     }
@@ -865,8 +887,10 @@ final class WatchModel: ObservableObject {
         }
     }
     private func setVoiceFailure(_ failure: Error) {
-        audioFailure = .init(message: voiceFailureMessage(failure), action: .voice)
+        audioFailure = .init(message: voiceFailureMessage(failure), action: .voice,
+                             phoneLost: (failure as? WatchFailure) == .unavailable)
     }
+    func dismissAudioFailure() { audioFailure = nil }
     private func failVoice(_ message: String, reason: String) {
         guard voiceID != nil, !endingVoice else { return }
         audioFailure = .init(message: message, action: .voice)

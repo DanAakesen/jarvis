@@ -136,7 +136,87 @@ extension VaultTask {
     public var pinKey: String { "\(path)#\(version)" }
 }
 
+/// What happened to task pins and when it reached this phone (#2904). The open tasks may have been read before it: a
+/// pin naming none of them (made, renamed or rescheduled elsewhere), or a pin another device removed, as completing
+/// the task does, that they still hold. Either asks for one read from after that moment, so a pin of a deleted or
+/// unlisted task, or of a task unpinned but still open, asks only that once.
+public struct JarvisTaskPinChanges: Equatable, Sendable {
+    private var arrived: [String: Date] = [:]
+    private var removed: [String: Date] = [:]
+
+    public init() {}
+
+    /// `fromServer` marks a change another device made; this phone's own changes read their tasks themselves.
+    public mutating func pinsChanged(to pins: [String], at now: Date, fromServer: Bool = false) {
+        let kept = Dictionary(pins.map { ($0, arrived[$0] ?? now) }, uniquingKeysWith: { first, _ in first })
+        if fromServer {
+            for key in arrived.keys where kept[key] == nil { removed[key] = now }
+        }
+        for key in kept.keys { removed[key] = nil }
+        arrived = kept
+    }
+
+    /// The moment the open tasks must have been asked for after, or nil when they agree with every change.
+    /// `tasks` is nil while none are loaded.
+    public func readNeeded(for tasks: [VaultTask]?) -> Date? {
+        guard let tasks else { return (Array(arrived.values) + Array(removed.values)).max() }
+        let listed = Set(tasks.map(\.pinKey))
+        let missing = arrived.filter { !listed.contains($0.key) }.values
+        let lingering = removed.filter { listed.contains($0.key) }.values
+        return (Array(missing) + Array(lingering)).max()
+    }
+}
+
+/// The rows of Home's Tasks card for the one scope it shows.
+public struct JarvisHomeTaskList: Equatable, Sendable {
+    /// Overdue, today, the other pins, then upcoming and undated work, each task once.
+    public let tasks: [VaultTask]
+    /// How many rows show before the card is expanded: every overdue, today and pinned task, and at least the preview.
+    public let folded: Int
+    /// Open tasks the server counted but cut from its list. Their scope is unknown, so while there are any, `tasks` is
+    /// only a minimum for the scope and an empty scope is not proven empty.
+    public let unlisted: Int
+}
+
 extension JarvisNotesLogic {
+    /// Home's Tasks card, over one scope of the one open-task read: overdue and today, then the other pins in their
+    /// stored order, then upcoming and undated work. Upcoming and undated work only fills what is left of the preview.
+    /// When two or more rows are left and upcoming work would fill them all, the last one goes to an undated task, so a
+    /// task without a date is not hidden. A task just added on Home (`added`) is shown too: as the last folded row when
+    /// it would otherwise be hidden. `total` is the server's count of open tasks in both scopes.
+    public static func homeTasks(
+        _ tasks: [VaultTask], scope: VaultTaskScope, total: Int, today: String, pinned: [String],
+        added: VaultTaskWrite? = nil, preview: Int = JarvisTodayExpansion.cap
+    ) -> JarvisHomeTaskList {
+        let unlisted = max(total - tasks.filter { !$0.done }.count, 0)
+        let groups = taskGroups(tasks.filter { $0.scope == scope }, today: today)
+        let due = groups.overdue + groups.today
+        var seen = Set(due.map(\.id))
+        let byKey = Dictionary(grouping: groups.upcoming + groups.noDate, by: \.pinKey)
+        let pins = pinned.flatMap { byKey[$0] ?? [] }.filter { seen.insert($0.id).inserted }
+        var upcoming = groups.upcoming.filter { !seen.contains($0.id) }
+        var undated = groups.noDate.filter { !seen.contains($0.id) }
+        // A pinned task that became due is already among `due`, so it counts once.
+        let spare = preview - due.count - pins.count
+        if spare >= 2, upcoming.count >= spare, !undated.isEmpty {
+            upcoming.insert(undated.removeFirst(), at: spare - 1)
+        }
+        var rows = due + pins + upcoming + undated
+        var folded = min(rows.count, max(preview, due.count + pins.count))
+        // An id is the note and line number, which another line can take over, so only the saved note and text identify
+        // the added task: at its old id first, then wherever it moved. A task that is gone promotes nothing.
+        if let added {
+            let isAdded = { (task: VaultTask) in task.path == added.path && task.version == added.version }
+            if let index = rows.firstIndex(where: { $0.id == added.id && isAdded($0) }) ?? rows.lastIndex(where: isAdded),
+               index >= folded {
+                let position = max(due.count + pins.count, preview - 1)
+                rows.insert(rows.remove(at: index), at: position)
+                folded = position + 1
+            }
+        }
+        return JarvisHomeTaskList(tasks: rows, folded: folded, unlisted: unlisted)
+    }
+
     /// Sections for the Tasks page. Pinned tasks lead, in their pinned order, and are not repeated below.
     public static func taskSections(
         _ tasks: [VaultTask], today: String, sort: JarvisTaskSort,
@@ -145,13 +225,11 @@ extension JarvisNotesLogic {
         let open = tasks.filter { task in
             !task.done && (scope == .all || (scope == .work) == (task.scope == .work))
         }
-        let byKey = Dictionary(open.map { ($0.pinKey, $0) }, uniquingKeysWith: { first, _ in first })
+        // Identical lines in one note share a pin key; each of them is pinned and none drops off the page.
+        let byKey = Dictionary(grouping: open, by: \.pinKey)
         var seen = Set<String>()
-        let pinnedTasks = pinned.compactMap { key -> VaultTask? in
-            guard let task = byKey[key], seen.insert(key).inserted else { return nil }
-            return task
-        }
-        let rest = open.filter { !seen.contains($0.pinKey) }
+        let pinnedTasks = pinned.flatMap { byKey[$0] ?? [] }.filter { seen.insert($0.id).inserted }
+        let rest = open.filter { !seen.contains($0.id) }
         var sections: [JarvisTaskSection] = []
         if !pinnedTasks.isEmpty { sections.append(JarvisTaskSection(kind: .pinned, tasks: pinnedTasks)) }
         switch sort {

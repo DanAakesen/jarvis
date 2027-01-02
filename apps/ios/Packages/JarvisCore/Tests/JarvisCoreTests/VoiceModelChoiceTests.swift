@@ -122,6 +122,19 @@ final class VoiceModelChoiceTests: XCTestCase {
         }
     }
 
+    func testLeavingTheAppKeepsOnlyALiveCallsAudioAndEndsAStartThatHasNone() {
+        let decide = VoiceLiveLeaveAction.decide
+        XCTAssertEqual(decide(true, true, true), .keepAudio, "Dan's live call goes on behind another app")
+        XCTAssertEqual(decide(true, true, false), .keepAudio, "a live call is kept whether or not it is still running work")
+        XCTAssertEqual(decide(true, false, true), .end, "no audio yet: iOS will not start the microphone from the background")
+        XCTAssertEqual(decide(true, false, false), .nothing, "a failed or ended call has nothing to keep or end")
+        for bits in 0..<4 {
+            XCTAssertEqual(
+                decide(false, bits & 1 != 0, bits & 2 != 0), .nothing,
+                "after End, sign-out or a Realtime call nothing is kept or ended (case \(bits))")
+        }
+    }
+
     func testAFailureOffersOpenSettingsWhileTheMicrophoneIsOffAndStartAgainOnceItIsOn() {
         let off = VoiceFailureAction.decide(microphoneFailed: true, microphoneAccessOff: true, signInRequired: false)
         XCTAssertEqual(off, .openSettings, "Settings still says off: the way forward is Settings")
@@ -251,6 +264,37 @@ final class VoiceModelChoiceTests: XCTestCase {
         XCTAssertEqual(afterwards, .realtime)
         XCTAssertFalse(resolver.isResolving)
     }
+
+    @MainActor
+    func testAutomaticReadsWaitForTheStartThenGoOnOnce() async {
+        let priority = JarvisStartPriority()
+        let log = ReadLog()
+        await priority.clear()
+        let first = priority.hold()
+        let second = priority.hold()
+        let chat = Task { @MainActor in await priority.clear(); log.ran.append("chat") }
+        let home = Task { @MainActor in await priority.clear(); log.ran.append("home") }
+        let left = Task { @MainActor in await priority.clear(); log.ran.append(Task.isCancelled ? "left" : "read") }
+        for _ in 0..<20 { await Task.yield() }
+        XCTAssertEqual(log.ran, [])
+        left.cancel()
+        await left.value
+        XCTAssertEqual(log.ran, ["left"], "a read no longer wanted stops waiting")
+        first.release()
+        first.release()
+        for _ in 0..<20 { await Task.yield() }
+        XCTAssertEqual(log.ran, ["left"], "another start still holds, and letting go twice frees only its own")
+        second.release()
+        await chat.value
+        await home.value
+        XCTAssertEqual(log.ran.sorted(), ["chat", "home", "left"])
+        XCTAssertFalse(priority.isHeld)
+    }
+}
+
+@MainActor
+private final class ReadLog {
+    var ran: [String] = []
 }
 
 @MainActor

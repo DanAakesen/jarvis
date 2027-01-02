@@ -8,19 +8,17 @@ enum JarvisFirstRunCopy {
     static let proceed = "Continue"
     static let skip = "Not now"
 
-    static let needsYou = "Needs you"
-    static let needsYouNote = "Jarvis wants an answer before it acts"
-    static let reminders = "Reminders"
-    static let remindersNote = "Tasks when they are due, and check-ins"
-    static let replies = "Replies"
-    static let repliesNote = "Answers that arrive while the app is closed"
-
     static var kinds: [JarvisPermissionItem] {
-        [
-            JarvisPermissionItem(id: "needsYou", icon: .bell, title: needsYou, note: needsYouNote),
-            JarvisPermissionItem(id: "reminders", icon: .checklist, title: reminders, note: remindersNote),
-            JarvisPermissionItem(id: "replies", icon: .textBubble, title: replies, note: repliesNote),
-        ]
+        JarvisPushKind.allCases.map { kind in
+            let icon: JarvisIconName = switch kind {
+            case .needsYou: .bell
+            case .updates: .sparkles
+            case .reminder: .checklist
+            case .factory: .wrenchAndScrewdriver
+            case .reply: .textBubble
+            }
+            return JarvisPermissionItem(id: kind.rawValue, icon: icon, title: kind.title, note: kind.detail)
+        }
     }
 }
 
@@ -38,7 +36,15 @@ struct JarvisFirstRunNotificationsStep: View {
                     JarvisGateText(JarvisFirstRunCopy.notificationsHeading, .heading)
                     JarvisGateText(JarvisFirstRunCopy.notificationsBody, .body)
                         .jarvisPadding(.bottom, .medium)
-                    JarvisPermissionList(items: JarvisFirstRunCopy.kinds)
+                    if JarvisPushPreferences.shared.supported == false {
+                        JarvisPermissionList(items: JarvisFirstRunCopy.kinds)
+                    } else {
+                        JarvisPermissionList(items: JarvisFirstRunCopy.kinds, selection: { id in
+                            guard let kind = JarvisPushKind(rawValue: id) else { return .constant(false) }
+                            return JarvisPushPreferences.shared.binding(for: kind)
+                        })
+                        .disabled(isAsking)
+                    }
                 }
                 .frame(maxWidth: .infinity)
                 .jarvisPadding(.top, .xxLarge)

@@ -50,7 +50,8 @@ enum JarvisAppCache {
     /// Sign-out and account change: remove every cached entry. Drafts are not cached data and are kept.
     static func clear() async {
         await shared.clear()
-        JarvisDraftStore.shared.bind(account: nil)
+        // Mail stores what is on screen and lets go before the drafts are unbound.
+        await JarvisMailStore.endSessions(unbinding: .shared)
     }
 
     /// A repository over the app cache for one kind of data. Pages read through it and never call the network
@@ -58,10 +59,12 @@ enum JarvisAppCache {
     static func repository<Value: Codable & Sendable & Equatable>(
         _ kind: JarvisRepositoryKind,
         scope: String = "",
+        refreshTimeout: Duration = JarvisRepositoryKind.refreshTimeout,
         fetch: @escaping JarvisRepository<Value>.Fetch
     ) async -> JarvisRepository<Value> {
         await bindIfNeeded()
-        return JarvisRepository(cache: shared, kind: kind, scope: scope, fetch: fetch)
+        return JarvisRepository(
+            cache: shared, kind: kind, scope: scope, refreshTimeout: refreshTimeout, fetch: fetch)
     }
 
     /// The one cached copy of the shared sleep goal, read by Settings, Home and Health.
@@ -73,10 +76,12 @@ enum JarvisAppCache {
 
     /// The shared sleep goal. A failed read keeps the last value read from the server; a device value never stands in.
     /// nil means this read has no answer, so what is shown stays.
-    static func sleepTarget(client: JarvisHealthClient?, cacheOnly: Bool = false) async -> JarvisSharedSleepGoal? {
+    static func sleepTarget(
+        client: JarvisHealthClient?, cacheOnly: Bool = false, force: Bool = false
+    ) async -> JarvisSharedSleepGoal? {
         guard let client else { return nil }
         let repository = await sleepTargetRepository { try await client.fetchSleepTarget(validator: $0) }
-        return await JarvisSharedSleepGoal.read(repository, cacheOnly: cacheOnly)
+        return await JarvisSharedSleepGoal.read(repository, cacheOnly: cacheOnly, force: force)
     }
 
     static func pinnedSummaries(paths: Set<String>, client: JarvisNotesClient) async -> JarvisRepository<[VaultNoteSummary]> {
@@ -87,7 +92,6 @@ enum JarvisAppCache {
 
     static func removeDeletedNote(path: String, client: JarvisNotesClient?) async {
         await invalidateAll(.notes)
-        await invalidateAll(.tasks)
         await JarvisSharedNotes.shared.change(.init(.removeNote, path: path), client: client)
     }
 
@@ -101,6 +105,7 @@ enum JarvisAppCache {
     static func invalidateAll(_ kind: JarvisRepositoryKind) async {
         await bindIfNeeded()
         await shared.invalidateAll(kind: kind)
+        if kind == .tasks { await JarvisWatchBridge.shared.tasksChanged() }
     }
 
     /// Invalidates cached `/settings` and `/models` entries after a verified model deployment change.

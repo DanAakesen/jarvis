@@ -37,6 +37,8 @@
 	<string>$(JARVIS_API_BASE_URL)</string>
 	<key>NSCameraUsageDescription</key>
 	<string>Jarvis uses the camera when you scan a meal, add a Chat photo, or share video during a conversation. Images stay on this device until you send them.</string>
+	<key>NSContactsUsageDescription</key>
+	<string>Jarvis matches a name to a phone number on this iPhone for your Messages draft. You choose which contacts to share.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>Jarvis uses your location for nearby places, travel estimates, local weather and location questions.</string>
 	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>

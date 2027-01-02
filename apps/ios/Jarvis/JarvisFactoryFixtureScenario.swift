@@ -40,7 +40,7 @@ enum JarvisFactoryFixtureScenario {
         }
 #endif
         let transport = try TaskHistoryFixtureTransport(
-            base: FixtureTransport(scenario: scenario),
+            scenario: scenario,
             history: history,
             mergeable: state == .merge
         )
@@ -75,7 +75,7 @@ enum JarvisFactoryFixtureScenario {
         }
         let releasesResponse = #"""
         {
-          "method":"GET","path":"/api/factory/projects/7/releases",
+          "method":"GET","path":"/api/factory/projects/7/releases","query":{"history":"defer"},
           "response":{"statusCode":200,"body":{
             "project":{"id":"7","name":"Example project","repo":"example/example","defaultBranch":"main"},
             "releases":[{
@@ -108,10 +108,16 @@ enum JarvisFactoryFixtureScenario {
         }
         """#
         let boardResponse = boardInteraction(for: state)
-        var interactions = [projectResponse]
-        if state.segment == .releases {
-            interactions.append(releasesResponse)
-        } else {
+        // Releases are read ahead behind a project's page, so every state answers them. The fixtures stand for a server
+        // without the timeline, so Releases shows the list.
+        let timelineResponse = #"""
+        {
+          "method":"GET","path":"/api/factory/projects/7/release-timeline",
+          "response":{"statusCode":404,"body":{"error":"Not found"}}
+        }
+        """#
+        var interactions = [projectResponse, releasesResponse, timelineResponse]
+        if state.segment != .releases {
             interactions.append(boardResponse)
             if state != .error { interactions.append(overviewInteraction(empty: state == .empty)) }
         }
@@ -189,6 +195,13 @@ enum JarvisFactoryFixtureScenario {
           }],
           "needs_dan":[{
             "issue":{
+              "number":16,"url":"https://github.com/example/example/issues/16","title":"Synthetic iPhone test",
+              "taskCode":null,"labels":["awaiting-test"],"worker":"CopilotLocal","state":"open",
+              "updatedAt":"2026-10-30T09:50:00Z","closedAt":null,"blockedBy":[]
+            },
+            "pr":null,"task":null
+          },{
+            "issue":{
               "number":10,"url":"https://github.com/example/example/issues/10","title":"Synthetic decision",
               "taskCode":null,"labels":["needs-decision"],"worker":"Codex","state":"open",
               "updatedAt":"2026-10-30T08:30:00Z","closedAt":null,"blockedBy":[]
@@ -234,7 +247,7 @@ enum JarvisFactoryFixtureScenario {
         func item(
             _ number: Int, _ title: String, taskID: String?, worker: String?, priority: String?, area: String?,
             tone: String, headline: String, action: String? = nil, steps: String, pr: String = "null",
-            rollout: String = "null"
+            rollout: String = "null", extra: String = ""
         ) -> String {
             let quote: (String?) -> String = { $0.map { #""\#($0)""# } ?? "null" }
             let areaJSON = area.map { #"{"name":"\#($0)","source":"label"}"# } ?? "null"
@@ -245,12 +258,16 @@ enum JarvisFactoryFixtureScenario {
               "area":\#(areaJSON),"milestone":null,"phase":null,"tone":"\#(tone)",
               "headline":"\#(headline)","action":\#(quote(action)),"steps":[\#(steps)],
               "pr":\#(pr),"rollout":\#(rollout),
-              "updatedAt":"2026-10-30T09:50:00Z","evidenceAt":"2026-10-30T10:00:00Z","stale":false
+              "updatedAt":"2026-10-30T09:50:00Z","evidenceAt":"2026-10-30T10:00:00Z","stale":false\#(extra)
             }
             """#
         }
         let pending = "pending"
         let items: [String] = empty ? [] : [
+            item(16, "Synthetic iPhone test", taskID: nil, worker: "CopilotLocal", priority: "normal", area: "iPhone",
+                 tone: "needs_dan", headline: "Ready for your test.", action: "Try it on your iPhone.",
+                 steps: stepList(Array(repeating: "complete", count: 5) + [pending, pending]),
+                 extra: #","awaitingTest":true,"test":{"revision":"synthetic-1","try":"Open the synthetic page.","expect":"It shows the synthetic result.","build":null}"#),
             item(10, "Synthetic decision", taskID: "22", worker: "Codex", priority: "high", area: "Backend",
                  tone: "needs_dan", headline: "The agent stopped without a pull request.",
                  action: "Decide whether to retry or close it.",
@@ -273,25 +290,30 @@ enum JarvisFactoryFixtureScenario {
                  steps: stepList(["complete", "current"] + Array(repeating: pending, count: 5))),
             item(14, "Synthetic ready issue", taskID: nil, worker: nil, priority: "low", area: nil,
                  tone: "queued", headline: "Ready to start.",
-                 steps: stepList(["current"] + Array(repeating: pending, count: 6))),
+                 steps: stepList(["current"] + Array(repeating: pending, count: 6)),
+                 extra: #","queueSection":"ready""#),
             item(15, "Synthetic backlog issue", taskID: nil, worker: nil, priority: nil, area: nil,
-                 tone: "queued", headline: "In the backlog.", steps: ""),
+                 tone: "queued", headline: "In the backlog.", steps: "", extra: #","queueSection":"backlog""#),
             item(7, "Synthetic finished task", taskID: nil, worker: "Copilot", priority: "normal", area: "Backend",
                  tone: "done", headline: "Released and live.",
                  steps: stepList(Array(repeating: "complete", count: 7)),
                  pr: #"{"number":17,"url":"https://github.com/example/example/pull/17","draft":false,"checks":"passing"}"#,
                  rollout: #"{"status":"verified","basis":"exact","sha":"abcdef0000000000000000000000000000000000","detail":"Live in production."}"#),
         ]
-        let counts = empty ? (0, 0, 0, 0) : (1, 4, 2, 1)
+        let counts = empty ? (0, 0, 0, 0) : (2, 4, 2, 1)
+        let tests = empty ? 0 : 1
         return #"""
         {
-          "method":"GET","path":"/api/factory/overview","query":{"project":"7","include":"tests"},
+          "method":"GET","path":"/api/factory/overview","query":{"project":"7","include":"tests","verdicts":"1"},
           "response":{"statusCode":200,"body":{
             "project":{"id":"7","repo":"example/example"},
             "generatedAt":"2026-10-30T10:00:00Z","reconciledAt":"2026-10-30T10:00:00Z","reason":"reconcile",
             "stale":false,"doneWindowHours":48,
             "counts":{"needsDan":\#(counts.0),"working":\#(counts.1),"queued":\#(counts.2),"done":\#(counts.3),
-                      "total":\#(counts.0 + counts.1 + counts.2 + counts.3),"awaitingTest":0},
+                      "total":\#(counts.0 + counts.1 + counts.2 + counts.3),"awaitingTest":\#(tests)},
+            "testDevices":{"iphone":\#(tests),"windows":0,"watch":0,"backend":0,"other":0},
+            "workingStages":{"coding":\#(tests),"checks":\#(tests),"review":\#(tests),"release":\#(tests),"other":0},
+            "workingFailing":{"coding":0,"checks":0,"review":0,"release":0,"other":0},
             "items":[\#(items.joined(separator: ","))],
             "truncated":false,"drift":[]
           }}
@@ -499,7 +521,7 @@ enum JarvisFactoryFixtureScenario {
 
 /// Task detail and the board can load independently when a notification opens a task.
 private struct TaskHistoryFixtureTransport: HTTPTransport {
-    let base: FixtureTransport
+    let scenario: Data
     let history: Data
     var mergeable = false
     func send(_ request: HTTPRequest) async throws -> HTTPResponse {
@@ -537,31 +559,54 @@ private struct TaskHistoryFixtureTransport: HTTPTransport {
             let scenario = try JSONSerialization.data(withJSONObject: ["version": 1, "interactions": [interaction]])
             return try await FixtureTransport(scenario: scenario).send(request)
         }
-        if request.url.path == "/api/factory/tasks/21" {
-            guard let scenario = try JSONSerialization.jsonObject(with: history) as? [String: Any],
-                  let interactions = scenario["interactions"] as? [[String: Any]] else {
-                throw FixtureTransportError.invalidScenario
+        if request.method == .post, request.url.path.hasPrefix("/api/factory/issues/"),
+           request.url.path.hasSuffix("/verdict") {
+            // The receipt echoes the request, as the service does for a saved verdict.
+            guard let body = request.body,
+                  let sent = try JSONSerialization.jsonObject(with: body) as? [String: Any],
+                  let issue = Int(request.url.deletingLastPathComponent().lastPathComponent) else {
+                throw FixtureTransportError.requestMismatch
             }
-            var query: [String: String] = [:]
-            for item in URLComponents(url: request.url, resolvingAgainstBaseURL: false)?.queryItems ?? [] {
-                guard let value = item.value, query[item.name] == nil else {
-                    throw FixtureTransportError.requestMismatch
-                }
-                query[item.name] = value
-            }
-            let matches = interactions.filter {
-                $0["method"] as? String == request.method.rawValue &&
-                $0["path"] as? String == request.url.path &&
-                ($0["query"] as? [String: String] ?? [:]) == query
-            }
-            guard matches.count == 1 else { throw FixtureTransportError.requestMismatch }
-            // FixtureTransport is ordered and single-use; select this page before replaying it.
-            let page = try JSONSerialization.data(withJSONObject: [
-                "version": scenario["version"] ?? 1, "interactions": matches
-            ])
-            return try await FixtureTransport(scenario: page).send(request)
+            let interaction: [String: Any] = [
+                "method": "POST", "path": request.url.path,
+                "response": ["statusCode": 200, "body": [
+                    "requestId": sent["requestId"] ?? "", "verdict": sent["verdict"] ?? "",
+                    "issue": issue, "project": sent["project"] ?? "",
+                ]],
+            ]
+            let scenario = try JSONSerialization.data(withJSONObject: ["version": 1, "interactions": [interaction]])
+            return try await FixtureTransport(scenario: scenario).send(request)
         }
-        return try await base.send(request)
+        if request.url.path == "/api/factory/tasks/21" {
+            return try await replay(request, from: history)
+        }
+        return try await replay(request, from: scenario)
+    }
+
+    /// FixtureTransport is ordered and single-use. Picking the matching interaction first lets a page read it again,
+    /// and lets reads that run side by side arrive in any order.
+    private func replay(_ request: HTTPRequest, from data: Data) async throws -> HTTPResponse {
+        guard let scenario = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let interactions = scenario["interactions"] as? [[String: Any]] else {
+            throw FixtureTransportError.invalidScenario
+        }
+        var query: [String: String] = [:]
+        for item in URLComponents(url: request.url, resolvingAgainstBaseURL: false)?.queryItems ?? [] {
+            guard let value = item.value, query[item.name] == nil else {
+                throw FixtureTransportError.requestMismatch
+            }
+            query[item.name] = value
+        }
+        let matches = interactions.filter {
+            $0["method"] as? String == request.method.rawValue &&
+            $0["path"] as? String == request.url.path &&
+            ($0["query"] as? [String: String] ?? [:]) == query
+        }
+        guard matches.count == 1 else { throw FixtureTransportError.requestMismatch }
+        let page = try JSONSerialization.data(withJSONObject: [
+            "version": scenario["version"] ?? 1, "interactions": matches
+        ])
+        return try await FixtureTransport(scenario: page).send(request)
     }
 
     private var deliveryStatusResponse: String {
@@ -637,7 +682,7 @@ private struct TaskHistoryFixtureTransport: HTTPTransport {
             )
         }
 #endif
-        return try await base.stream(request)
+        return try await FixtureTransport(scenario: scenario).stream(request)
     }
 }
 
@@ -668,6 +713,7 @@ private actor FactoryScreenshotTokenStore: TokenStore {
     func read() async throws -> String? { "fixture.owner.token" }
     func write(_ token: String) async throws {}
     func delete() async throws {}
+    func delete(matching _: String) async throws -> Bool { true }
 }
 
 private struct FactoryScreenshotTokenProvider: AccessTokenProvider {

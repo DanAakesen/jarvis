@@ -47,6 +47,7 @@ struct JarvisFactoryTaskDetailView: View {
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
     @Environment(\.openURL) private var openURL
+    @Environment(\.scenePhase) private var scenePhase
 
     private var palette: JarvisDesignPalette { design.palette }
     private var copy: JarvisFactoryCopy { JarvisFactoryCopy(language: language) }
@@ -72,7 +73,11 @@ struct JarvisFactoryTaskDetailView: View {
         detailContent(loadedTaskID == taskID ? task : nil)
             .environment(\.locale, language.locale)
             .task(id: taskID) { await loadTask() }
-            .task(id: streamIdentity) { await listenForEvents() }
+            .task(id: scenePhase == .background ? nil : streamIdentity) {
+                guard scenePhase != .background else { return }
+                if liveUpdatesEnabled, !isTaskFinished { taskConnection = .catchingUp }
+                await listenForEvents()
+            }
             .sheet(isPresented: $historyPresented) {
                 timelineHistory.jarvisTypeBoundary()
                     .environment(\.locale, language.locale)
@@ -172,7 +177,7 @@ struct JarvisFactoryTaskDetailView: View {
             HStack(alignment: .center, spacing: theme.spacing.small) {
                 if mergeAllowed, let pull = delivery?.pullRequest {
                     JarvisStatusMark(kind: .positive, title: delivery?.headline ?? copy.state(task.state))
-                    Text("PR #\(pull.number) into \(delivery?.baseBranch ?? "the base branch")")
+                    Text(verbatim: "PR #\(pull.number) into \(delivery?.baseBranch ?? "the base branch")")
                         .font(JarvisFont.font(size: 12))
                         .foregroundStyle(palette.inkMuted)
                         .lineLimit(1)
@@ -189,7 +194,6 @@ struct JarvisFactoryTaskDetailView: View {
                     systemImage: "arrow.clockwise",
                     identifier: "factory.progress.refresh",
                     isBusy: deliveryLoading,
-                    isDisabled: deliveryLoading,
                     showsBackground: false
                 ) { Task { await refreshDeliveryStatus(taskID: task.id, task: task) } }
             }
@@ -761,11 +765,6 @@ struct JarvisFactoryTaskDetailView: View {
         if currentID == "checks" { visibleCount = 4 }
         if currentID == "review" { visibleCount = 5 }
         if currentID == "merge_queue" { visibleCount = 6 }
-        if currentID == "merged" { visibleCount = 4 }
-        if delivery?.flowStep == nil, task.pullRequest != nil,
-           let checks = delivery?.pullRequest?.checks ?? task.checkConclusion ?? task.checks {
-            visibleCount = max(visibleCount, ["passed", "success", "successful"].contains(checks.lowercased()) ? 5 : 4)
-        }
         let visibleIDs = currentID == "merged"
             ? ["queued", "working", "pull_request", "merged"]
             : Array(ids.prefix(visibleCount))

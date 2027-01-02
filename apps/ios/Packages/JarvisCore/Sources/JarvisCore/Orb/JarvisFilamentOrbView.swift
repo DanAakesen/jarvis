@@ -238,7 +238,7 @@ struct JarvisFilamentOrbPainter {
 
         // The round edge: fine dust on the sphere, seen only where the surface turns away.
         if !tiny {
-            var dust = BatchedPaths()
+            var dust = JarvisOrbBatchedPaths()
             let ya = turn * 0.12, cy0 = cos(ya), sy0 = sin(ya)
             let dustAlpha = 0.55 * q.alpha * alphaScale * (1 - weights.error * 0.5)
             let points = JarvisFilamentOrbBody.dust
@@ -259,7 +259,7 @@ struct JarvisFilamentOrbPainter {
         }
 
         // The streaks and the core filaments.
-        var streaks = BatchedPaths()
+        var streaks = JarvisOrbBatchedPaths()
         let hotIndex = Self.streakTones
         let streakColours: [RGB] = (0..<Self.streakTones).map {
             Self.mix(tone, hot, (Double($0) + 0.5) / Double(Self.streakTones) * 0.4)
@@ -389,7 +389,7 @@ protocol JarvisOrbDrawingSurface {
     mutating func fill(_ path: Path, color: JarvisFilamentOrbPainter.RGB, alpha: Double)
 }
 
-private struct SwiftUIOrbContext: JarvisOrbDrawingSurface {
+struct SwiftUIOrbContext: JarvisOrbDrawingSurface {
     var context: GraphicsContext
 
     mutating func setAdditiveBlending(_ additive: Bool) {
@@ -494,7 +494,6 @@ private struct CGOrbContext: JarvisOrbDrawingSurface {
         cg.setStrokeColor(red: CGFloat(color.r / 255), green: CGFloat(color.g / 255), blue: CGFloat(color.b / 255),
                           alpha: CGFloat(effective))
         cg.setLineWidth(CGFloat(max(0.1, width)))
-        cg.setLineCap(.round)
         cg.addPath(path.cgPath)
         cg.strokePath()
     }
@@ -513,7 +512,7 @@ private struct CGOrbContext: JarvisOrbDrawingSurface {
 /// Gathers many small strokes or dots into one path per colour, opacity step and width step, so a frame is a few
 /// hundred draw calls instead of several thousand. Opacity steps are finer near zero, where the eye sees them. Paths
 /// are drawn in key order, so the order is stable from frame to frame (it matters on light, where nothing adds).
-private struct BatchedPaths {
+struct JarvisOrbBatchedPaths {
     private static let alphaSteps = 32.0
     private static let widthStep = 0.2
 

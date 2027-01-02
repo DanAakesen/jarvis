@@ -4,6 +4,348 @@ import XCTest
 
 // Minimal guard set: session token storage, auth failure mapping, and the HTTP transport contract.
 final class JarvisClientTransportTests: XCTestCase {
+    func testNotificationActionChangeRejectsBlankInputAndOnlyAcceptsItsConfirmation() async throws {
+        let id = String(repeating: "a", count: 43)
+        let transport = FakeHTTPTransport([
+            .response(HTTPResponse(statusCode: 204)), .response(HTTPResponse(statusCode: 404)),
+            .response(HTTPResponse(statusCode: 204)),
+        ])
+        let api = JarvisApprovalsClient(client: try makeClient(transport: transport, tokenStore: FakeTokenStore(token: "js.fixture")))
+        let blank = try await api.respond(to: .change(id, "   "))
+        XCTAssertEqual(blank, .invalidText)
+        let tap = try XCTUnwrap(JarvisNotificationAction(
+            category: "jarvis.approval.edit", identifier: "jarvis.approval.change", userInfo: ["confirmationID": id],
+            text: "Archive instead"
+        ))
+        let changed = try await api.respond(to: tap)
+        let stale = try await api.respond(to: tap)
+        XCTAssertEqual(changed, .correctionSent)
+        XCTAssertEqual(stale, .unavailable)
+        XCTAssertNil(JarvisNotificationAction(category: "jarvis.approval.private", identifier: "jarvis.approval.change",
+                                              userInfo: ["confirmationID": id], text: "Archive instead"))
+        try await api.registerDeviceToken(String(repeating: "fa", count: 32), showActions: false, timeZone: "UTC",
+                                          reminderActions: true, notificationKinds: [.reminder, .needsYou])
+        let requests = await transport.recordedRequests()
+        XCTAssertEqual(requests.count, 3)
+        XCTAssertEqual(requests[0].url.path, "/api/now/confirmations/" + id)
+        XCTAssertEqual(try JSONDecoder().decode([String: String].self, from: XCTUnwrap(requests[0].body)),
+                       ["decision": "change", "text": "Archive instead"])
+        let registration = try JSONSerialization.jsonObject(with: XCTUnwrap(requests[2].body)) as? [String: Any]
+        XCTAssertEqual(registration?["notificationKinds"] as? [String], ["needsYou", "reminder"])
+        XCTAssertEqual(registration?["showActions"] as? Bool, false)
+    }
+
+    func testNotificationActionQuestionRequiresItsLiveTargetAndChatReceipt() async throws {
+        let id = UUID().uuidString.lowercased()
+        let tap = try XCTUnwrap(JarvisNotificationAction(category: "jarvis.question", identifier: "jarvis.question.answer",
+            userInfo: ["sessionID": "7", "messageID": "31", "questionID": id, "proactive": true], text: "Earlier"))
+        let stamp = "2027-01-02T06:00:00Z"
+        func now(_ message: String) -> HTTPResponse {
+            jsonResponse(status: 200, body: [
+                "updatedAt": stamp, "confirmations": [], "notificationActions": true,
+                "questions": [["id": id, "sessionId": "7", "messageId": message, "options": ["Earlier", "Later"],
+                               "summary": "When?", "expiresAt": stamp]]
+            ])
+        }
+        func event(_ echo: String) -> HTTPResponse {
+            let body = "event: user\ndata: {\"id\":\"55\",\"role\":\"dan\",\"at\":\"\(stamp)\",\"sessionId\":\"7\",\"text\":\"Earlier\",\"submissionId\":\"\(echo)\"}\n\n"
+            return HTTPResponse(statusCode: 200, headers: ["Content-Type": "text/event-stream"], body: Data(body.utf8))
+        }
+        let transport = FakeHTTPTransport([
+            .response(now("32")), .response(now("31")), .response(event(id)),
+            .response(now("31")), .response(event(UUID().uuidString)),
+            .response(now("31")), .response(jsonResponse(status: 409, body: [
+                "code": "submission_received", "submissionId": id, "sessionId": "7", "messageId": "55", "kind": "turn", "sourceTurnId": "55"
+            ])),
+            .response(now("31")),
+        ])
+        let api = JarvisApprovalsClient(client: try makeClient(transport: transport, tokenStore: FakeTokenStore(token: "js.fixture")))
+        let wrongMessage = try await api.respond(to: tap)
+        let accepted = try await api.respond(to: tap)
+        let wrongReceipt = try await api.respond(to: tap)
+        let duplicate = try await api.respond(to: tap)
+        XCTAssertEqual(wrongMessage, .unavailable)
+        XCTAssertEqual(accepted, .answerSaved)
+        XCTAssertEqual(wrongReceipt, .unverified)
+        XCTAssertEqual(duplicate, .answerSaved)
+        do {
+            _ = try await api.respond(to: tap, beforeAnswer: { throw CancellationError() })
+            XCTFail("Session changed after the question was read")
+        } catch is CancellationError {}
+        let requests = await transport.recordedRequests()
+        XCTAssertEqual(requests.count, 8)
+        XCTAssertEqual(requests.last?.url.path, "/api/now")
+        XCTAssertEqual(requests[2].url.path, "/api/conversation/sessions/7/turns")
+        XCTAssertEqual(try JSONDecoder().decode([String: String].self, from: XCTUnwrap(requests[2].body)),
+                       ["text": "Earlier", "submissionId": id, "notificationQuestionId": id])
+    }
+
+    func testNotificationActionReconcilesClosedQuestionWithoutPostingAndChecksWhoAnsweredWhat() async throws {
+        let id = UUID().uuidString.lowercased()
+        let tap = try XCTUnwrap(JarvisNotificationAction(category: "jarvis.question", identifier: "jarvis.question.answer",
+            userInfo: ["sessionID": "7", "messageID": "31", "questionID": id, "proactive": true], text: "Earlier"))
+        let stamp = "2027-01-02T06:00:00Z"
+        let closed = jsonResponse(status: 200, body: [
+            "updatedAt": stamp, "confirmations": [], "questions": [], "notificationActions": true
+        ])
+        let open = jsonResponse(status: 200, body: [
+            "updatedAt": stamp, "confirmations": [], "notificationActions": true,
+            "questions": [["id": id, "sessionId": "7", "messageId": "31", "options": [],
+                           "summary": "When?", "expiresAt": stamp]]
+        ])
+        let stored = jsonResponse(status: 200, body: [
+            "submissionId": id, "sessionId": "7", "messageId": "55", "kind": "turn", "channel": "chat", "sourceTurnId": "55"
+        ])
+        func row(_ answer: String, _ message: String = "55") -> HTTPResponse {
+            jsonResponse(status: 200, body: ["messages": [[
+                "id": message, "sessionId": "7", "channel": "chat", "language": "en", "role": "dan",
+                "text": answer, "interrupted": false, "at": stamp, "toolCalls": [], "attachments": [],
+                "submissionKind": "turn", "submissionId": id
+            ]]])
+        }
+        let transport = FakeHTTPTransport([
+            .response(open), .failure(.network),
+            .response(closed), .response(stored), .response(row("Earlier")),
+            .response(closed), .response(stored), .response(row("Later")),
+            .response(closed), .response(stored), .response(row("Earlier", "54")),
+            .response(closed), .response(HTTPResponse(statusCode: 404)),
+        ])
+        let api = JarvisApprovalsClient(client: try makeClient(transport: transport, tokenStore: FakeTokenStore(token: "js.fixture")))
+        do {
+            _ = try await api.respond(to: tap)
+            XCTFail("The original response was lost")
+        } catch JarvisClientError.networkFailure {}
+        for expected in [JarvisNotificationResult.answerSaved, .unavailable, .unverified, .unavailable] {
+            let result = try await api.respond(to: tap)
+            XCTAssertEqual(result, expected)
+        }
+        let requests = await transport.recordedRequests()
+        XCTAssertEqual(requests.filter { $0.method == .post }.map(\.url.path), ["/api/conversation/sessions/7/turns"])
+        XCTAssertTrue(requests.dropFirst(2).allSatisfy { $0.method == .get })
+        XCTAssertEqual(requests[3].url.path, "/api/conversation/submissions/" + id)
+        XCTAssertEqual(requests[4].url.query, "limit=1&before=56&sessionId=7")
+    }
+
+    func testNotificationActionRetryThatOnlyReadsBackNeverBecomesNotSent() async throws {
+        let id = UUID().uuidString.lowercased()
+        let action = try XCTUnwrap(JarvisNotificationAction(category: "jarvis.question", identifier: "jarvis.question.answer",
+            userInfo: ["sessionID": "7", "messageID": "31", "questionID": id, "proactive": true], text: "Earlier"))
+        let stamp = "2027-01-02T06:00:00Z"
+        let transport = FakeHTTPTransport([
+            .response(jsonResponse(status: 200, body: [
+                "updatedAt": stamp, "confirmations": [], "notificationActions": true,
+                "questions": [["id": id, "sessionId": "7", "messageId": "31", "options": [],
+                               "summary": "When?", "expiresAt": stamp]]
+            ])),
+            .failure(.network),
+            .response(jsonResponse(status: 200, body: [
+                "updatedAt": stamp, "confirmations": [], "questions": [], "notificationActions": true
+            ])),
+            .failure(.network),
+        ])
+        let api = JarvisApprovalsClient(client: try makeClient(transport: transport, tokenStore: FakeTokenStore(token: "js.fixture")))
+        let leaving = LeavingCount()
+        let tap = JarvisNotificationTap(.response(action), account: "A")
+        do {
+            _ = try await api.respond(to: action, beforeAnswer: { await leaving.add() })
+            XCTFail("The saved reply's response was lost")
+        } catch JarvisClientError.networkFailure {}
+        var sent = await leaving.count
+        let retry = tap.after(wrote: sent == 1, settled: false)
+        let readBack = try await api.respond(to: action, beforeAnswer: { await leaving.add() })
+        sent = await leaving.count
+        XCTAssertEqual(sent, 1, "A read-back sends nothing, so the app still counts this Retry as unsent")
+        XCTAssertEqual(readBack, .unverified)
+        XCTAssertFalse(readBack.isSettled)
+        XCTAssertTrue(retry.after(wrote: false, settled: readBack.isSettled).unconfirmed)
+        let interrupted = JarvisNotificationResults.Receipt(interrupted: retry)
+        XCTAssertEqual(interrupted.text, "Couldn’t confirm the result. Check Needs you in Chat.")
+        XCTAssertEqual(interrupted.retry, retry)
+        let posts = await transport.recordedRequests().filter { $0.method == .post }
+        XCTAssertEqual(posts.count, 1)
+    }
+
+    func testNotificationActionRegistersDespiteUnknownSupportWithoutEnablingAnOptedOutKind() async throws {
+        let transport = FakeHTTPTransport([
+            .response(HTTPResponse(statusCode: 204)), .response(HTTPResponse(statusCode: 400)),
+            .response(HTTPResponse(statusCode: 400)), .response(HTTPResponse(statusCode: 204))
+        ])
+        let api = JarvisApprovalsClient(client: try makeClient(transport: transport, tokenStore: FakeTokenStore(token: "js.fixture")))
+        let token = String(repeating: "fa", count: 32)
+        let modern = try await api.registerNotificationChoices(token, showActions: false, timeZone: "UTC",
+                                                                enabled: [.updates], supported: nil)
+        XCTAssertTrue(modern)
+        do {
+            _ = try await api.registerNotificationChoices(token, showActions: false, timeZone: "UTC", enabled: [], supported: nil)
+            XCTFail("Must not discard a disabled kind")
+        } catch JarvisClientError.httpStatus(400) {}
+        let legacy = try await api.registerNotificationChoices(token, showActions: false, timeZone: "UTC",
+                                                                enabled: Set(JarvisPushKind.allCases), supported: nil)
+        XCTAssertFalse(legacy)
+        let requests = await transport.recordedRequests()
+        let bodies = try requests.map { try JSONSerialization.jsonObject(with: XCTUnwrap($0.body)) as? [String: Any] }
+        XCTAssertEqual(bodies.count, 4)
+        XCTAssertEqual(bodies[0]?["notificationKinds"] as? [String], ["updates"])
+        XCTAssertEqual(bodies[1]?["notificationKinds"] as? [String], [])
+        XCTAssertEqual(bodies[2]?["notificationKinds"] as? [String], JarvisPushKind.allCases.map(\.rawValue))
+        XCTAssertNil(bodies[3]?["notificationKinds"])
+        XCTAssertTrue(bodies.allSatisfy { $0?["showActions"] as? Bool == false })
+    }
+
+    func testNotificationActionUndoPreviewsBeforeDeletionAndHonoursChanges() async throws {
+        let id = UUID().uuidString.lowercased()
+        let info: [String: Any] = ["sessionID": "7", "messageID": "31", "undoID": id, "proactive": true]
+        let undo = try XCTUnwrap(JarvisNotificationAction(category: "jarvis.done", identifier: "jarvis.done.undo",
+                                                          userInfo: info, text: nil))
+        let session = UUID()
+        let watch = try WatchRequest.respond(to: undo, session: session)
+        XCTAssertTrue(watch.isValid)
+        XCTAssertEqual(watch.flag, false)
+        XCTAssertNil(watch.response(for: UUID()))
+        XCTAssertEqual(watch.response(for: session)?.key, undo.key)
+        XCTAssertFalse(try WatchRequest.respond(to: .change("wrong", "Wait"), session: session, confirmDelete: true).isValid)
+        XCTAssertNil(JarvisNotificationAction(category: "jarvis.reply", identifier: "jarvis.done.undo", userInfo: info, text: nil))
+        let transport = FakeHTTPTransport([
+            .response(jsonResponse(status: 200, body: ["status": "ready", "task": "Check the invoice"])),
+            .response(jsonResponse(status: 409, body: ["status": "changed"])),
+            .response(jsonResponse(status: 503, body: ["status": "retry"])),
+            .response(jsonResponse(status: 200, body: ["status": "undone"]))
+        ])
+        let api = JarvisApprovalsClient(client: try makeClient(transport: transport, tokenStore: FakeTokenStore(token: "js.fixture")))
+        let preview = try await api.respond(to: undo)
+        let changed = try await api.respond(to: undo, confirmDelete: true)
+        let retry = try await api.respond(to: undo, confirmDelete: true)
+        let confirmed = try await api.respond(to: undo, confirmDelete: true)
+        XCTAssertEqual(preview, .undoPreview("Check the invoice"))
+        XCTAssertEqual(changed, .unavailable)
+        XCTAssertEqual(retry, .retryLookup)
+        XCTAssertTrue(retry.canRetry)
+        XCTAssertFalse(JarvisNotificationResult.unverified.canRetry)
+        XCTAssertEqual(try JSONDecoder().decode(JarvisNotificationResult.self, from: WatchCodec.encode(retry)), retry)
+        XCTAssertEqual(confirmed, .undone)
+        let requests = await transport.recordedRequests()
+        for (request, operation) in zip(requests, ["preview", "delete", "delete", "delete"]) {
+            XCTAssertEqual(request.url.path, "/api/now/actions/" + id + "/undo")
+            XCTAssertEqual(try JSONDecoder().decode([String: String].self, from: XCTUnwrap(request.body)),
+                           ["sessionId": "7", "messageId": "31", "operation": operation])
+        }
+    }
+
+    func testNotificationActionChecksTheAccountAgainAfterTokenReadBeforeSendingReminder() async throws {
+        let transport = FakeHTTPTransport([])
+        let api = JarvisApprovalsClient(client: try makeClient(transport: transport, tokenStore: FakeTokenStore(token: "js.fixture")))
+        let tap = try XCTUnwrap(JarvisReminderAction(occurrence: UUID().uuidString, decision: .done))
+        let stale = try WatchRequest.answerReminder(tap, session: UUID())
+        do {
+            _ = try await api.answerReminder(tap) {
+                try stale.checkNotificationSession(UUID(), suspended: false)
+            }
+            XCTFail("New owner must not send an earlier owner's tap")
+        } catch { XCTAssertEqual(error as? WatchFailure, .failed) }
+        let writes = await transport.recordedRequests()
+        XCTAssertTrue(writes.isEmpty)
+    }
+
+    func testNotificationActionMirroredOnWatchRequiresTheSamePhoneSessionAndReturnsTheWinningReceipt() async throws {
+        let session = UUID()
+        let info = ["reminderActionID": UUID().uuidString, "proactiveItemID": UUID().uuidString]
+        let transport = FakeHTTPTransport([
+            .response(jsonResponse(status: 200, body: ["status": "done"])),
+            .response(jsonResponse(status: 200, body: ["status": "moved", "fireAt": "2027-01-02T08:00:00Z"])),
+            .response(jsonResponse(status: 200, body: ["status": "moved", "fireAt": "2027-01-02T06:00:00Z"]))
+        ])
+        let api = JarvisApprovalsClient(client: try makeClient(transport: transport, tokenStore: FakeTokenStore(token: "js.fixture")))
+        for decision in JarvisReminderAction.Decision.allCases {
+            let tap = try XCTUnwrap(JarvisReminderAction(category: "jarvis.reminder", identifier: decision.identifier, userInfo: info))
+            let request = try WatchRequest.answerReminder(tap, session: session)
+            let wire = try JSONDecoder().decode(WatchRequest.self, from: WatchCodec.encode(request))
+            XCTAssertTrue(wire.isValid)
+            XCTAssertNil(wire.reminder(for: UUID()))
+            let forwarded = try XCTUnwrap(wire.reminder(for: session))
+            XCTAssertEqual(tap, forwarded)
+            let result = try await api.answerReminder(forwarded)
+            let data = try WatchCodec.encode(result)
+            XCTAssertEqual(try JSONDecoder().decode(JarvisReminderOutcome.self, from: data), result)
+            if decision == .done { XCTAssertEqual(result, .done) }
+            else {
+                let expected = decision == .tomorrow ? "2027-01-02T06:00:00Z" : "2027-01-02T08:00:00Z"
+                XCTAssertEqual(result, .moved(try XCTUnwrap(ISO8601DateFormatter().date(from: expected))))
+            }
+            var bad = wire
+            bad.action = .completeWatchTask
+            XCTAssertNil(bad.reminder(for: session))
+            bad = wire
+            bad.itemID = "row"
+            XCTAssertFalse(bad.isValid)
+        }
+        let requests = await transport.recordedRequests()
+        XCTAssertEqual(requests.count, 3)
+        XCTAssertTrue(requests.allSatisfy { $0.url.path == "/api/now/reminders/" + info["reminderActionID"]! })
+    }
+
+    func testNotificationActionLosesAuthenticationOrGatewayResponseWithoutAutomaticReplay() async throws {
+        let tap = try XCTUnwrap(JarvisReminderAction(occurrence: UUID().uuidString, decision: .done))
+        let transport = FakeHTTPTransport([502, 503, 504, 401].map { .response(HTTPResponse(statusCode: $0)) })
+        let tokens = FakeTokenStore(token: "js.fixture")
+        let api = JarvisApprovalsClient(client: try makeClient(transport: transport, tokenStore: tokens))
+        for _ in 0..<3 {
+            let result = try await api.answerReminder(tap)
+            XCTAssertTrue(result.canRetry)
+            XCTAssertFalse(result.shouldOpenTasks)
+        }
+        do { _ = try await api.answerReminder(tap); XCTFail("Session expired") }
+        catch JarvisClientError.signInRequired {}
+        let requests = await transport.recordedRequests()
+        XCTAssertEqual(requests.count, 4)
+    }
+
+    func testNotificationActionUsesOnlyTheOccurrenceAndReportsTheWinningAnswer() async throws {
+        let id = UUID().uuidString
+        let info = ["reminderActionID": id, "proactiveItemID": UUID().uuidString, "ownerReminderID": UUID().uuidString]
+        func tap(_ decision: JarvisReminderAction.Decision) throws -> JarvisReminderAction {
+            try XCTUnwrap(JarvisReminderAction(category: "jarvis.reminder", identifier: decision.identifier, userInfo: info))
+        }
+        let at = "2026-12-30T06:00:00.000Z"
+        let moved = ["status": "moved", "fireAt": at]
+        let transport = FakeHTTPTransport([
+            .response(HTTPResponse(statusCode: 204)), .response(jsonResponse(status: 200, body: moved)),
+            .response(jsonResponse(status: 409, body: moved)),
+            .response(jsonResponse(status: 200, body: ["status": "already_done"])),
+            .response(jsonResponse(status: 409, body: ["status": "too_late"])),
+            .response(jsonResponse(status: 200, body: ["status": "moved"])),
+            .failure(.network), .response(HTTPResponse(statusCode: 403)),
+        ])
+        let api = JarvisApprovalsClient(client: try makeClient(transport: transport, tokenStore: FakeTokenStore(token: "js.fixture")))
+        try await api.registerDeviceToken(String(repeating: "fa", count: 32), showActions: true,
+                                          timeZone: "Europe/Copenhagen", reminderActions: true)
+        let expected = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-12-30T06:00:00Z"))
+        let snooze = try await api.answerReminder(tap(.tomorrow))
+        let conflict = try await api.answerReminder(tap(.done))
+        let completed = try await api.answerReminder(tap(.inOneHour))
+        let late = try await api.answerReminder(tap(.tomorrow))
+        XCTAssertEqual(snooze, .moved(expected))
+        XCTAssertEqual(conflict, .alreadyMoved(expected))
+        XCTAssertTrue(conflict.shouldOpenTasks)
+        XCTAssertTrue(conflict.message.contains("not marked done"))
+        XCTAssertTrue(conflict.message.contains(expected.formatted(date: .abbreviated, time: .shortened)))
+        XCTAssertEqual(completed, .alreadyDone)
+        XCTAssertEqual(late, .tooLate)
+        do { _ = try await api.answerReminder(tap(.tomorrow)); XCTFail("Missing server time") }
+        catch JarvisApprovalsClientError.invalidResponse {}
+        do { _ = try await api.answerReminder(tap(.done)); XCTFail("Offline") }
+        catch JarvisClientError.networkFailure {}
+        do { _ = try await api.answerReminder(tap(.done)); XCTFail("Wrong account") }
+        catch JarvisClientError.notOwner {}
+        let requests = await transport.recordedRequests()
+        let registration = try JSONSerialization.jsonObject(with: XCTUnwrap(requests.first?.body)) as? [String: Any]
+        XCTAssertEqual(registration?["reminderActions"] as? Bool, true)
+        XCTAssertEqual(requests.count, 8, "No automatic retry of a write")
+        for (request, answer) in zip(requests.dropFirst(), ["tomorrow", "done", "in_one_hour"]) {
+            XCTAssertEqual(request.url.path, "/api/now/reminders/" + id)
+            XCTAssertEqual(try JSONDecoder().decode([String: String].self, from: XCTUnwrap(request.body)), ["decision": answer])
+        }
+    }
+
     func testXWatchReadsCanonicalSettingsAndSendsAnExpectedSnapshot() async throws {
         let serverWatch: [String: Any] = ["id": "fixture", "handle": "demo_account", "interest": "Release dates",
                                            "delivery": "push", "enabled": true]
@@ -168,7 +510,6 @@ final class JarvisClientTransportTests: XCTestCase {
         XCTAssertEqual(requests.map(\.url.path), ["/api/inbox/items", "/api/inbox/items"])
         XCTAssertEqual(requests[0].url.query, "limit=200")
         XCTAssertEqual(requests[1].url.query, "limit=200&scope=personal")
-        XCTAssertFalse(requests.contains { $0.url.query?.contains("includeClosed") == true }, "closed notes are asked for only when wanted")
     }
 
     func testInboxPageKeepsTheServersCutFlagAndSaysItsOwnCut() async throws {
@@ -652,6 +993,34 @@ final class JarvisClientTransportTests: XCTestCase {
                 }
             }
         }
+    }
+
+    func testCalendarWindowOnlyRestoresTheSameSelectionAndKeepsPartialResults() async throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let range = DateInterval(start: now, duration: 86400)
+        let page = JarvisCalendarEventsPage(
+            entries: [.init(id: "1", title: "Test", start: now, end: range.end, calendarId: "a", readOnly: true)],
+            truncated: true, failedCalendarIds: ["b"]
+        )
+        let cache = JarvisCache(storage: JarvisInMemoryCacheStorage(), now: { now })
+        await cache.bind(account: "test")
+        let repository = JarvisRepository<JarvisCalendarWindow>(cache: cache, kind: .calendar, scope: "window") { _ in
+            .modified(.init(range: range, calendars: ["a", "b"], page: page, readAt: now), validator: nil)
+        }
+        _ = await repository.resolve(force: true)
+        let offline = JarvisRepository<JarvisCalendarWindow>(cache: cache, kind: .calendar, scope: "window") { _ in
+            throw JarvisTodayDataError.offline
+        }
+        let read = await offline.resolve(force: true)
+        let copy = try XCTUnwrap(read.value)
+        XCTAssertEqual(read.error as? JarvisTodayDataError, .offline)
+        XCTAssertEqual(copy.page, page)
+        XCTAssertTrue(copy.matches(range: range, calendars: ["a", "b"]))
+        XCTAssertFalse(copy.matches(range: range, calendars: ["b"]))
+        XCTAssertFalse(copy.matches(range: .init(start: range.end, duration: 86400), calendars: ["a", "b"]))
+        await cache.invalidateAll(kind: .calendar)
+        let afterEdit = await offline.cachedValue()
+        XCTAssertNil(afterEdit)
     }
 
     func testCalendarReadDecodesCalendarFieldsAndWritesCarryTheCalendarId() async throws {
@@ -1592,6 +1961,199 @@ final class JarvisClientTransportTests: XCTestCase {
         XCTAssertNil(place["description"])
     }
 
+    /// #3036: "Review changes" shows what the two choices would leave, and only where they differ.
+    @MainActor
+    func testAReviewShowsOnlyWhatTheChoiceDecides() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("drafts-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = JarvisDraftStore(directory: directory, account: "a")
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "Europe/Copenhagen"))
+        let start = Date(timeIntervalSince1970: 1_799_292_600)
+        let base = CalendarEventDraft(JarvisTodayCalendarEntry(
+            id: "series1_20270107T033000Z", title: "Alpha", start: start, end: start.addingTimeInterval(12_600),
+            location: "Hall", recurringEventId: "series1", etag: "\"1\""
+        ))
+        var edited = base
+        edited.title = "Alpha Delta"
+        edited.allDay = true
+        edited.start = calendar.startOfDay(for: start)
+        edited.end = try XCTUnwrap(calendar.date(byAdding: .day, value: 1, to: edited.start))
+        try store.write(JarvisEventDraftBody(
+            scope: .event, occurrence: edited, occurrenceBase: base, series: base, seriesBase: nil,
+            seriesLoaded: false, repeatRule: JarvisCalendarRecurrenceDraft()
+        ).record(idempotencyKey: "kept"))
+        let transport = FakeHTTPTransport([.response(jsonResponse(status: 200, body: ["timeZone": "Europe/Copenhagen", "event": [
+            "id": "series1_20270107T033000Z", "recurringEventId": "series1", "etag": "\"2\"", "subject": "Alpha",
+            "location": "Pool", "start": "2027-01-07T03:30:00.000Z", "end": "2027-01-07T07:00:00.000Z", "allDay": false,
+        ] as [String: Any]]))])
+        let session = JarvisCalendarEditSession(
+            draft: base, source: JarvisBackendCalendarSource(client: try makeClient(transport: transport)),
+            calendar: calendar, readOnly: false, calendarName: nil, drafts: store, onSaved: {}, onDeleted: { _ in }
+        )
+        // The editor row and the Review button both ask for the event.
+        async let row: Void = session.load()
+        async let button: Void = session.load()
+        _ = await (row, button)
+        let requests = await transport.recordedRequests()
+        XCTAssertEqual(requests.map(\.method), [.get])
+
+        let review = try XCTUnwrap(session.conflictReview)
+        XCTAssertEqual(review.differences, [.title, .when])
+        XCTAssertEqual(review.scope, .event)
+        XCTAssertTrue(review.mine.allDay)
+        XCTAssertFalse(review.latest.allDay)
+        session.keepMyChanges()
+        session.cancelPending()
+        XCTAssertNil(session.conflictReview)
+        XCTAssertEqual(session.occurrence, review.mine)
+    }
+
+    /// #3036: the calendar trims a title, and a save can go out while the owner is between two words.
+    @MainActor
+    func testATitleTrimmedByItsOwnSaveIsNotAConflict() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("drafts-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = JarvisDraftStore(directory: directory, account: "a")
+        let id = "series1_20270107T033000Z"
+        func event(_ title: String, _ tag: String) -> HTTPResponse {
+            jsonResponse(status: 200, body: ["timeZone": "Europe/Copenhagen", "event": [
+                "id": id, "recurringEventId": "series1", "etag": tag, "subject": title, "workMirror": true,
+                "start": "2027-01-07T03:30:00.000Z", "end": "2027-01-07T07:00:00.000Z", "allDay": false,
+            ] as [String: Any]])
+        }
+        let start = Date(timeIntervalSince1970: 1_799_292_600)
+        func open(_ transport: FakeHTTPTransport) async throws -> JarvisCalendarEditSession {
+            let session = JarvisCalendarEditSession(
+                draft: CalendarEventDraft(JarvisTodayCalendarEntry(
+                    id: id, title: "Alpha Bravo Charlie", start: start, end: start.addingTimeInterval(12_600),
+                    recurringEventId: "series1", etag: "\"1\""
+                )), source: JarvisBackendCalendarSource(client: try makeClient(transport: transport)),
+                calendar: Calendar(identifier: .gregorian), readOnly: false, calendarName: nil, drafts: store,
+                onSaved: {}, onDeleted: { _ in }
+            )
+            await session.load()
+            session.cancelPending()
+            return session
+        }
+        func sent(_ request: HTTPRequest) throws -> [String: Any] {
+            try XCTUnwrap(try JSONSerialization.jsonObject(with: try XCTUnwrap(request.body)) as? [String: Any])
+        }
+
+        // A pause after a space: the field keeps the space and nothing is left to send.
+        let paused = FakeHTTPTransport([
+            .response(event("Alpha Bravo Charlie", "\"1\"")), .response(HTTPResponse(statusCode: 204)),
+            .response(event("Alpha Bravo", "\"2\"")),
+        ])
+        let first = try await open(paused)
+        first.update { $0.title = "Alpha Bravo " }
+        let pausedSave = await first.save()
+        XCTAssertTrue(pausedSave)
+        XCTAssertNil(first.conflict)
+        XCTAssertEqual(first.active.title, "Alpha Bravo ")
+        XCTAssertFalse(first.hasUnsavedChanges)
+        XCTAssertFalse(first.draftStored)
+        let pausedDone = await first.finish(confirmed: true)
+        XCTAssertTrue(pausedDone)
+        let pausedRequests = await paused.recordedRequests()
+        XCTAssertEqual(pausedRequests.map(\.method), [.get, .patch, .get])
+
+        // Typing goes on while that save is out: no conflict, and the rest survives a reopen.
+        let typing = FakeHTTPTransport([.response(event("Alpha Bravo Charlie", "\"1\""))])
+        let second = try await open(typing)
+        second.update { $0.title = "Alpha Bravo " }
+        await typing.append([
+            .duringRead { @MainActor in
+                second.update { $0.title = "Alpha Bravo Delta" }
+                return HTTPResponse(statusCode: 204)
+            },
+            .response(event("Alpha Bravo", "\"2\"")),
+        ])
+        let typingSave = await second.save()
+        second.cancelPending()
+        XCTAssertTrue(typingSave)
+        XCTAssertNil(second.conflict)
+        XCTAssertEqual(second.active.title, "Alpha Bravo Delta")
+
+        let reopened = FakeHTTPTransport([
+            .response(event("Alpha Bravo", "\"2\"")), .response(HTTPResponse(statusCode: 204)),
+            .response(event("Alpha Bravo Delta", "\"3\"")),
+        ])
+        let third = try await open(reopened)
+        XCTAssertNil(third.conflict)
+        let done = await third.finish(confirmed: true)
+        XCTAssertTrue(done)
+        XCTAssertTrue(store.all(.event).isEmpty)
+        let patches = await reopened.recordedRequests().filter { $0.method == .patch }
+        XCTAssertEqual(patches.count, 1)
+        let patch = try XCTUnwrap(patches.first)
+        XCTAssertEqual(patch.url.lastPathComponent, id)
+        XCTAssertEqual(patch.headers["If-Match"], "\"2\"")
+        let body = try sent(patch)
+        XCTAssertEqual(body["subject"] as? String, "Alpha Bravo Delta")
+        XCTAssertEqual(body["start"] as? String, "2027-01-07T03:30:00Z")
+        XCTAssertEqual(body["end"] as? String, "2027-01-07T07:00:00Z")
+        XCTAssertEqual(body["allDay"] as? Bool, false)
+        XCTAssertNil(body["scope"])
+        XCTAssertNil(body["recurrence"])
+
+        // The answer to the send was lost: the retry finds its own trimmed title, not another device's change.
+        let lost = FakeHTTPTransport([
+            .response(event("Alpha Bravo Charlie", "\"1\"")), .failure(.network),
+            .response(HTTPResponse(statusCode: 409)), .response(event("Alpha Bravo", "\"2\"")),
+        ])
+        let fourth = try await open(lost)
+        fourth.update { $0.title = "Alpha Bravo " }
+        let unanswered = await fourth.save()
+        XCTAssertFalse(unanswered)
+        let retried = await fourth.save()
+        XCTAssertTrue(retried)
+        XCTAssertNil(fourth.conflict)
+    }
+
+    @MainActor
+    func testARealTitleChangeDuringASaveWaitsForTheOwnersChoice() async throws {
+        func event(_ title: String, _ tag: String) -> HTTPResponse {
+            jsonResponse(status: 200, body: ["timeZone": "UTC", "event": [
+                "id": "e1", "etag": tag, "subject": title,
+                "start": "2027-01-07T03:30:00.000Z", "end": "2027-01-07T07:00:00.000Z", "allDay": false,
+            ] as [String: Any]])
+        }
+        let start = Date(timeIntervalSince1970: 1_799_292_600)
+        let transport = FakeHTTPTransport([.response(event("Alpha", "\"1\""))])
+        let session = JarvisCalendarEditSession(
+            draft: CalendarEventDraft(JarvisTodayCalendarEntry(
+                id: "e1", title: "Alpha", start: start, end: start.addingTimeInterval(12_600), etag: "\"1\""
+            )), source: JarvisBackendCalendarSource(client: try makeClient(transport: transport)),
+            calendar: Calendar(identifier: .gregorian), readOnly: false, calendarName: nil,
+            onSaved: {}, onDeleted: { _ in }
+        )
+        await session.load()
+        session.update { $0.title = "Bravo " }
+        await transport.append([
+            .duringRead { @MainActor in
+                session.update { $0.title = "Bravo Delta" }
+                return HTTPResponse(statusCode: 204)
+            },
+            .response(event("Elsewhere", "\"2\"")),
+        ])
+        let saved = await session.save()
+        XCTAssertFalse(saved)
+        XCTAssertEqual(session.conflict?.title, "Elsewhere")
+
+        let blocked = await session.finish(confirmed: true)
+        XCTAssertFalse(blocked)
+        let waiting = await transport.recordedRequests()
+        XCTAssertEqual(waiting.map(\.method), [.get, .patch, .get])
+
+        session.keepMyChanges()
+        await transport.append([.response(HTTPResponse(statusCode: 204)), .response(event("Bravo Delta", "\"3\""))])
+        let done = await session.finish(confirmed: true)
+        XCTAssertTrue(done)
+        let last = await transport.recordedRequests().last { $0.method == .patch }
+        XCTAssertEqual(last?.headers["If-Match"], "\"2\"")
+    }
+
     func testAMoveFromAStalePlaceIsRefusedAndUndoRestoresTheExactTimes() async throws {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "Europe/Copenhagen"))
@@ -1882,6 +2444,347 @@ final class JarvisClientTransportTests: XCTestCase {
         }
     }
 
+    func testALateRefusalNeverRemovesTheSignInThatReplacedTheRefusedOne() async throws {
+        enum Replacement: CaseIterable { case beforeTheCheck, duringTheCheck, unreadable }
+        for replacement in Replacement.allCases {
+            for streaming in [false, true] {
+                let tokenStore = FakeTokenStore(token: "session.earlier.token")
+                let provider = FakeAccessTokenProvider(token: "entra.fixture.token")
+                let transport = ScriptedTransport { call in
+                    guard call == 1 else { return 200 }
+                    switch replacement {
+                    case .beforeTheCheck: try await tokenStore.write("session.newer.token")
+                    case .duringTheCheck: await tokenStore.signInArrives("session.newer.token")
+                    case .unreadable:
+                        try await tokenStore.write("session.newer.token")
+                        await tokenStore.failReads(true)
+                    }
+                    return 401
+                }
+                let client = try makeClient(transport: transport, tokenStore: tokenStore, provider: provider)
+
+                await assertRefused(client, streaming: streaming)
+
+                await tokenStore.failReads(false)
+                let storedToken = try await tokenStore.read()
+                XCTAssertEqual(storedToken, "session.newer.token", "\(replacement), streaming: \(streaming)")
+                // A replacement that lands after the refused sign-in was removed was not there to be seen.
+                if replacement != .duringTheCheck {
+                    let signInRequests = await provider.signInRequests()
+                    XCTAssertEqual(signInRequests, 0, "\(replacement), streaming: \(streaming)")
+                }
+                _ = try await client.listTools()
+                let sent = await transport.authorizations
+                XCTAssertEqual(sent.last, authorization("session.newer.token"))
+            }
+        }
+    }
+
+    func testRefusalsOfOneSignInArrivingAroundTheNextLeaveTheNextSignedIn() async throws {
+        let tokenStore = FakeTokenStore(token: "session.earlier.token")
+        let provider = FakeAccessTokenProvider(token: "entra.fixture.token")
+        let (held, release) = AsyncStream<Void>.makeStream()
+        let transport = ScriptedTransport { call in
+            switch call {
+            case 1:
+                for await _ in held {}
+                return 401
+            case 2: return 503
+            case 3: return 401
+            default: return 200
+            }
+        }
+        let client = try makeClient(
+            transport: transport, tokenStore: tokenStore, provider: provider,
+            retryPolicy: RetryPolicy(maximumRetries: 1, delay: .zero, maximumDelay: .zero))
+
+        let slow = Task { await assertRefused(client, streaming: true) }
+        while await transport.authorizations.isEmpty { await Task.yield() }
+        // A second request of the same sign-in is retried, then refused first.
+        await assertRefused(client, streaming: false)
+        let afterRefusal = try await tokenStore.read()
+        let promptsAfterRefusal = await provider.signInRequests()
+        XCTAssertNil(afterRefusal)
+        XCTAssertEqual(promptsAfterRefusal, 1)
+        // Signing in again completes just as the slow refusal finds nothing stored.
+        await tokenStore.signInArrives("session.newer.token")
+        release.finish()
+        await slow.value
+
+        _ = try await client.listTools()
+        let storedToken = try await tokenStore.read()
+        let sent = await transport.authorizations
+        XCTAssertEqual(storedToken, "session.newer.token")
+        XCTAssertEqual(sent.last, authorization("session.newer.token"))
+    }
+
+    func testARefusedCurrentStreamAsksForSignInEvenWhenItCannotBeRemoved() async throws {
+        for failRemovals in [false, true] {
+            let tokenStore = FakeTokenStore(token: "session.fixture.token", failRemovals: failRemovals)
+            let provider = FakeAccessTokenProvider(token: "entra.fixture.token")
+            let client = try makeClient(
+                transport: ScriptedTransport { _ in 401 }, tokenStore: tokenStore, provider: provider)
+
+            await assertRefused(client, streaming: true)
+
+            let storedToken = try await tokenStore.read()
+            let signInRequests = await provider.signInRequests()
+            XCTAssertEqual(storedToken, failRemovals ? "session.fixture.token" : nil)
+            XCTAssertEqual(signInRequests, 1)
+        }
+    }
+
+    func testSigningOutForgetsOnlyTheSessionItRevoked() async throws {
+        for (allDevices, replaced) in [(false, false), (false, true), (true, false), (true, true)] {
+            let tokenStore = FakeTokenStore(token: "session.earlier.token")
+            let transport = ScriptedTransport { _ in
+                if replaced { try await tokenStore.write("session.newer.token") }
+                return allDevices ? 200 : 204
+            }
+            let client = try makeClient(transport: transport, tokenStore: tokenStore)
+
+            let signedOut = try await allDevices
+                ? JarvisSettingsClient(client: client).signOutAllDevices()
+                : JarvisSettingsClient(client: client).signOut()
+
+            let storedToken = try await tokenStore.read()
+            let sent = await transport.authorizations
+            XCTAssertEqual(signedOut, !replaced, "allDevices: \(allDevices)")
+            XCTAssertEqual(storedToken, replaced ? "session.newer.token" : nil, "allDevices: \(allDevices)")
+            XCTAssertEqual(sent, [authorization("session.earlier.token")])
+        }
+    }
+
+    func testWithoutAProvenSignInAnActionSendsNothingOrReportsNothing() async throws {
+        let empty = FakeTokenStore()
+        let transport = ScriptedTransport { _ in 200 }
+        let signedOut = try makeClient(transport: transport, tokenStore: empty)
+        do {
+            _ = try await signedOut.forCurrentSignIn { try await signedOut.listTools().count }
+            XCTFail("Expected sign-in-required error")
+        } catch {
+            XCTAssertEqual(error as? JarvisClientError, .signInRequired)
+        }
+        var sent = await transport.authorizations
+        XCTAssertEqual(sent, [])
+
+        let tokenStore = FakeTokenStore(token: "session.fixture.token")
+        let client = try makeClient(
+            transport: ScriptedTransport { _ in
+                await tokenStore.failReads(true)
+                return 200
+            }, tokenStore: tokenStore)
+        let outcome = try await client.forCurrentSignIn { () async throws -> Int in
+            do { return try await client.listTools().count } catch { return -1 }
+        }
+        XCTAssertNil(outcome, "an unreadable store cannot prove the result is the held sign-in's")
+    }
+
+    func testASessionRemovedBeforeTheNextSignInLandsTakesItsResultsWithIt() async throws {
+        for status in [200, 500, 401] {
+            let tokenStore = FakeTokenStore(token: "session.earlier.token")
+            // Removed elsewhere while the answer is on its way; the next sign-in has stored nothing yet.
+            let client = try makeClient(transport: ScriptedTransport { _ in
+                try await tokenStore.delete()
+                return status
+            }, tokenStore: tokenStore)
+
+            let outcome: Void? = try await client.forCurrentSignIn { _ = try await client.listTools() }
+
+            XCTAssertNil(outcome, "\(status)")
+        }
+    }
+
+    func testOnlyAnExplicitSignInAsksAnInteractiveProvider() async throws {
+        let provider = FakeAccessTokenProvider(token: "entra.fixture.token", isInteractive: true)
+        let transport = ScriptedTransport { _ in 200 }
+        let client = try makeClient(transport: transport, tokenStore: FakeTokenStore(), provider: provider)
+        let withoutSession: [() async throws -> Void] = [
+            { _ = try await client.listTools() },
+            { _ = try await client.performChatStream(method: .post, path: ["conversation", "sessions"]) },
+            { _ = try await client.revokeCurrentSession() },
+            { _ = try await client.revokeAllSessions() },
+        ]
+
+        for call in withoutSession {
+            do {
+                try await call()
+                XCTFail("Expected sign-in-required error")
+            } catch {
+                XCTAssertEqual(error as? JarvisClientError, .signInRequired)
+            }
+        }
+
+        var sent = await transport.authorizations
+        let asked = await provider.tokensAsked
+        let signInRequests = await provider.signInRequests()
+        XCTAssertEqual(sent, [])
+        XCTAssertEqual(asked, 0)
+        XCTAssertEqual(signInRequests, withoutSession.count)
+
+        _ = try? await client.createOwnerSession()
+        sent = await transport.authorizations
+        XCTAssertEqual(sent, [authorization("entra.fixture.token")])
+    }
+
+    func testSigningOutTellsTheServerAsTheSessionItIsLeaving() async throws {
+        for (allDevices, replaced) in [(false, false), (false, true), (true, false), (true, true)] {
+            let tokenStore = FakeTokenStore(token: "session.earlier.token")
+            let transport = ScriptedTransport { call in call == 2 && !allDevices ? 204 : 200 }
+            let client = try makeClient(transport: transport, tokenStore: tokenStore)
+            let settings = JarvisSettingsClient(client: client)
+            let tell: @Sendable () async -> Void = {
+                _ = try? await client.listTools()
+                if replaced { try? await tokenStore.write("session.newer.token") }
+            }
+
+            let signedOut = try await allDevices
+                ? settings.signOutAllDevices(leaving: tell)
+                : settings.signOut(leaving: tell)
+
+            let storedToken = try await tokenStore.read()
+            let sent = await transport.authorizations
+            XCTAssertEqual(signedOut, !replaced, "allDevices: \(allDevices)")
+            XCTAssertEqual(storedToken, replaced ? "session.newer.token" : nil)
+            // A replacement that arrives first is never revoked in place of the session being left.
+            XCTAssertEqual(sent, Array(repeating: authorization("session.earlier.token"), count: replaced ? 1 : 2))
+        }
+    }
+
+    func testCleanupBegunUnderOneSessionIsNeverAuthorisedByItsReplacement() async throws {
+        for allDevices in [false, true] {
+            let tokenStore = FakeTokenStore(token: "session.earlier.token")
+            let transport = ScriptedTransport { _ in 204 }
+            let client = try makeClient(transport: transport, tokenStore: tokenStore)
+            let settings = JarvisSettingsClient(client: client)
+            // The next sign-in lands just after sign-out has read the one it is leaving.
+            await tokenStore.signInArrives("session.newer.token")
+            // The app's cleanup names whichever sign-in is stored when it gets to run.
+            let cleanUp: @Sendable () async -> Void = {
+                guard let stored = try? await tokenStore.read() else { return }
+                try? await client.watchRevocation(leaving: stored)()
+            }
+
+            let signedOut = try await allDevices
+                ? settings.signOutAllDevices(leaving: cleanUp)
+                : settings.signOut(leaving: cleanUp)
+
+            let sent = await transport.authorizations
+            let storedToken = try await tokenStore.read()
+            XCTAssertFalse(signedOut, "allDevices: \(allDevices)")
+            XCTAssertEqual(sent, [], "allDevices: \(allDevices)")
+            XCTAssertEqual(storedToken, "session.newer.token")
+        }
+        XCTAssertTrue(JarvisClient.actsFor("session.newer.token"), "work that is not a session's cleanup is not bound")
+        let tokenStore = FakeTokenStore(token: "session.earlier.token")
+        let client = try makeClient(transport: ScriptedTransport { _ in 204 }, tokenStore: tokenStore)
+        _ = try await client.forCurrentSignIn {
+            XCTAssertTrue(JarvisClient.actsFor("session.earlier.token"))
+            XCTAssertFalse(JarvisClient.actsFor("session.newer.token"))
+            XCTAssertFalse(JarvisClient.actsFor(nil))
+        }
+    }
+
+    func testAWatchRevocationIsNeverSentOnceAnotherSignInIsStored() async throws {
+        for replaced in [false, true] {
+            let tokenStore = FakeTokenStore(token: "session.earlier.token")
+            let transport = ScriptedTransport { _ in 200 }
+            let client = try makeClient(transport: transport, tokenStore: tokenStore)
+            let revoke = try await client.watchRevocation(leaving: "session.earlier.token")
+            if replaced { try await tokenStore.write("session.newer.token") }
+
+            do {
+                try await revoke()
+                XCTAssertFalse(replaced)
+            } catch {
+                XCTAssertTrue(replaced)
+                XCTAssertEqual(error as? JarvisClientError, .signInRequired)
+            }
+            let sent = await transport.authorizations
+            XCTAssertEqual(sent, replaced ? [] : [authorization("session.earlier.token")])
+        }
+    }
+
+    @MainActor
+    func testWatchCredentialRequestsWaitForEverythingAskedBeforeThem() async throws {
+        let order = WatchCredentialOrder()
+        let (held, release) = AsyncStream<Void>.makeStream()
+        let log = EventLog()
+        let revocation = order.enqueue {
+            for await _ in held {}
+            log.entries.append("revoked")
+            throw JarvisClientError.serviceUnavailable
+        }
+        let credential = order.enqueue { log.entries.append("provisioned") }
+        for _ in 0..<20 { await Task.yield() }
+        XCTAssertEqual(log.entries, [])
+
+        release.finish()
+        try await credential.value
+        XCTAssertEqual(log.entries, ["revoked", "provisioned"], "a failed revocation holds nothing up")
+        do {
+            try await revocation.value
+            XCTFail("Expected unconfirmed revocation")
+        } catch {
+            XCTAssertEqual(error as? JarvisClientError, .serviceUnavailable)
+        }
+    }
+
+    func testAnActionOfAReplacedSignInSendsNothingMoreAndReportsNothing() async throws {
+        for status in [200, 401] {
+            let tokenStore = FakeTokenStore(token: "session.earlier.token")
+            let provider = FakeAccessTokenProvider(token: "entra.fixture.token")
+            let transport = ScriptedTransport { call in
+                guard call == 1 else { return 200 }
+                // Dan signs in again while the first step of the action is on its way.
+                try await tokenStore.write("session.newer.token")
+                return status
+            }
+            let client = try makeClient(transport: transport, tokenStore: tokenStore, provider: provider)
+
+            let outcome: Void? = try await client.forCurrentSignIn {
+                _ = try await client.listTools()
+                _ = try await client.listTools()
+            }
+
+            XCTAssertNil(outcome, "\(status)")
+            var sent = await transport.authorizations
+            XCTAssertEqual(sent, [authorization("session.earlier.token")], "\(status): no later step leaves")
+            _ = try await client.listTools()
+            sent = await transport.authorizations
+            let signInRequests = await provider.signInRequests()
+            XCTAssertEqual(sent.last, authorization("session.newer.token"))
+            XCTAssertEqual(signInRequests, 0)
+        }
+    }
+
+    func testAnActionOfTheSignInStillHeldReportsItsResultAndItsRefusal() async throws {
+        let tokenStore = FakeTokenStore(token: "session.fixture.token")
+        let provider = FakeAccessTokenProvider(token: "entra.fixture.token")
+        let client = try makeClient(
+            transport: ScriptedTransport { call in call == 1 ? 200 : 401 }, tokenStore: tokenStore, provider: provider)
+
+        let count = try await client.forCurrentSignIn { try await client.listTools().count }
+        XCTAssertEqual(count, 0)
+        do {
+            _ = try await client.forCurrentSignIn { try await client.listTools().count }
+            XCTFail("Expected sign-in-required error")
+        } catch {
+            XCTAssertEqual(error as? JarvisClientError, .signInRequired)
+        }
+        let storedToken = try await tokenStore.read()
+        let signInRequests = await provider.signInRequests()
+        XCTAssertNil(storedToken)
+        XCTAssertEqual(signInRequests, 1)
+    }
+
+    func testTheWatchIsToldToSignInOnlyWhileThePhoneHoldsNoSignIn() {
+        let refused = WatchReply(id: UUID(), failure: .signInRequired)
+        XCTAssertEqual(refused.answering(holdingSignIn: false).failure, .signInRequired)
+        XCTAssertEqual(refused.answering(holdingSignIn: true).failure, .failed)
+        XCTAssertEqual(WatchReply(id: UUID(), failure: .network).answering(holdingSignIn: true).failure, .network)
+    }
+
     func testRetriesTransientIdempotentRequestWithinBound() async throws {
         let transport = FakeHTTPTransport([
             .response(HTTPResponse(statusCode: 503)),
@@ -1929,9 +2832,7 @@ final class JarvisClientTransportTests: XCTestCase {
         do {
             _ = try await task.value
             XCTFail("Expected cancellation")
-        } catch is CancellationError {
-            XCTAssertTrue(true)
-        }
+        } catch is CancellationError {}
     }
 
     func testWatchCredentialsUseOwnerAuthenticationWithoutReplacingOwnerToken() async throws {
@@ -1944,7 +2845,7 @@ final class JarvisClientTransportTests: XCTestCase {
         let client = try makeClient(transport: transport, tokenStore: store,
                                     baseURL: URL(string: "https://api.example.invalid")!)
         let credential = try await client.provisionWatchCredential()
-        try await client.revokeWatchCredentials()
+        try await client.watchRevocation(leaving: "session.fixture.token")()
         XCTAssertEqual(credential.token, "watch.fixture.opaque")
         let requests = await transport.recordedRequests()
         XCTAssertEqual(requests.map(\.method), [.post, .delete])
@@ -1971,7 +2872,7 @@ final class JarvisClientTransportTests: XCTestCase {
         let transport = FakeHTTPTransport([.response(HTTPResponse(statusCode: 503))])
         let client = try makeClient(transport: transport, tokenStore: FakeTokenStore(token: "session.fixture.token"))
         do {
-            try await client.revokeWatchCredentials()
+            try await client.watchRevocation(leaving: "session.fixture.token")()
             XCTFail("Expected unconfirmed revocation")
         } catch { XCTAssertEqual(error as? JarvisClientError, .serviceUnavailable) }
         let requests = await transport.recordedRequests()
@@ -2006,6 +2907,40 @@ final class JarvisClientTransportTests: XCTestCase {
         XCTAssertEqual(requests.map(\.url.path), ["/api/status", "/api/status"])
         XCTAssertTrue(requests.allSatisfy { $0.headers["Cache-Control"] == "no-cache" })
         XCTAssertTrue(requests.allSatisfy { $0.headers["If-None-Match"] == nil })
+    }
+
+    func testNoteChangesRetireTheWarmOpenTaskListForMoveDuplicateAndUndo() async throws {
+        let original = "Personal/Plan.md"
+        let moved = "Work/Plan.md"
+        let copy = "Work/Plan 2.md"
+        func page(_ paths: [String]) -> HTTPResponse {
+            let items = paths.map { path -> [String: Any] in
+                let id = String(repeating: path == original ? "1" : path == moved ? "2" : "3", count: 64)
+                return ["id": id, "text": "Check status", "done": false, "priority": "normal",
+                        "path": path, "line": 2, "version": id, "scope": path == original ? "personal" : "work"]
+            }
+            return jsonResponse(status: 200, body: ["items": items, "total": paths.count, "truncated": false,
+                                                      "today": "2026-12-01", "readAt": "2026-12-01T10:00:00Z"])
+        }
+        let pages = [[original], [moved], [moved, copy], [moved], [moved, copy]]
+        let transport = FakeHTTPTransport(pages.map { .response(page($0)) })
+        let notes = JarvisNotesClient(client: try makeClient(transport: transport))
+        let cache = JarvisCache(storage: JarvisInMemoryCacheStorage(), now: { Date(timeIntervalSince1970: 1_795_344_000) })
+        await cache.bind(account: "test")
+        let tasks = JarvisRepository<VaultTaskList>(cache: cache, kind: .tasks, scope: "open") {
+            try await notes.fetchOpenTasks(validator: $0)
+        }
+        for (index, paths) in pages.enumerated() {
+            if index > 0 { await cache.invalidateAll(kind: .notes) }
+            let list = await tasks.resolve()
+            XCTAssertEqual(list.value?.items.map(\.path), paths)
+            await cache.invalidate(kind: .notes, scope: "pins")
+            let warm = await tasks.resolve()
+            XCTAssertEqual(warm.value, list.value)
+        }
+        let requests = await transport.recordedRequests()
+        XCTAssertEqual(requests.count, pages.count)
+        XCTAssertTrue(requests.allSatisfy { $0.url.path == "/api/vault/tasks" && $0.url.query == "state=open" })
     }
 
     func testReopeningWarmPersonalFolderShowsAnOutsideWriteWithoutPullToRefresh() async throws {
@@ -2169,6 +3104,38 @@ final class JarvisClientTransportTests: XCTestCase {
             "includeVersion=1", "version=2&includeVersion=1", "version=2&includeVersion=1",
             "version=2&includeVersion=1", "version=2",
         ])
+    }
+
+    func testMessagesEventAndPrivateReceiptRetryKeepTheOriginalRequest() async throws {
+        let session = UUID().uuidString
+        let id = UUID().uuidString
+        let transport = HTMLDeliveryStreamTransport(frames: [
+            "event: workspace-ready\ndata: {\"sessionId\":\"\(session)\"}\n\n",
+            "event: workspace-command\ndata: " +
+            #"{"command":{"commandId":"\#(id)","operation":"message-draft","target":"phone","recipient":"Alex","body":"Ten minutes.","sessionId":"7","messageId":"23"},"expiresAt":1060000}"# +
+            "\n\n",
+        ])
+        var iterator = try workspaceClient(transport).events().makeAsyncIterator()
+        guard case .workspaceReady? = try await iterator.next(),
+              case .workspaceCommand(let command, _, _, let stream, _)? = try await iterator.next()
+        else { return XCTFail("Missing phone command") }
+        XCTAssertEqual(stream, session)
+        let origin = WorkspaceConnectionOrigin(sessionGeneration: 1, streamGeneration: 1, sessionId: stream)
+        let draft = try XCTUnwrap(JarvisMessageDraft(command: command, origin: origin, call: nil))
+        var handoff = JarvisMessageHandoff()
+        XCTAssertTrue(handoff.reserve(draft))
+        XCTAssertNil(handoff.accepted(id, current: origin, call: nil, available: true))
+        let receipt = try XCTUnwrap(handoff.finish(id, outcome: .cancelled, session: 1, call: nil))
+        let responses = FakeHTTPTransport([.response(HTTPResponse(statusCode: 409)), .response(HTTPResponse(statusCode: 204))])
+        let api = JarvisWorkspaceClient(client: try makeClient(transport: responses, tokenStore: FakeTokenStore(token: "js.fixture")))
+        try await api.reportMessageDraft(receipt)
+        let requests = await responses.recordedRequests()
+        XCTAssertEqual(requests.count, 2)
+        for request in requests {
+            XCTAssertEqual(request.url.path, "/api/now/workspace/messages/receipt")
+            XCTAssertEqual(try JSONDecoder().decode([String: String].self, from: XCTUnwrap(request.body)),
+                           ["commandId": id, "messageId": "23", "outcome": "cancelled"])
+        }
     }
 
     func testWorkspaceEventsAskForHTMLDeliveryAndSurfaceItOnlyForAnAnnouncedVoiceVisual() async throws {
@@ -2644,7 +3611,7 @@ final class JarvisClientTransportTests: XCTestCase {
     }
 
     private func makeClient(
-        transport: FakeHTTPTransport,
+        transport: any HTTPTransport,
         tokenStore: FakeTokenStore = FakeTokenStore(),
         provider: FakeAccessTokenProvider = FakeAccessTokenProvider(token: "entra.fixture.token"),
         retryPolicy: RetryPolicy = RetryPolicy(),
@@ -2670,6 +3637,19 @@ final class JarvisClientTransportTests: XCTestCase {
 
     private func authorization(_ token: String) -> String {
         ["Bear", "er"].joined() + " " + token
+    }
+}
+
+private func assertRefused(_ client: JarvisClient, streaming: Bool) async {
+    do {
+        if streaming {
+            _ = try await client.performChatStream(method: .post, path: ["conversation", "sessions"])
+        } else {
+            _ = try await client.listTools()
+        }
+        XCTFail("Expected sign-in-required error")
+    } catch {
+        XCTAssertEqual(error as? JarvisClientError, .signInRequired, "the refused request still fails")
     }
 }
 
@@ -2721,17 +3701,64 @@ private actor FakeHTTPTransport: HTTPTransport {
     }
 }
 
+/// Decides each status while its request is on the way, so a test can sign in again first.
+private actor ScriptedTransport: HTTPTransport {
+    private(set) var authorizations: [String] = []
+    private let status: @Sendable (_ call: Int) async throws -> Int
+
+    init(_ status: @escaping @Sendable (_ call: Int) async throws -> Int) { self.status = status }
+
+    func send(_ request: HTTPRequest) async throws -> HTTPResponse {
+        authorizations.append(request.headers["Authorization"] ?? "")
+        let code = try await status(authorizations.count)
+        return HTTPResponse(statusCode: code, body: Data((request.method == .delete ? #"{"revoked":1}"# : "[]").utf8))
+    }
+}
+
+private actor LeavingCount {
+    private(set) var count = 0
+    func add() { count += 1 }
+}
+
+@MainActor private final class EventLog { var entries: [String] = [] }
+
 private actor FakeTokenStore: TokenStore {
     private var token: String?
     private let failWrites: Bool
+    private let failRemovals: Bool
+    private var readsFail = false
+    private var arriving: String?
 
-    init(token: String? = nil, failWrites: Bool = false) {
+    init(token: String? = nil, failWrites: Bool = false, failRemovals: Bool = false) {
         self.token = token
         self.failWrites = failWrites
+        self.failRemovals = failRemovals
+    }
+
+    func failReads(_ fail: Bool) { readsFail = fail }
+
+    /// A sign-in that completes just after the store is next consulted.
+    func signInArrives(_ token: String) { arriving = token }
+
+    private func landArrival() {
+        if let arriving { token = arriving }
+        arriving = nil
     }
 
     func read() async throws -> String? {
-        token
+        if readsFail { throw FakeTokenStoreError.readFailed }
+        defer { landArrival() }
+        return token
+    }
+
+    func delete(matching refused: String) async throws -> Bool {
+        if readsFail { throw FakeTokenStoreError.readFailed }
+        defer { landArrival() }
+        guard let stored = token else { return true }
+        guard stored == refused else { return false }
+        if failRemovals { throw TokenStoreRemovalError() }
+        token = nil
+        return true
     }
 
     func write(_ token: String) async throws {
@@ -2746,19 +3773,35 @@ private actor FakeTokenStore: TokenStore {
 
 private enum FakeTokenStoreError: Error {
     case writeFailed
+    case readFailed
+}
+
+/// The other fixtures have one writer at a time, so reading and then removing is one step for them.
+extension TokenStore {
+    func delete(matching token: String) async throws -> Bool {
+        guard let stored = try await read() else { return true }
+        guard stored == token else { return false }
+        try await delete()
+        return true
+    }
 }
 
 private actor FakeAccessTokenProvider: AccessTokenProvider {
+    nonisolated let isInteractive: Bool
     private let token: String
     private let failure: JarvisClientError?
     private var signInsRequested = 0
+    private(set) var tokensAsked = 0
 
-    init(token: String, failure: JarvisClientError? = nil) {
+    init(token: String, failure: JarvisClientError? = nil, isInteractive: Bool = false) {
         self.token = token
         self.failure = failure
+        self.isInteractive = isInteractive
     }
 
     func currentToken(for request: HTTPRequest) async throws -> String {
+        // Signing in is the one request an interactive provider may be asked for.
+        if !isInteractive || request.url.lastPathComponent != "session" { tokensAsked += 1 }
         if let failure { throw failure }
         return token
     }

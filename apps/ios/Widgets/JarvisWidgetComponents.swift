@@ -21,8 +21,8 @@ enum JarvisWidgetPalette {
     }
 }
 
-/// What waits on Dan, drawn the same on every widget: the total takes the decision colour only for real decisions and
-/// the test colour for tests alone, and its two parts stay named.
+/// What waits on Dan, drawn the same on every widget: the decision colour only for real decisions, the test colour for
+/// tests alone.
 enum JarvisWidgetNeedsYou {
     static func colour(decisions: Int, tests: Int) -> Color {
         switch JarvisNeedsYouTone(decisions: decisions, tests: tests) {
@@ -30,14 +30,6 @@ enum JarvisWidgetNeedsYou {
         case .test: JarvisWidgetTone.factory(.test)
         case .quiet: JarvisWidgetTone.ink
         }
-    }
-
-    static func breakdown(decisions: Int, tests: Int) -> Text {
-        let awaiting = Text(verbatim: FactoryAwaitingTest.tests(tests))
-            .foregroundStyle(tests > 0 ? JarvisWidgetTone.factory(.test) : JarvisWidgetTone.ink)
-        let decided = Text(verbatim: FactoryAwaitingTest.decisions(decisions))
-            .foregroundStyle(decisions > 0 ? JarvisWidgetTone.factory(.decision) : JarvisWidgetTone.ink)
-        return Text("\(awaiting) \u{00b7} \(decided)")
     }
 
     /// "● 3 Needs you": one figure of a counts line.
@@ -54,6 +46,19 @@ enum JarvisWidgetNeedsYou {
                 .lineLimit(1)
         }
         .accessibilityElement(children: .combine)
+    }
+}
+
+/// A small widget's age and scope on their own line: beside the title they are cut off.
+struct JarvisWidgetAgeLine: View {
+    let text: String
+
+    var body: some View {
+        Text(text)
+            .font(JarvisWidgetType.text(11))
+            .foregroundStyle(JarvisWidgetTone.ink)
+            .lineLimit(1)
+            .minimumScaleFactor(0.7)
     }
 }
 

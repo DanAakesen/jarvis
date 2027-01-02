@@ -6,6 +6,12 @@ enum JarvisFactoryLayout {
     static let hairline: CGFloat = 1
     static let outline: CGFloat = 1.5
     static let stageDot: CGFloat = 10
+    static let stageHalo: CGFloat = 18
+    /// Device name and the icon tiles' glyphs on the project card.
+    static let cardFigure: CGFloat = 42
+    static let cardTotalWidth: CGFloat = 84
+    /// A row swiped past this, or flung, records the verdict.
+    static let swipeCommit: CGFloat = 92
     static let stageHit: CGFloat = 44
     static let rowVertical: CGFloat = 10
     static let noteWidth: CGFloat = 132
@@ -14,23 +20,46 @@ enum JarvisFactoryLayout {
     static let closeTouch: CGFloat = 44
     static let formLabel: CGFloat = 64
     static let fieldMinHeight: CGFloat = 40
-    static let sendSize: CGFloat = 32
-    static let bottomClearance: CGFloat = 24
+    /// The Releases timeline's rail: the time, then the line with a mark for each release.
+    static let timeRail: CGFloat = 54
+    static let railLine: CGFloat = 43
+    static let nodeTop: CGFloat = 12
+    static let node: CGFloat = 9
+    static let ringNode: CGFloat = 11
+    static let nodeCorner: CGFloat = 2
+    static let nodeGap: CGFloat = 3
+    static let ring: CGFloat = 2
+    static let dash: CGFloat = 3
+    static let dashGap: CGFloat = 4
+    /// A figure nothing came into or left.
+    static let unchangedOpacity: Double = 0.7
 }
 
 /// Symbol names the Factory screens draw directly.
 enum JarvisFactoryGlyph {
     static let close = "xmark"
     static let send = "arrow.up"
+    static let back = "chevron.left"
     static let more = "ellipsis"
     static let folder = "folder"
-    static let check = "checkmark"
     static let chevronDown = "chevron.down"
     static let chevronRight = "chevron.right"
     static let github = "arrow.up.right"
     static let plus = "plus"
     static let search = "magnifyingglass"
-    static let filter = "line.3.horizontal.decrease"
+    static let check = "checkmark"
+    static let fail = "xmark"
+    static let offline = "wifi.slash"
+
+    static func device(_ device: FactoryDevice) -> String {
+        switch device {
+        case .iphone: "iphone"
+        case .windows: "desktopcomputer"
+        case .backend: "server.rack"
+        case .watch: "applewatch"
+        case .other: "circle.hexagongrid"
+        }
+    }
 }
 
 enum JarvisFactoryTime {
@@ -107,12 +136,15 @@ struct FactoryTag: View {
     }
 }
 
-/// What a row says about a task: the issue and title, the agent, the pull request, and what is happening now.
+/// What a row says about a task: its title and what is happening now. The opened card also names its issue, pull
+/// request, agent and labels.
 struct FactoryRowLabel: View {
     let row: FactoryFloorRow
     let copy: JarvisFactoryCopy
     var showsNote = true
-    var showsLabels = false
+    /// Off in a section that already says the kind.
+    var showsKind = true
+    var showsReference = false
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
 
@@ -124,7 +156,6 @@ struct FactoryRowLabel: View {
         switch row.note {
         case .checksFailed, .sessionCrashed, .sessionExpired: return palette.critical
         case .checksPassed: return palette.positive
-        case .awaitingTest: return factory.color(.test)
         case .needsYou: return factory.color(.decision)
         case .activity: return factory.color(row.needsDecision ? .decision : .working)
         default: return palette.inkMuted
@@ -133,61 +164,49 @@ struct FactoryRowLabel: View {
 
     var body: some View {
         let palette = design.palette
-        HStack(alignment: .top, spacing: theme.spacing.small) {
-            VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
-                HStack(alignment: .firstTextBaseline, spacing: theme.spacing.compact) {
-                    Text("#\(card.issue.number)")
-                        .font(JarvisFont.font(size: 12, weight: .medium, mono: true))
-                        .foregroundStyle(palette.inkFaint)
-                    Text(card.issue.title)
-                        .font(JarvisFont.font(size: 14, weight: .medium))
-                        .foregroundStyle(palette.ink)
-                        .multilineTextAlignment(.leading)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                tagLine
+        VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
+            Text(JarvisHomeDelivery.headline(card.issue.title))
+                .font(JarvisFont.font(size: 14, weight: .medium))
+                .foregroundStyle(palette.ink)
+                .multilineTextAlignment(.leading)
+                .lineLimit(showsReference ? nil : 3)
+                .fixedSize(horizontal: false, vertical: true)
+            if showsKind && row.isAwaitingTest {
+                JarvisStatusTag(tone: .factory(.test), title: FactoryOverviewCopy.tone(.test))
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            // On a card awaiting a test the blue tag says so; the note is left for what is new, such as failed checks.
+            // The blue tag or section already says a test; the note is left for what is new, such as failed checks.
             if showsNote, row.note != .awaitingTest {
                 Text(copy.note(row.note))
                     .font(JarvisFont.font(size: 12, weight: .medium))
                     .foregroundStyle(noteColor)
-                    .multilineTextAlignment(.trailing)
+                    .multilineTextAlignment(.leading)
                     .lineLimit(2)
-                    .frame(maxWidth: JarvisFactoryLayout.noteWidth, alignment: .trailing)
-            }
-        }
-        .contentShape(Rectangle())
-    }
-
-    private var tagLine: some View {
-        let palette = design.palette
-        return HStack(spacing: theme.spacing.compact) {
-            if row.isAwaitingTest {
-                JarvisStatusTag(tone: .factory(.test), title: FactoryOverviewCopy.tone(.test))
-            }
-            if let agent = FactoryFloor.agentOf(card) { FactoryTag(text: copy.agent(agent)) }
-            if let pr = card.pr {
-                Text("PR #\(pr.number)")
-                    .font(JarvisFont.font(size: 12, mono: true))
-                    .foregroundStyle(palette.inkMuted)
             }
             ForEach(card.issue.blockedBy, id: \.self) { blocker in
                 Text(String(format: copy.text(.blockedBy), blocker))
                     .font(JarvisFont.font(size: 12))
                     .foregroundStyle(palette.caution)
             }
-            if showsLabels {
-                // The tag above replaces the test label, and the legacy decision label would read as a decision.
-                let labels = row.isAwaitingTest
-                    ? card.issue.labels.filter { !["needs-decision", FactoryAwaitingTest.label].contains($0.lowercased()) }
-                    : card.issue.labels
-                ForEach(labels.prefix(3), id: \.self) { label in FactoryTag(text: label) }
+            if showsReference {
+                Text(verbatim: reference)
+                    .font(JarvisFont.font(size: 12, mono: true))
+                    .foregroundStyle(palette.inkMuted)
+                    .multilineTextAlignment(.leading)
             }
         }
-        .lineLimit(1)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+    }
+
+    /// The issue, pull request, agent and labels, shown on the opened card only.
+    private var reference: String {
+        var parts = ["#\(card.issue.number)"]
+        if let pr = card.pr { parts.append("PR #\(pr.number)") }
+        if let agent = FactoryFloor.agentOf(card) { parts.append(copy.agent(agent)) }
+        // The kind already replaces the test label, and the legacy decision label would read as a decision.
+        let hidden = row.isAwaitingTest ? ["needs-decision", FactoryAwaitingTest.label] : []
+        parts += card.issue.labels.filter { !hidden.contains($0.lowercased()) }.prefix(3)
+        return parts.joined(separator: " · ")
     }
 }
 
@@ -197,6 +216,8 @@ struct FactoryExpandedCard<Content: View>: View {
     let closeTitle: String
     let identifier: String
     var closeDisabled = false
+    /// The accent unless a confirmation colours the card.
+    var outline: Color?
     let onClose: () -> Void
     @ViewBuilder let content: () -> Content
     @Environment(\.jarvisDesign) private var design
@@ -225,7 +246,7 @@ struct FactoryExpandedCard<Content: View>: View {
             content()
         }
         .background(JarvisSurfaceStyle(color: palette.surface), in: shape)
-        .overlay { shape.strokeBorder(palette.accent, lineWidth: JarvisFactoryLayout.outline) }
+        .overlay { shape.strokeBorder(outline ?? palette.accent, lineWidth: JarvisFactoryLayout.outline) }
         .clipShape(shape)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(identifier)
@@ -261,120 +282,57 @@ struct FactorySheetHeader: View {
     }
 }
 
-/// The four figures on the Floor in one panel, split by hairlines.
-struct FactoryKpiCell: Identifiable {
-    /// Red is a decision, blue is a test; the words always say which.
-    enum Tone { case plain, quiet, alert, test }
-
-    struct Line: Identifiable {
-        let text: String
-        let tone: Tone
-        var id: String { text }
-
-        init(_ text: String, tone: Tone = .quiet) {
-            self.text = text
-            self.tone = tone
-        }
-    }
-
-    let id: String
-    let label: String
-    let value: String
-    let lines: [Line]
-    var valueTone: Tone = .plain
-}
-
-struct FactoryKpiStrip: View {
-    let cells: [FactoryKpiCell]
-    @Environment(\.jarvisDesign) private var design
-    @Environment(\.jarvisTheme) private var theme
-
-    private func color(_ tone: FactoryKpiCell.Tone) -> Color {
-        let palette = design.palette
-        let factory = JarvisPalette.shared.factoryColors
-        return switch tone {
-        case .plain: palette.ink
-        case .quiet: palette.inkFaint
-        case .alert: factory.color(.decision)
-        case .test: factory.color(.test)
-        }
-    }
-
-    var body: some View {
-        let palette = design.palette
-        JarvisPanel(isFlush: true) {
-            HStack(alignment: .top, spacing: 0) {
-                ForEach(Array(cells.enumerated()), id: \.element.id) { index, cell in
-                    VStack(alignment: .leading, spacing: theme.spacing.xxSmall) {
-                        Text(cell.label)
-                            .jarvisType(.micro)
-                            .foregroundStyle(palette.inkMuted)
-                            .lineLimit(2)
-                            .minimumScaleFactor(0.8)
-                        Text(cell.value)
-                            .jarvisType(.numMD)
-                            .foregroundStyle(color(cell.valueTone))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.7)
-                        ForEach(cell.lines) { line in
-                            Text(line.text)
-                                .jarvisType(.micro)
-                                .foregroundStyle(color(line.tone))
-                                .lineLimit(2)
-                                .minimumScaleFactor(0.8)
-                        }
-                    }
-                    .padding(.horizontal, theme.spacing.small)
-                    .padding(.vertical, theme.spacing.medium)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .overlay(alignment: .trailing) {
-                        if index < cells.count - 1 {
-                            Rectangle().fill(palette.line).frame(width: JarvisFactoryLayout.hairline)
-                        }
-                    }
-                    .accessibilityElement(children: .combine)
-                }
-            }
-        }
-        .accessibilityIdentifier("factory.kpis")
-    }
-}
-
 /// Queued, Coding, PR open, Checks, Review, Queue, Merged: only the steps this repository uses.
 struct FactoryStageLine: View {
     let stages: [FactoryFlowStage]
-    let selectedID: String?
-    let onSelect: (String) -> Void
+    var selectedID: String?
+    /// Nil draws the line to read, not to press.
+    var onSelect: ((String) -> Void)?
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
 
     var body: some View {
         HStack(alignment: .top, spacing: 0) {
             ForEach(Array(stages.enumerated()), id: \.element.id) { index, stage in
-                Button { onSelect(stage.id) } label: {
-                    VStack(spacing: theme.spacing.xSmall) {
-                        HStack(spacing: 0) {
-                            rail(isOn: stage.state != "pending" && index > 0).opacity(index == 0 ? 0 : 1)
-                            dot(stage)
-                            rail(isOn: index + 1 < stages.count && stages[index + 1].state != "pending")
-                                .opacity(index + 1 < stages.count ? 1 : 0)
-                        }
-                        Text(label(stage))
-                            .font(JarvisFont.font(size: 11, weight: stage.state == "current" ? .semibold : .regular))
-                            .foregroundStyle(stage.state == "pending" ? design.palette.inkFaint : design.palette.ink)
-                            .lineLimit(2)
-                            .multilineTextAlignment(.center)
-                    }
-                    .frame(maxWidth: .infinity, minHeight: JarvisFactoryLayout.stageHit, alignment: .top)
-                    .contentShape(Rectangle())
+                if let onSelect {
+                    Button { onSelect(stage.id) } label: { column(index, stage) }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("\(stage.label), \(stage.state)")
+                        .accessibilityAddTraits(selectedID == stage.id ? .isSelected : [])
+                        .accessibilityIdentifier("factory.stage.\(stage.id)")
+                } else {
+                    column(index, stage)
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("\(stage.label), \(stage.state)")
-                .accessibilityAddTraits(selectedID == stage.id ? .isSelected : [])
-                .accessibilityIdentifier("factory.stage.\(stage.id)")
             }
         }
         .padding(.horizontal, theme.spacing.small)
+        .accessibilityElement(children: onSelect == nil ? .ignore : .contain)
+        .accessibilityLabel(onSelect == nil ? "Now at \(currentLabel)" : "")
+    }
+
+    private var currentLabel: String {
+        stages.first { $0.state == "current" || $0.state == "test" || $0.state == "blocked" }.map(label) ?? "–"
+    }
+
+    private func column(_ index: Int, _ stage: FactoryFlowStage) -> some View {
+        let isNow = stage.state == "current" || stage.state == "test"
+        return VStack(spacing: theme.spacing.xSmall) {
+            HStack(spacing: 0) {
+                rail(isOn: stage.state != "pending" && index > 0).opacity(index == 0 ? 0 : 1)
+                dot(stage)
+                rail(isOn: index + 1 < stages.count && stages[index + 1].state != "pending")
+                    .opacity(index + 1 < stages.count ? 1 : 0)
+            }
+            Text(label(stage))
+                .font(JarvisFont.font(size: 11, weight: isNow ? .semibold : .regular))
+                .foregroundStyle(stage.state == "pending" ? design.palette.inkFaint
+                    : stage.state == "test" ? JarvisPalette.shared.factoryColors.color(.test) : design.palette.ink)
+                .lineLimit(2)
+                .minimumScaleFactor(0.8)
+                .multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity, minHeight: onSelect == nil ? nil : JarvisFactoryLayout.stageHit, alignment: .top)
+        .contentShape(Rectangle())
     }
 
     private func label(_ stage: FactoryFlowStage) -> String {
@@ -405,6 +363,13 @@ struct FactoryStageLine: View {
             Circle().fill(factory.color(.working).opacity(0.14))
                 .overlay { Circle().strokeBorder(factory.color(.working), lineWidth: JarvisFactoryLayout.outline) }
                 .frame(width: JarvisFactoryLayout.stageDot, height: JarvisFactoryLayout.stageDot)
+        case "test":
+            Circle().fill(factory.color(.test))
+                .frame(width: JarvisFactoryLayout.stageDot, height: JarvisFactoryLayout.stageDot)
+                .background {
+                    Circle().fill(factory.color(.test).opacity(0.22))
+                        .frame(width: JarvisFactoryLayout.stageHalo, height: JarvisFactoryLayout.stageHalo)
+                }
         case "blocked":
             Circle().fill(palette.critical).frame(width: JarvisFactoryLayout.stageDot, height: JarvisFactoryLayout.stageDot)
         default:

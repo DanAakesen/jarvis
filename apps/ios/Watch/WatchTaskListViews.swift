@@ -2,17 +2,13 @@ import Foundation
 import JarvisCore
 import SwiftUI
 
-/// Tasks: Today and Upcoming, the circle that finishes a task, and the task page. The list is read from the iPhone
-/// in up to three pages at a time and replaced whole on every read.
+/// Tasks and the Today page: the circle that finishes a task and the task page. The list is read from the iPhone in up
+/// to three pages at a time and replaced whole on every read. The Today page (`isTodayPage`) puts the next event above
+/// today's tasks and adds tasks at the bottom; the full list keeps Today and Upcoming.
 struct WatchTasksView: View {
     private enum Tab: Hashable { case today, upcoming }
 
-    /// A completion sent from the list. A retry sends this same request again, with its original id, so the
-    /// iPhone can tell it is the same attempt. It is dropped once the task changes underneath it.
-    private struct Tick {
-        let request: WatchRequest
-        let version: String
-    }
+    var isTodayPage = false
 
     @EnvironmentObject private var connection: WatchConnection
     @Environment(\.scenePhase) private var scenePhase
@@ -28,10 +24,12 @@ struct WatchTasksView: View {
     @State private var taskDay: String?
     @State private var taskPages = WatchTaskPageCollection()
     @State private var hasMore = false
-    @State private var ticks: [String: Tick] = [:]
-    @State private var completing: Set<String> = []
-    @State private var tickFailures: [String: String] = [:]
+    /// The send count the rows were read at.
+    @State private var readRevision: Int?
 
+    private var rowsAreCurrent: Bool { readRevision == connection.taskRevision }
+    /// Taps that did not complete. A row that is gone proves nothing, so these stay above the list until seen.
+    private var stopped: [WatchTaskDoneEntry] { connection.taskDones.filter { !$0.isPending } }
     private var groups: JarvisTodayTaskLists {
         .init(tasks: tasks, today: taskDay ?? JarvisTodayTaskLists.dayKey(Date()))
     }
@@ -46,16 +44,23 @@ struct WatchTasksView: View {
 
     var body: some View {
         WatchPage(
-            hasLoaded: hasLoaded, isEmpty: tasks.isEmpty && !hasMore, isLoading: loading, failure: failure,
-            loadingTitle: "Loading tasks",
+            hasLoaded: hasLoaded, isEmpty: !isTodayPage && tasks.isEmpty && !hasMore && stopped.isEmpty,
+            isLoading: loading, failure: failure, loadingTitle: "Loading tasks",
             empty: .empty("No open tasks", message: "Add one with the plus button.", icon: .checklist),
             reload: { await load() },
             clear: { clearAll() }
         ) {
-            WatchChoiceBar(
-                choices: [(.today, "Today"), (.upcoming, "Upcoming")],
-                selection: $tab, compact: true, counts: tabCounts
-            )
+            ForEach(stopped) { done in
+                WatchNote(text: "\(done.task.text): \(done.state.message)", kind: .critical)
+            }
+            if isTodayPage {
+                WatchNextEventRow()
+            } else {
+                WatchChoiceBar(
+                    choices: [(.today, "Today"), (.upcoming, "Upcoming")],
+                    selection: $tab, compact: true, counts: tabCounts
+                )
+            }
             if visible.isEmpty && (tab == .today || undated.isEmpty) && !hasMore {
                 WatchNote(text: tab == .today ? "No open tasks due today" : "No upcoming tasks")
             }
@@ -76,20 +81,36 @@ struct WatchTasksView: View {
                     Task { await load(more: true) }
                 }
             }
+            if isTodayPage {
+                WatchPill(title: "Add task", icon: .plus, kind: .go, isEnabled: !connection.isSignedOut,
+                          identifier: "watch.today.addTask") { showCreate = true }
+                NavigationLink(value: WatchRoute.tasks) { WatchNavRowLabel(title: "Upcoming", icon: .checklist) }
+                    .buttonStyle(.plain)
+            }
             WatchFreshness(date: readAt)
         }
-        .navigationTitle("Tasks")
+        .navigationTitle(isTodayPage ? "Today" : "Tasks")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button { showCreate = true } label: { WatchAddButtonLabel() }
-                    .buttonStyle(.plain)
-                    .disabled(connection.isSignedOut)
-                    .accessibilityLabel("New task")
+            if !isTodayPage {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button { showCreate = true } label: { WatchAddButtonLabel() }
+                        .buttonStyle(.plain)
+                        .disabled(connection.isSignedOut)
+                        .accessibilityLabel("New task")
+                }
             }
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active, connection.reachable { Task { await load() } }
+        }
+        // A settled send may have moved lines. A read that failed is tried again once the iPhone answers.
+        .onChange(of: connection.taskRevision) { _, _ in Task { await load() } }
+        .onChange(of: connection.dashboard?.generatedAt) { _, _ in
+            if !rowsAreCurrent { Task { await load() } }
+        }
+        .onDisappear {
+            if rowsAreCurrent, failure == nil { connection.dismissTaskDones(stopped.map(\.id)) }
         }
         .sheet(isPresented: $showCreate) {
             NavigationStack {
@@ -102,26 +123,29 @@ struct WatchTasksView: View {
         .navigationDestination(isPresented: Binding(
             get: { previewDetail != nil }, set: { if !$0 { previewDetail = nil } }
         )) {
-            if let task = previewDetail { WatchTaskDetailView(task: task, today: taskDay) { replace($0) } }
+            if let task = previewDetail {
+                WatchTaskDetailView(task: task, revision: readRevision, today: taskDay) { replace($0) }
+            }
         }
     }
 
     private func taskRow(_ task: VaultTask) -> some View {
         let due = WatchTaskPresentation.due(task, today: taskDay)
         let isLate = due.hasPrefix("Overdue")
+        let done = connection.taskDones.first { $0.id == task.id && $0.isPending }
         return VStack(alignment: .leading, spacing: WatchDesignMetrics.gap) {
             WatchRow {
                 HStack(spacing: WatchDesignMetrics.gap) {
                     Button { Task { await complete(task) } } label: {
-                        WatchTickCircle(done: completing.contains(task.id))
+                        WatchTickCircle(done: done?.state == .uncertain)
                             .frame(width: WatchDesignMetrics.pillHeight, height: WatchDesignMetrics.pillHeight)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .disabled(completing.contains(task.id) || !connection.reachable)
+                    .disabled(done != nil || !rowsAreCurrent || !connection.reachable)
                     .accessibilityLabel("Complete \(task.text)")
                     NavigationLink {
-                        WatchTaskDetailView(task: task, today: taskDay) { changed in
+                        WatchTaskDetailView(task: task, revision: readRevision, today: taskDay) { changed in
                             replace(changed)
                             Task { await load(); await connection.refresh() }
                         }
@@ -142,8 +166,8 @@ struct WatchTasksView: View {
                     .accessibilityHint("Opens task details")
                 }
             }
-            if let message = tickFailures[task.id] {
-                WatchNote(text: message, kind: .critical)
+            if done?.state == .queued {
+                WatchNote(text: WatchTaskDoneEntry.State.queued.message)
             }
         }
     }
@@ -164,49 +188,16 @@ struct WatchTasksView: View {
         taskDay = nil
         taskPages = .init()
         hasMore = false
-        ticks = [:]
-        completing = []
-        tickFailures = [:]
+        readRevision = nil
         previewDetail = nil
         showCreate = false
     }
 
     private func complete(_ task: VaultTask) async {
-        guard !completing.contains(task.id), connection.reachable else { return }
-        completing.insert(task.id)
-        tickFailures[task.id] = nil
-        defer { completing.remove(task.id) }
-        do {
-            // A stored attempt is only reused for the same version; a changed task is a new attempt.
-            let sent: Tick
-            if let stored = ticks[task.id], stored.version == task.version { sent = stored } else {
-                sent = try Tick(
-                    request: .init(action: .completeWatchTask, itemID: task.id, data: WatchCodec.encode(task), flag: true),
-                    version: task.version
-                )
-            }
-            ticks[task.id] = sent
-            let reply = try await connection.request(sent.request)
-            if let detail = reply.taskError { throw detail }
-            guard let data = reply.data,
-                  let write = try? JSONDecoder().decode(VaultTaskWrite.self, from: data),
-                  write.id == task.id, write.path == task.path, write.line == task.line,
-                  write.done else { throw WatchTaskMutationFailure.unknown }
-            ticks[task.id] = nil
+        guard rowsAreCurrent, connection.reachable, let revision = readRevision else { return }
+        // Only the server's confirmation takes the row away; after that the next read says what is open.
+        if await connection.completeTask(task, readAt: revision) == .confirmed, !rowsAreCurrent {
             tasks.removeAll { $0.id == task.id }
-            Task { await connection.refresh() }
-        } catch {
-            if error is CancellationError { return }
-            guard !connection.isSignedOut else { return }
-            let message = WatchTaskPresentation.failure(error)
-            let detail = error as? WatchTaskMutationFailure
-            if detail?.code == "task_conflict" || detail?.code == "http_409" {
-                ticks[task.id] = nil
-                await load()
-                if tasks.contains(where: { $0.id == task.id }) { tickFailures[task.id] = message }
-            } else {
-                tickFailures[task.id] = message + " Tap the circle to try again."
-            }
         }
     }
 
@@ -216,17 +207,18 @@ struct WatchTasksView: View {
         loading = true; failure = nil
         defer { if read == readID { loading = false } }
         do {
-            let result = try await WatchPersonalTaskRead.load(connection, starting: more ? taskPages : .init())
+            let revision = connection.taskRevision
+            // Pages read before the last send may hold moved lines, so loading more then starts over.
+            let result = try await WatchPersonalTaskRead.load(
+                connection, starting: more && rowsAreCurrent ? taskPages : .init())
             guard read == readID, !Task.isCancelled else { return }
             tasks = result.tasks.filter { !$0.done }
             taskPages = result; hasMore = result.nextOffset != nil
-            hasLoaded = true; readAt = Date()
+            hasLoaded = true; readAt = Date(); readRevision = revision
             if let date = result.dayStart, let zone = result.timeZoneID.flatMap(TimeZone.init(identifier:)) {
                 var calendar = Calendar.current; calendar.timeZone = zone
                 taskDay = JarvisTodayTaskLists.dayKey(date, calendar: calendar)
             }
-            ticks = ticks.filter { id, tick in tasks.first { $0.id == id }?.version == tick.version }
-            tickFailures = tickFailures.filter { id, _ in ticks[id] != nil }
             #if DEBUG
             let arguments = ProcessInfo.processInfo.arguments
             if arguments.contains("--watch-screen=personal-new-task") ||
@@ -246,7 +238,15 @@ struct WatchTasksView: View {
 }
 
 struct WatchTaskDetailView: View {
+    private struct Staleness: Equatable {
+        let revision: Int
+        let reachable: Bool
+        let dashboardReadAt: Date?
+    }
+
     @State var task: VaultTask
+    /// The send count `task` was read at.
+    @State var revision: Int?
     var today: String? = nil
     var saved: (VaultTask) -> Void
     @EnvironmentObject private var connection: WatchConnection
@@ -254,8 +254,11 @@ struct WatchTaskDetailView: View {
     @State private var showEdit = false
     @State private var busy = false
     @State private var failure: String?
-    @State private var needsRefresh = false
-    @State private var completion: (version: String, id: UUID)?
+    /// What this page's Done came to, when it did not complete the task.
+    @State private var outcome: String?
+
+    private var isCurrent: Bool { revision == connection.taskRevision }
+    private var pending: WatchTaskDoneEntry? { connection.taskDones.first { $0.id == task.id && $0.isPending } }
 
     var body: some View {
         ScrollView {
@@ -264,17 +267,23 @@ struct WatchTaskDetailView: View {
                     .fixedSize(horizontal: false, vertical: true)
                 WatchPill(title: busy ? "Saving…" : task.done ? "Completed" : "Mark complete",
                           icon: task.done ? .checkmarkCircleFill : .checkmark, kind: .go,
-                          isEnabled: !(busy || task.done || needsRefresh || !connection.reachable)) {
+                          isEnabled: !(busy || task.done || pending != nil || !isCurrent || !connection.reachable)) {
                     Task { await complete() }
                 }
-                WatchPill(title: "Edit", icon: .pencil, isEnabled: !(busy || needsRefresh)) { showEdit = true }
+                WatchPill(title: "Edit", icon: .pencil, isEnabled: !busy && isCurrent) { showEdit = true }
+                if let pending, pending.state == .queued {
+                    WatchNote(text: pending.state.message)
+                }
+                if let outcome {
+                    WatchNote(text: outcome, kind: .critical)
+                }
                 if let failure {
                     WatchNote(text: failure, kind: .critical)
-                    if needsRefresh {
-                        WatchPill(title: "Refresh task", icon: .arrowClockwise, isSmall: true,
-                                  isEnabled: !busy && connection.reachable) {
-                            Task { await refreshTask() }
-                        }
+                }
+                if !isCurrent {
+                    WatchPill(title: "Refresh task", icon: .arrowClockwise, isSmall: true,
+                              isEnabled: !busy && connection.reachable) {
+                        Task { await refreshTask() }
                     }
                 }
                 if !connection.reachable {
@@ -311,6 +320,11 @@ struct WatchTaskDetailView: View {
                 WatchPersonalTaskEditor(task: task) { changed in task = changed; saved(changed) }
             }
         }
+        // Reads again after any send, and once the iPhone answers again after a failed read.
+        .task(id: Staleness(revision: connection.taskRevision, reachable: connection.reachable,
+                            dashboardReadAt: connection.dashboard?.generatedAt)) {
+            if !isCurrent { await refreshTask() }
+        }
         .task {
             #if DEBUG
             if ProcessInfo.processInfo.arguments.contains("--watch-fixture") {
@@ -344,41 +358,38 @@ struct WatchTaskDetailView: View {
     }
 
     private func refreshTask() async {
-        guard !busy, connection.reachable else { return }
-        busy = true; defer { busy = false }
+        guard connection.reachable else { return }
+        let read = connection.taskRevision
         do {
-            guard let fresh = try await WatchPersonalTaskRead.task(task.id, connection: connection) else {
+            // Another task may have moved into this line; the page never changes into it.
+            guard let fresh = try await WatchPersonalTaskRead.task(task.id, connection: connection),
+                  fresh.text == task.text else {
                 failure = "This task is no longer in the open list. Return to Tasks to see the latest."
                 return
             }
-            task = fresh; failure = nil; needsRefresh = false
-        } catch { failure = "The task could not refresh. \(WatchTaskPresentation.failure(error))" }
+            task = fresh; revision = read; failure = nil
+        } catch {
+            guard !Task.isCancelled else { return }
+            failure = "The task could not refresh. \(WatchTaskPresentation.failure(error))"
+        }
     }
 
     private func complete() async {
-        guard !busy, !needsRefresh, !task.done, connection.reachable else { return }
-        busy = true; failure = nil; defer { busy = false }
-        // A retry of the same version carries the first attempt's request id.
-        let attempt = completion?.version == task.version ? completion!.id : UUID()
-        completion = (task.version, attempt)
-        do {
-            let reply = try await connection.request(.init(action: .completeWatchTask,
-                itemID: task.id, data: WatchCodec.encode(task), flag: true, id: attempt))
-            if let detail = reply.taskError { throw detail }
-            guard let data = reply.data,
-                  let write = try? JSONDecoder().decode(VaultTaskWrite.self, from: data),
-                  write.id == task.id, write.path == task.path, write.line == task.line,
-                  write.done else { throw WatchTaskMutationFailure.unknown }
-            saved(VaultTask(id: task.id, text: task.text, done: true,
-                dueDate: task.dueDate, dueTime: task.dueTime, dueAt: task.dueAt,
-                priority: task.priority, path: task.path, line: task.line, heading: task.heading,
-                version: write.version, notes: task.notes, timeZone: task.timeZone, remindAtDue: task.remindAtDue, scope: task.scope))
+        guard !busy, isCurrent, !task.done, connection.reachable, let revision else { return }
+        busy = true; outcome = nil; failure = nil; defer { busy = false }
+        let tapped = task
+        switch await connection.completeTask(tapped, readAt: revision) {
+        case .confirmed?:
+            saved(VaultTask(id: tapped.id, text: tapped.text, done: true,
+                dueDate: tapped.dueDate, dueTime: tapped.dueTime, dueAt: tapped.dueAt,
+                priority: tapped.priority, path: tapped.path, line: tapped.line, heading: tapped.heading,
+                version: tapped.version, notes: tapped.notes, timeZone: tapped.timeZone,
+                remindAtDue: tapped.remindAtDue, scope: tapped.scope))
             dismiss()
-        } catch {
-            failure = WatchTaskPresentation.failure(error)
-            needsRefresh = true
-            // A rejection is final; only an unknown outcome keeps the id for the retry.
-            if (error as? WatchTaskMutationFailure)?.outcomeUnknown == false { completion = nil }
+        case .unconfirmed?: outcome = WatchTaskDoneEntry.State.unconfirmed.message
+        case .changed?: outcome = WatchTaskDoneEntry.State.changed.message
+        case .failed?: outcome = WatchTaskDoneEntry.State.failed.message
+        case .queued?, .uncertain?, nil: break
         }
     }
 }

@@ -5,13 +5,38 @@ import SwiftUI
 /// Refresh in the bottom floating bar, passive freshness in the header, health strip, in-place
 /// open service and smoke cards with structured facts, and jump from Smoke checks to Services.
 struct JarvisStatusArea: View {
+    @MainActor final class Memory {
+        let scroll = JarvisPageScroll()
+        fileprivate var tab = Tab.services
+        var state = JarvisStatusViewState()
+        var serviceID: String?
+        var smokeID: String?
+    }
+
+    private let memory: Memory
+
+    init(
+        client: JarvisStatusClient?, language: JarvisAppLanguage,
+        onRetryConfiguration: @escaping () -> Void, fixedNow: Date? = nil, memory: Memory? = nil
+    ) {
+        let memory = memory ?? Memory()
+        self.client = client
+        self.language = language
+        self.onRetryConfiguration = onRetryConfiguration
+        self.fixedNow = fixedNow
+        self.memory = memory
+        _tab = State(initialValue: memory.tab)
+        _state = State(initialValue: client == nil ? JarvisStatusViewState() : memory.state)
+        _expandedServiceID = State(initialValue: memory.serviceID)
+        _expandedSmokeID = State(initialValue: memory.smokeID)
+    }
     let client: JarvisStatusClient?
     let language: JarvisAppLanguage
     let onRetryConfiguration: () -> Void
     /// A fixed clock for fixtures; `nil` follows the real time and re-checks staleness every 30 seconds.
     var fixedNow: Date?
 
-    private enum Tab: String, CaseIterable, Identifiable {
+    fileprivate enum Tab: String, CaseIterable, Identifiable {
         case services
         case vaultMirror
         case smoke
@@ -21,12 +46,15 @@ struct JarvisStatusArea: View {
 
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var tab: Tab = .services
     @State private var state = JarvisStatusViewState()
     @State private var expandedServiceID: String?
     @State private var expandedSmokeID: String?
     @State private var reloadToken = 0
+    @State private var handledRetry = 0
+    @State private var activeRead: UUID?
     @State private var tick = Date()
 
     private var now: Date { fixedNow ?? tick }
@@ -99,6 +127,7 @@ struct JarvisStatusArea: View {
                     .jarvisPadding(.bottom, .large)
                 }
                 .accessibilityIdentifier("status.scroll")
+                .jarvisRememberScroll(memory.scroll, key: tab.rawValue, ready: state.snapshot != nil)
                 .refreshable {
                     await refresh(force: true)
                 }
@@ -107,11 +136,25 @@ struct JarvisStatusArea: View {
                 floatingBar
             }
         )
-        .task(id: reloadToken) {
-            await refresh(force: reloadToken > 0)
+        .task(id: scenePhase == .background ? nil : reloadToken) {
+            guard scenePhase != .background else { return }
+            let retry = reloadToken != handledRetry
+            handledRetry = reloadToken
+            await refresh(force: retry)
         }
-        .task {
+        .task(id: scenePhase == .background) {
+            guard scenePhase != .background else { return }
             await keepClockFresh()
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background { activeRead = nil }
+        }
+        .onDisappear {
+            activeRead = nil
+            memory.tab = tab
+            memory.state = state
+            memory.serviceID = expandedServiceID
+            memory.smokeID = expandedSmokeID
         }
     }
 
@@ -633,6 +676,10 @@ struct JarvisStatusArea: View {
     // MARK: Data loading
 
     private func refresh(force: Bool = false) async {
+        guard activeRead == nil, !Task.isCancelled, scenePhase != .background else { return }
+        let request = UUID()
+        activeRead = request
+        defer { if activeRead == request { activeRead = nil } }
         guard let client else {
             state = JarvisStatusViewState(snapshot: state.snapshot, failure: .notConfigured, isLoading: false)
             return
@@ -642,9 +689,13 @@ struct JarvisStatusArea: View {
             .modified(try await client.snapshot(), validator: nil)
         }
         for await update in repository.updates(force: force) {
-            if Task.isCancelled { return }
+            guard !Task.isCancelled, activeRead == request else { return }
             switch update {
-            case .cached(let snapshot, _), .fresh(let snapshot):
+            case .cached(let snapshot, _):
+                tick = Date()
+                state.succeeded(snapshot)
+                state.begin()
+            case .fresh(let snapshot):
                 tick = Date()
                 state.succeeded(snapshot)
             case .refreshing:

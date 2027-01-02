@@ -17,6 +17,7 @@ public struct JarvisWidgetSnapshot: Codable, Equatable, Sendable {
     public var agenda: Section<JarvisAgendaWidgetData>
     public var homeBriefing: Section<JarvisHomeBriefingWidgetData>
     public var delivery: Section<JarvisDeliveryWidgetData>
+    public var releases: Section<JarvisReleaseWidgetData>
 
     public init(
         gym: Section<JarvisGymWidgetData> = .init(),
@@ -25,7 +26,8 @@ public struct JarvisWidgetSnapshot: Codable, Equatable, Sendable {
         home: Section<JarvisHomeWidgetData> = .init(),
         agenda: Section<JarvisAgendaWidgetData> = .init(),
         homeBriefing: Section<JarvisHomeBriefingWidgetData> = .init(),
-        delivery: Section<JarvisDeliveryWidgetData> = .init()
+        delivery: Section<JarvisDeliveryWidgetData> = .init(),
+        releases: Section<JarvisReleaseWidgetData> = .init()
     ) {
         composition = .init()
         version = Self.currentVersion
@@ -36,6 +38,7 @@ public struct JarvisWidgetSnapshot: Codable, Equatable, Sendable {
         self.agenda = agenda
         self.homeBriefing = homeBriefing
         self.delivery = delivery
+        self.releases = releases
     }
 
     /// Older snapshots still decode. Sections added since they were written start in the loading state.
@@ -50,6 +53,7 @@ public struct JarvisWidgetSnapshot: Codable, Equatable, Sendable {
         agenda = try container.decodeIfPresent(Section<JarvisAgendaWidgetData>.self, forKey: .agenda) ?? .init()
         homeBriefing = try container.decodeIfPresent(Section<JarvisHomeBriefingWidgetData>.self, forKey: .homeBriefing) ?? .init()
         delivery = try container.decodeIfPresent(Section<JarvisDeliveryWidgetData>.self, forKey: .delivery) ?? .init()
+        releases = try container.decodeIfPresent(Section<JarvisReleaseWidgetData>.self, forKey: .releases) ?? .init()
     }
 
     /// What the app last knew about one widget topic. `value` is kept when a later refresh fails, so the widget
@@ -61,10 +65,13 @@ public struct JarvisWidgetSnapshot: Codable, Equatable, Sendable {
 
         public var status: Status
         public var value: Value?
+        /// When the answer that removed the value was asked for, so an older one cannot bring it back.
+        public var removedAt: Date?
 
-        public init(status: Status = .loading, value: Value? = nil) {
+        public init(status: Status = .loading, value: Value? = nil, removedAt: Date? = nil) {
             self.status = status
             self.value = value
+            self.removedAt = removedAt
         }
     }
 }
@@ -266,6 +273,8 @@ public struct JarvisFactoryWidgetData: Codable, Equatable, Sendable {
     public var waiting: Int?
     /// Work waiting for Dan's test, also beyond the stored rows. Absent in snapshots written before it was stored.
     public var tests: Int?
+    /// Present when the decisions cover only some projects.
+    public var scope: JarvisProjectScope?
     /// Tasks finished on each of the last seven days, oldest first.
     public var doneLast7Days: [Int]
     public var tasks: [Task]
@@ -281,9 +290,11 @@ public struct JarvisFactoryWidgetData: Codable, Equatable, Sendable {
         waiting: Int? = nil,
         doneLast7Days: [Int],
         tasks: [Task],
-        tests: Int? = nil
+        tests: Int? = nil,
+        scope: JarvisProjectScope? = nil
     ) {
         let days = JarvisWidgetSnapshot.days
+        self.scope = scope
         self.generatedAt = generatedAt
         self.isStale = isStale
         self.lastDay = lastDay
@@ -392,13 +403,19 @@ public struct JarvisHomeWidgetData: Codable, Equatable, Sendable {
     public var running: Int
     /// Work waiting for Dan's test, counted apart from `approvals`.
     public var tests: Int?
+    /// Present when the decisions cover only some projects.
+    public var scope: JarvisProjectScope?
 
-    public init(generatedAt: Date, isStale: Bool = false, approvals: Int, running: Int, tests: Int? = nil) {
+    public init(
+        generatedAt: Date, isStale: Bool = false, approvals: Int, running: Int, tests: Int? = nil,
+        scope: JarvisProjectScope? = nil
+    ) {
         self.generatedAt = generatedAt
         self.isStale = isStale
         self.approvals = max(approvals, 0)
         self.running = max(running, 0)
         self.tests = tests.map { max($0, 0) }
+        self.scope = scope
     }
 
     /// Decisions and tests together.

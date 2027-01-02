@@ -32,6 +32,37 @@ final class JarvisBackdropTests: XCTestCase {
         XCTAssertEqual(JarvisBackdropChoice(values: again), .image(revision))
     }
 
+    func testOpeningDrawsHomesBackdropButThePictureOnlyForTheUnlockedOwnerInView() {
+        let states = [false, true]
+        for isUnlocked in states {
+            for isCovered in states {
+                for hasPicture in states {
+                    let shown = { (choice: JarvisBackdropChoice) in
+                        choice.underOpening(isUnlocked: isUnlocked, isCovered: isCovered, hasPicture: hasPicture)
+                    }
+                    XCTAssertEqual(shown(.dots), .dots)
+                    XCTAssertEqual(shown(.color("#000000")), .color("#000000"))
+                    // Locked, signed out, in the app switcher or not on this phone yet: the plain page, neither the
+                    // picture nor the dots.
+                    XCTAssertEqual(shown(.image(revision)),
+                                   isUnlocked && !isCovered && hasPicture ? .image(revision) : nil)
+                }
+            }
+        }
+        XCTAssertEqual(JarvisBackdropChoice.color("#000000").look(mode: .dark), .color("#000000"), "black stays black")
+    }
+
+    func testSignOutKeepsTheColourOrDotsAndNothingOfAPicture() {
+        for choice in [JarvisBackdropChoice.dots, .color("#000000")] {
+            XCTAssertEqual(JarvisBackdropChoice.signedOut(kept: choice.keptForGate), choice)
+        }
+        let kept = JarvisBackdropChoice.image(revision).keptForGate
+        XCTAssertFalse(kept.contains(revision), "no picture reference stays behind")
+        XCTAssertNil(JarvisBackdropChoice.signedOut(kept: kept), "the plain page, not the default dots")
+        XCTAssertEqual(JarvisBackdropChoice.signedOut(kept: nil), .dots)
+        XCTAssertEqual(JarvisBackdropChoice.signedOut(kept: "../etc"), .dots)
+    }
+
     func testReadableColourMatchesTheSharedContract() {
         // Vectors from packages/contracts/src/backdrop.js, so every device shows the same shade.
         XCTAssertEqual(JarvisBackdropRules.readableColor("#FFD400", mode: .dark), "#473C0D")

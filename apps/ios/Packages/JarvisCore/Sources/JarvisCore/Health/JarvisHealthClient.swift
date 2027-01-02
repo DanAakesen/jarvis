@@ -94,7 +94,6 @@ public struct JarvisHealthQuery: Encodable, Sendable {
         let periodlessSource = source == .sync || source == .workout || source == .heartRate || source == .lifts
         guard (period == nil) == periodlessSource,
               source == .metrics || source == .heartRate || metric == nil,
-              (source == .workout || source == .heartRate) || workoutId == nil,
               (source == .workout || source == .heartRate) == (workoutId != nil),
               source == .lifts || lastPerExercise == nil,
               limit.map({ (1...(source == .lifts ? 100 : 500)).contains($0) }) ?? true else {
@@ -108,6 +107,14 @@ public struct JarvisHealthQuery: Encodable, Sendable {
         self.limit = limit
         self.cursor = cursor
         self.lastPerExercise = lastPerExercise
+    }
+
+    /// Full dashboard and widget histories use up to five pages. A different page size can
+    /// return a different history. Keep the existing key for the standard 500-row read.
+    public var historyScope: String {
+        let scope = ["read", source.rawValue, startDate ?? "-", endDate ?? "-", metric ?? "-"].joined(separator: ":")
+        guard let limit, limit != 500 else { return scope }
+        return "\(scope):\(limit)"
     }
 
     func page(after cursor: JSONValue?) throws -> JarvisHealthQuery {
@@ -200,6 +207,7 @@ public struct JarvisSharedSleepGoal: Equatable, Sendable {
     public let hours: Double?
     /// The read failed and the server was never read before, which is not the same as no goal set.
     public let isUnavailable: Bool
+    private var withdrawn = false
 
     public init(hours: Double?, isUnavailable: Bool = false) {
         self.hours = JarvisSleepGoal.valid(hours)
@@ -207,20 +215,22 @@ public struct JarvisSharedSleepGoal: Equatable, Sendable {
     }
 
     /// nil when the read answered nothing (an empty cache, a cancelled or an overtaken read), which says nothing
-    /// about the goal. A read overtaken by a newer change is asked once more.
+    /// about the goal. A read overtaken by a newer change follows its replacement.
     public static func read(
-        _ repository: JarvisRepository<JarvisSleepTarget>, cacheOnly: Bool = false
+        _ repository: JarvisRepository<JarvisSleepTarget>, cacheOnly: Bool = false, force: Bool = false
     ) async -> JarvisSharedSleepGoal? {
-        var read = await repository.resolve(cacheOnly: cacheOnly, force: !cacheOnly)
-        if read.superseded { read = await repository.resolve(force: true) }
-        guard !read.superseded, read.value != nil || read.error != nil else { return nil }
-        return .init(hours: read.value?.targets.sleepHours, isUnavailable: read.value == nil)
+        let mode = JarvisHealthLoadMode(cacheOnly: cacheOnly, force: force).forSharedGoals
+        let read = await mode.resolve(repository)
+        guard read.value != nil || read.error != nil else { return nil }
+        var answer = Self(hours: read.value?.targets.sleepHours, isUnavailable: read.value == nil)
+        if let error = read.error { answer.withdrawn = JarvisReadFailure.withdrawsValue(error) }
+        return answer
     }
 
     /// What to show after another read: no answer changes nothing, and a failure never replaces an answer.
     public static func updated(_ shown: JarvisSharedSleepGoal?, with read: JarvisSharedSleepGoal?) -> JarvisSharedSleepGoal? {
         guard let read else { return shown }
-        if read.isUnavailable, let shown, !shown.isUnavailable { return shown }
+        if read.isUnavailable, !read.withdrawn, let shown, !shown.isUnavailable { return shown }
         return read
     }
 
@@ -633,7 +643,6 @@ public final class JarvisHealthClient: JarvisHealthSyncSender, Sendable {
             queryItems: query,
             idempotent: true
         )
-        if response.statusCode == 400 { throw JarvisClientError.httpStatus(400) }
         guard response.statusCode == 200 else { throw JarvisHealthClientError.invalidResponse }
         let result: JarvisWorkoutPage = try decode(response.body)
         guard result.items.count <= limit, result.items.allSatisfy(\.isValid) else {

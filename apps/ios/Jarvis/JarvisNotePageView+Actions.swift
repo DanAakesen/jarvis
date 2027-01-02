@@ -63,7 +63,6 @@ extension JarvisNotePageView {
     @MainActor
     private func rebase(path: String, title: String, body: String) async {
         await JarvisAppCache.invalidateAll(.notes)
-        await JarvisAppCache.invalidateAll(.tasks)
         do {
             let fresh = try await client.readNote(path: path)
             if draftTitle == title, bodyText == body {
@@ -409,11 +408,6 @@ extension JarvisNotePageView {
         JarvisNoteEditingSupport.propertiesInfo(
             baseline: baseline, folder: folder, parts: parts, bodyText: bodyText, graph: activeGraph, copy: copy
         )
-    }
-
-    /// "2 Dec 2026, 14:05": when the note was made, in full.
-    static func createdText(_ date: Date) -> String {
-        JarvisNoteEditingSupport.createdText(date)
     }
 }
 

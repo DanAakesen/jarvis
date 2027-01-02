@@ -11,11 +11,10 @@ import JarvisCore
 // or reads the token before an offer is asked for, so nothing captures or dials on a reconnect Dan did not start. It
 // never logs, and the token only exists as a local between the provider and the opening request's subprotocol.
 //
-// One socket is one conversation at the host. A first offer mints the conversation and its grant; a later offer on the
-// SAME open socket is a reconnect (same grant, new epoch); a socket that closed is gone for good, because the host ends
-// the call when its socket closes (no reconnect grace, L2), so the next call opens a new socket and gets a NEW
-// conversation. The session already offers the old conversation's unsent words and uncertain presses to its own Chat
-// when a different conversation answers.
+// One socket is one call at the host. A first offer mints a conversation and its grant; a later offer on the SAME open
+// socket is a reconnect (same grant, new epoch). A socket that closed ends its call, and the host keeps that
+// conversation for Dan's next start: its offer names it (`jarvisSessionId`) on a new socket and gets a new grant and
+// epoch. A host that no longer holds it says `conversation_unavailable` and starts nothing.
 
 /// What the client tells its owner, after a call was answered. Everything before that is the answer to `connect`.
 public enum LiveEntryEvent: Equatable, Sendable {
@@ -62,6 +61,8 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
         /// The entry advertised `homeBriefingVersion: 1`: the host takes `homeBriefingRef`. An older one ends the entry as
         /// invalid on the unknown key, so the ref is never written there.
         var acceptsHomeBriefing = false
+        /// The entry advertised `onlyIfIdle`: the host can start a call only when no other one runs. Never written otherwise.
+        var acceptsOnlyIfIdle = false
         /// The offer in flight (or the one this call was answered for) carried `reserveVideo`.
         var sentReserve = false
         var stamp: LiveEntryStamp?
@@ -102,6 +103,10 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
     public typealias HangupWait = @MainActor @Sendable () async -> Void
     public static let defaultHangupWait: HangupWait = { try? await Task.sleep(for: .seconds(2)) }
 
+    /// How long an offer waits for the host's answer before the connection counts as lost.
+    public typealias AnswerDeadline = @MainActor @Sendable () async -> Void
+    public static let defaultAnswerDeadline: AnswerDeadline = { try? await Task.sleep(for: .seconds(30)) }
+
     public var onEvent: (@MainActor (LiveEntryEvent) -> Void)?
     /// Frames of another grant, dropped. For tests and diagnostics; never the frames themselves.
     public private(set) var staleFrames = 0
@@ -110,23 +115,29 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
     private let makeTransport: TransportFactory
     private let token: TokenProvider
     private let hangupWait: HangupWait
+    private let answerDeadline: AnswerDeadline
+    private var answerWait: Task<Void, Never>?
     private var link: Link?
     private var awaiter: CheckedContinuation<LiveConnectOutcome, Never>?
     private var pendingOffer: String?
     private var pendingShare: LiveShareSource?
     private var pendingReserve = false
     private var pendingHomeBriefing: JarvisHomeBriefingRef?
+    private var pendingResume: String?
+    private var pendingOnlyIfIdle = false
     private var opening: Int?
     private var connectSerial = 0
 
     public init(
         baseURL: URL, token: @escaping TokenProvider, transport: @escaping TransportFactory,
-        hangupWait: @escaping HangupWait = LiveEntryClient.defaultHangupWait
+        hangupWait: @escaping HangupWait = LiveEntryClient.defaultHangupWait,
+        answerDeadline: @escaping AnswerDeadline = LiveEntryClient.defaultAnswerDeadline
     ) {
         self.baseURL = baseURL
         self.token = token
         self.makeTransport = transport
         self.hangupWait = hangupWait
+        self.answerDeadline = answerDeadline
     }
 
     /// Whether a socket is open. A call exists on it only after `ready`.
@@ -137,8 +148,11 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
 
     // MARK: LiveBroker
 
+    public var canStartOnlyIfIdle: Bool { link?.acceptsOnlyIfIdle == true }
+
     public func connect(
-        offerSDP: String, share: LiveShareSource?, reserveVideo: Bool, homeBriefing: JarvisHomeBriefingRef?
+        offerSDP: String, share: LiveShareSource?, reserveVideo: Bool, homeBriefing: JarvisHomeBriefingRef?, resume: String?,
+        onlyIfIdle: Bool
     ) async -> LiveConnectOutcome {
         // The next offer only after the previous one was answered or refused (L3). A socket that Dan ended while it was still
         // opening is not an offer in flight: it closes itself when it comes up, and a Start made since is not held for it.
@@ -151,6 +165,8 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
             defer { if opening == serial { opening = nil } }
             let opened: Link
             do { opened = try await open() } catch {
+                // A stopping service closes a new socket at once, with the reason that says so.
+                if error is LiveHostStopping { return .fallback("shutdown") }
                 return .fallback(error as? LiveEntryError == .localFailure ? .localFailure : .transportLost)
             }
             guard serial == connectSerial else {
@@ -167,8 +183,36 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
             pendingShare = share
             pendingReserve = reserveVideo
             pendingHomeBriefing = homeBriefing
+            pendingResume = resume
+            pendingOnlyIfIdle = onlyIfIdle
             deliverOffer(on: link)
+            if awaiter != nil { boundAnswer(on: link) }
         }
+    }
+
+    // A first offer the host never answers is ended like a cancelled one; a socket that already carries a call is only
+    // closed, so the host keeps that conversation for Dan's return.
+    private func boundAnswer(on link: Link) {
+        answerWait?.cancel()
+        let serial = connectSerial
+        answerWait = Task { @MainActor [weak self, weak link, answerDeadline] in
+            await answerDeadline()
+            guard !Task.isCancelled, let self, let link, serial == self.connectSerial, self.awaiter != nil else { return }
+            if link.stamp == nil {
+                self.end(link)
+            } else {
+                link.phase = .closed
+                self.finish(link)
+            }
+            self.resolve(.fallback(.transportLost))
+        }
+    }
+
+    /// Closes the socket without End, so the host keeps the conversation for Dan's return.
+    public func drop() {
+        guard let link, awaiter == nil else { return }
+        link.phase = .closed
+        finish(link)
     }
 
     public func send(_ frame: LiveControlFrame) {
@@ -259,7 +303,7 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
                     item.done?(nil)
                 } catch {
                     item.done?(error)
-                    self?.lost(opened)
+                    self?.failed(opened, with: error)
                     continue
                 }
                 if item.closesAfter {
@@ -276,13 +320,14 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
         }
         opened.reader = Task { @MainActor [weak self, weak opened] in
             let frames = await transport.receive()
+            var failure: (any Error)?
             do {
                 for try await raw in frames {
                     guard let self, let opened else { return }
                     if !self.handle(raw, on: opened) { return }
                 }
-            } catch {}
-            if let self, let opened { self.lost(opened) }
+            } catch { failure = error }
+            if let self, let opened { self.failed(opened, with: failure) }
         }
         return opened
     }
@@ -311,6 +356,15 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
         pendingReserve = false
         let briefing = pendingHomeBriefing
         pendingHomeBriefing = nil
+        let resume = pendingResume
+        pendingResume = nil
+        let onlyIfIdle = pendingOnlyIfIdle
+        pendingOnlyIfIdle = false
+        // An older host ends the entry on the unknown key, and without the check another call could be replaced.
+        if onlyIfIdle, !link.acceptsOnlyIfIdle {
+            resolve(.denied(.idleCheckUnsupported))
+            return
+        }
         // The Home message is Dan's explicit choice for this call, so it is never dropped and never sent where the host
         // would end the entry: only to a host that advertised it, in the host's token grammar, and only on the first offer
         // of a socket. An offer on a socket that already carries a call is a reconnect of that call, and the host ends the
@@ -334,7 +388,8 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
             return
         }
         guard sdp.utf16.count <= link.maxSdpChars,
-              let text = try? LiveEntryWire.offer(sdp, share: share, reserveVideo: reserve, homeBriefing: briefing)
+              let text = try? LiveEntryWire.offer(
+                sdp, share: share, reserveVideo: reserve, homeBriefing: briefing, resume: resume, onlyIfIdle: onlyIfIdle)
         else {
             resolve(.denied(.invalidOffer))
             return
@@ -374,12 +429,13 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
             return false
         }
         switch frame {
-        case let .entry(_, max, shares, reservesVideo, homeBriefing):
+        case let .entry(_, max, shares, reservesVideo, homeBriefing, onlyIfIdle):
             guard link.phase == .awaitingEntry else { return true }
             link.maxSdpChars = max
             link.shares = shares
             link.reservesVideo = reservesVideo
             link.acceptsHomeBriefing = homeBriefing
+            link.acceptsOnlyIfIdle = onlyIfIdle
             link.phase = .idle
             deliverOffer(on: link)
         case let .ready(answered):
@@ -414,13 +470,7 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
             }
         case let .ended(reason, _, grantId):
             if let stamp = link.stamp, grantId != stamp.grantId { return true }
-            link.phase = .closed
-            finish(link)
-            if awaiter != nil {
-                resolve(Self.outcome(forEnd: reason))
-            } else if let stamp = link.stamp {
-                onEvent?(.ended(reason, stamp))
-            }
+            ended(reason, on: link)
             return false
         case let .broker(frame):
             if let stamp = link.stamp, frame.grantId != stamp.grantId {
@@ -447,6 +497,25 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
         switch reason {
         case .revoked, "replaced": .denied(reason)
         default: .fallback(reason)
+        }
+    }
+
+    /// The socket failed. The host's close says the service stopped, also when the `ended` frame before it never arrived.
+    private func failed(_ link: Link, with error: (any Error)?) {
+        if error is LiveHostStopping { ended("shutdown", on: link) } else { lost(link) }
+    }
+
+    /// The host stopped the call and said why. Idempotent, and silent on a socket this phone had already ended.
+    private func ended(_ reason: LiveCode, on link: Link) {
+        guard link.phase != .closed else { return }
+        let wasEnding = link.phase == .ending
+        link.phase = .closed
+        finish(link)
+        guard !wasEnding else { return }
+        if awaiter != nil {
+            resolve(Self.outcome(forEnd: reason))
+        } else if let stamp = link.stamp {
+            onEvent?(.ended(reason, stamp))
         }
     }
 
@@ -481,9 +550,13 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
     private func resolve(_ outcome: LiveConnectOutcome) {
         guard let continuation = awaiter else { return }
         awaiter = nil
+        answerWait?.cancel()
+        answerWait = nil
         pendingOffer = nil
         pendingShare = nil
         pendingHomeBriefing = nil
+        pendingResume = nil
+        pendingOnlyIfIdle = false
         continuation.resume(returning: outcome)
     }
 }

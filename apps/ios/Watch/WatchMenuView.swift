@@ -1,156 +1,115 @@
 import JarvisCore
 import SwiftUI
 
-/// "More" from Home: every page, in groups. Nothing here is read from the iPhone, so it has no loading or offline
-/// state; each page it opens has its own.
+/// Everything beyond the session: Today, Health and Notes, each with one live line. Back returns to the session.
 struct WatchMenuView: View {
-    private struct Item: Identifiable {
-        let title: String
-        let icon: JarvisIconName
-        let route: WatchRoute
-        var id: String { title }
-    }
-
-    private static let daily = [
-        Item(title: "Agenda", icon: .calendar, route: .agenda),
-        Item(title: "Tasks", icon: .checklist, route: .tasks),
-        Item(title: "Notes", icon: .bookClosed, route: .notes),
-        Item(title: "Home brief", icon: .sunrise, route: .home),
-    ]
-    private static let health = [
-        Item(title: "Log lift", icon: .plusCircle, route: .logLift),
-        Item(title: "Log muscles", icon: .plusCircle, route: .logSession),
-        Item(title: "Workouts", icon: .figureRun, route: .workouts),
-        Item(title: "Manage lifts", icon: .dumbbell, route: .lifts),
-        Item(title: "Nutrition", icon: .forkKnife, route: .nutrition),
-        Item(title: "Body fat", icon: .chartLineUptrendXyaxis, route: .bodyFat),
-        Item(title: "Health summary", icon: .heart, route: .health),
-    ]
-    private static let factory = [
-        Item(title: "Factory", icon: .chevronLeftForwardslashChevronRight, route: .factory),
-    ]
+    @EnvironmentObject private var connection: WatchConnection
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: WatchDesignMetrics.gap) {
-                group("Daily", Self.daily)
-                group("Health", Self.health)
-                group("Software Factory", Self.factory)
+        TimelineView(.everyMinute) { context in
+            ScrollView {
+                VStack(spacing: WatchDesignMetrics.gap) {
+                    row("Today", icon: .calendar, detail: todayLine(context.date), route: .today)
+                    row("Health", icon: .heart, detail: healthLine(context.date), route: .health)
+                    row("Notes", icon: .bookClosed, detail: "Read your notes", route: .notes)
+                }
+                .padding(.horizontal, WatchDesignMetrics.pagePadding)
             }
-            .padding(.horizontal, WatchDesignMetrics.pagePadding)
-            .padding(.bottom, WatchDesignMetrics.pagePadding)
         }
         .background(WatchColor.ground)
-        .navigationTitle("Menu")
+        .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
+        .task { if !connection.isSignedOut { await connection.refresh() } }
     }
 
-    private func group(_ title: String, _ items: [Item]) -> some View {
-        VStack(alignment: .leading, spacing: WatchDesignMetrics.gap) {
-            WatchSectionLabel(title: title)
-            ForEach(items) { item in
-                NavigationLink(value: item.route) { WatchTile(title: item.title, icon: item.icon) }
-                    .buttonStyle(.plain)
+    private func row(_ title: String, icon: JarvisIconName, detail: String, route: WatchRoute) -> some View {
+        NavigationLink(value: route) {
+            WatchRow {
+                HStack(spacing: WatchDesignMetrics.gap) {
+                    JarvisIcon(icon).font(WatchFonts.icon()).foregroundStyle(WatchColor.accentInk)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text(title).watchType(.rowTitle).foregroundStyle(WatchColor.ink)
+                        Text(detail).watchType(.caption).foregroundStyle(WatchColor.inkMuted)
+                            .lineLimit(1).privacySensitive()
+                    }
+                }
             }
         }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("watch.menu.\(route.rawValue)")
+    }
+
+    /// The next event and the tasks left today, from the iPhone's counts; nothing is shown as zero when unknown.
+    private func todayLine(_ now: Date) -> String {
+        var parts: [String] = []
+        if !connection.isSignedOut, let next = WatchNextEvent(agenda: connection.dashboard?.agenda ?? [], now: now) {
+            parts.append("\(next.entry.title) \(WatchNextEventRow.time(next))")
+        }
+        if let left = WatchTaskRing(summary: connection.snapshot?.taskSummary, now: now)?.left {
+            parts.append(left == 1 ? "1 task" : "\(left) tasks")
+        }
+        return parts.isEmpty ? "Agenda and tasks" : parts.joined(separator: " · ")
+    }
+
+    private func healthLine(_ now: Date) -> String {
+        guard let health = connection.snapshot, Calendar.current.isDate(now, inSameDayAs: health.dayStart),
+              let steps = health.steps,
+              let goal = WatchStepGoal(target: health.stepGoal, weekSteps: health.weekSteps, now: now) else {
+            return "Weight and steps"
+        }
+        return goal.toGo(steps) == 0 ? "Step goal reached" : "\(goal.toGo(steps).formatted()) steps to go"
     }
 }
 
-/// Health: today's steps, the week against target and the pages that go deeper. It shows what the iPhone last sent;
-/// a part the snapshot does not carry is left out.
-struct WatchHealthPage: View {
+/// The next event on Today, or that the agenda is not known. It opens the read-only agenda.
+struct WatchNextEventRow: View {
     @EnvironmentObject private var connection: WatchConnection
-    @State private var attempted = false
-    @State private var loading = false
+
+    /// The time beside an event's title: its start, "Now", "All day" or the day of a later one.
+    static func time(_ next: WatchNextEvent) -> String {
+        switch next.timing {
+        case .upcoming: next.entry.start.formatted(.dateTime.hour().minute())
+        case .now: "now"
+        case .allDayToday: "all day"
+        case .laterDay, .laterAllDay: next.entry.start.formatted(.dateTime.weekday(.abbreviated))
+        }
+    }
 
     var body: some View {
-        WatchPage(
-            hasLoaded: connection.snapshot != nil || attempted, isEmpty: connection.snapshot == nil,
-            isLoading: loading, failure: connection.healthError,
-            empty: .empty("No health data yet", message: "Open Jarvis on your iPhone to send today's numbers.",
-                          icon: .heart),
-            reload: { await load() },
-            clear: { attempted = false; loading = false }
-        ) {
-            if let health = connection.snapshot {
-                steps(health)
-                week(health)
-                if let daily = health.dailyKcal { WatchFactRow(label: "Active energy today", value: "\(daily) kcal") }
-                if let weekly = health.weeklyKcal { WatchFactRow(label: "Active energy this week", value: "\(weekly) kcal") }
-                WatchSectionLabel(title: "More")
-                link("Workouts", .figureRun, .workouts)
-                link("Log lift", .plusCircle, .logLift)
-                link("Log muscles", .plusCircle, .logSession)
-                link("Manage lifts", .dumbbell, .lifts)
-                link("Nutrition", .forkKnife, .nutrition)
-                link("Body fat", .chartLineUptrendXyaxis, .bodyFat)
+        TimelineView(.everyMinute) { context in
+            NavigationLink(value: WatchRoute.agenda) {
+                WatchCard { content(now: context.date) }
             }
-        }
-        .navigationTitle("Health")
-        .navigationBarTitleDisplayMode(.inline)
-        .watchCaptureReady("health")
-    }
-
-    @ViewBuilder
-    private func steps(_ health: WatchHealthSnapshot) -> some View {
-        if let steps = health.steps {
-            let now = Date()
-            WatchCard {
-                VStack(alignment: .leading, spacing: WatchDesignMetrics.gap) {
-                    HStack(spacing: WatchDesignMetrics.gap) {
-                        JarvisIcon(.figureWalk).font(WatchFonts.icon(small: true)).foregroundStyle(WatchColor.accentInk)
-                        Text("Steps").watchType(.label).foregroundStyle(WatchColor.inkMuted)
-                    }
-                    Text(steps.formatted()).watchType(.number).foregroundStyle(WatchColor.ink)
-                    if let goal = health.stepGoal, goal > 0 {
-                        WatchMeter(value: Double(steps), goal: Double(goal), color: WatchColor.data1)
-                        Text("Goal \(goal.formatted())").watchType(.caption).foregroundStyle(WatchColor.inkMuted)
-                    }
-                    if Calendar.current.isDate(now, inSameDayAs: health.dayStart), !health.stepsAreCurrent(at: now) {
-                        WatchSnapshotAge(date: health.stepsAsOf)
-                    }
-                }
-            }
-            .accessibilityElement(children: .combine)
-        }
-    }
-
-    @ViewBuilder
-    private func week(_ health: WatchHealthSnapshot) -> some View {
-        if health.gym != nil || health.runs != nil || health.trainingIncomplete == true {
-            WatchCard {
-                VStack(alignment: .leading, spacing: WatchDesignMetrics.gap) {
-                    Text("This week").watchType(.label).foregroundStyle(WatchColor.inkMuted)
-                    if let gym = health.gym { meter("Gym", gym, health.gymGoal, WatchColor.data1) }
-                    if let runs = health.runs { meter("Run", runs, health.runGoal, WatchColor.data2) }
-                    if health.trainingIncomplete == true { WatchNote.trainingNotUpdated }
-                }
-            }
-        }
-    }
-
-    private func meter(_ title: String, _ count: Int, _ goal: Int?, _ color: Color) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            HStack {
-                Text(title).watchType(.body).foregroundStyle(WatchColor.ink)
-                Spacer(minLength: WatchDesignMetrics.gap)
-                Text(goal.map { "\(count) of \($0)" } ?? "\(count)").watchType(.time).foregroundStyle(WatchColor.inkMuted)
-            }
-            if let goal, goal > 0 { WatchMeter(value: Double(count), goal: Double(goal), color: color) }
-        }
-        .accessibilityElement(children: .combine)
-    }
-
-    private func link(_ title: String, _ icon: JarvisIconName, _ route: WatchRoute) -> some View {
-        NavigationLink(value: route) { WatchNavRowLabel(title: title, icon: icon) }
             .buttonStyle(.plain)
+            .accessibilityHint("Opens the agenda")
+        }
     }
 
-    private func load() async {
-        guard !loading else { return }
-        loading = true
-        await connection.refresh()
-        loading = false
-        attempted = true
+    @ViewBuilder
+    private func content(now: Date) -> some View {
+        if let dashboard = connection.dashboard, let agenda = dashboard.agenda {
+            VStack(alignment: .leading, spacing: 2) {
+                if let next = WatchNextEvent(agenda: agenda, now: now) {
+                    Text("\(Self.time(next)) \(next.entry.title)").watchType(.rowTitle).foregroundStyle(WatchColor.ink)
+                        .lineLimit(2)
+                    let detail = [next.timing == .upcoming ? Self.until(next.entry.start, now: now) : nil,
+                                  next.entry.location].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+                    if !detail.isEmpty {
+                        Text(detail).watchType(.caption).foregroundStyle(WatchColor.inkMuted).lineLimit(1)
+                    }
+                } else {
+                    Text("No more events today").watchType(.rowTitle).foregroundStyle(WatchColor.inkMuted)
+                }
+                if !dashboard.isCurrent(at: now) { WatchSnapshotAge(date: dashboard.generatedAt) }
+            }
+            .privacySensitive()
+        } else {
+            Text("Agenda unavailable").watchType(.rowTitle).foregroundStyle(WatchColor.inkMuted)
+        }
+    }
+
+    private static func until(_ start: Date, now: Date) -> String {
+        WatchTimeText.until(from: now, to: start)
     }
 }

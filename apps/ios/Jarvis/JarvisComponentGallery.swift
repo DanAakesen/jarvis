@@ -477,7 +477,7 @@ struct JarvisDesignGallery: View {
                                           selection: $barTab, isHug: true)
                 }
                 JarvisBottomNavigation(current: .notes, isMoreOpen: false, language: .en,
-                                       onNavigate: { _ in }, onMore: {})
+                                       counts: JarvisBadgeCounts(mail: 123), onNavigate: { _ in }, onMore: {})
             }
         case .messages:
             VStack(spacing: 8) {
@@ -485,7 +485,8 @@ struct JarvisDesignGallery: View {
                     Button("Attach file") {}
                 }
                 .padding(.horizontal, Self.pagePad)
-                JarvisBottomNavigation(current: .chat, isMoreOpen: false, language: .en, onNavigate: { _ in }, onMore: {})
+                JarvisBottomNavigation(current: .chat, isMoreOpen: false, language: .en,
+                                       counts: JarvisBadgeCounts(mail: 12, chat: 3), onNavigate: { _ in }, onMore: {})
             }
         case .controls, .selection, .data, .charts, .composer, .gate:
             EmptyView()
@@ -727,15 +728,43 @@ struct JarvisDesignGallery: View {
         JarvisReply(text: "Done. The dentist is now Thursday at 14:00, and you will get a reminder on Wednesday at 18:00.",
                     meta: "Jarvis · 09:41")
         JarvisPanel(isFlush: true) {
-            JarvisTaskRow(title: "Renew passport", detail: "Personal", meta: "Thu", priority: .high) {}
+            JarvisTaskRow(title: "Renew passport", detail: "Personal", meta: "Thu", priority: .high, onToggle: {},
+                          pin: JarvisTaskPinControl(isPinned: true, title: "Unpin task", identifier: "gallery.task.pin") {})
             JarvisDivider()
-            JarvisTaskRow(title: "Draft Q1 budget", detail: "Work", meta: "Yesterday", priority: .medium, isLate: true) {}
+            JarvisTaskRow(title: "Draft Q1 budget", detail: "Work", meta: "Yesterday", priority: .medium, isLate: true,
+                          onToggle: {},
+                          pin: JarvisTaskPinControl(isPinned: false, title: "Pin task", identifier: "gallery.task.unpinned") {})
             JarvisDivider()
             JarvisTaskRow(title: "Book flights", meta: "Mon", isDone: true) {}
+            JarvisDivider()
+            JarvisTaskRow(title: "Forny sygesikringsbevis og send dokumentationen til pensionsselskabet", meta: "Fri",
+                          onToggle: {}, isRoomy: true)
         }
+        JarvisCountLink(title: "2 decisions", role: .decision, isEmphasised: true) {}
+        JarvisCountLink(title: "26 awaiting test", role: .test) {}
+        factoryRows
         JarvisToast(text: "Task completed", systemImage: "checkmark", actionTitle: "Undo") {}
         JarvisSkeletonLine(width: 220)
         JarvisSkeletonLine(width: 140)
+    }
+
+    // MARK: Factory
+
+    @ViewBuilder private var factoryRows: some View {
+        JarvisListGroupHeader(title: "To test", count: 3, tone: .factory(.test), isExpanded: true) {}
+        JarvisPanel(isFlush: true) {
+            HStack(spacing: 8) {
+                JarvisIconTile(systemImage: "iphone")
+                JarvisStagePips(count: 4, current: 1, isFailing: true)
+            }
+            JarvisBreakdownRow(systemImage: "iphone", title: "iPhone", count: 2, share: 1,
+                               color: design.palette.info) {}
+            JarvisQueueFlow(
+                queued: 5,
+                stages: [JarvisQueueFlow.Stage(id: "coding", title: "Coding", count: 2),
+                         JarvisQueueFlow.Stage(id: "checks", title: "Checks", count: 1, failing: 1)],
+                done: 3, doneTitle: "Done 48 h", accessibilityText: "Sample queue")
+        }
     }
 
     // MARK: Composer (Composer card)

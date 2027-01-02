@@ -34,6 +34,7 @@ struct JarvisProactiveArea: View {
 
     private struct PollKey: Hashable {
         let active: Bool
+        let showsLog: Bool
         let token: Int
     }
 
@@ -44,7 +45,7 @@ struct JarvisProactiveArea: View {
     }
 
     /// The Log tab holds three lists; one at a time keeps Outreach one tap away instead of under every finding.
-    private enum LogSection: String, Hashable {
+    fileprivate enum LogSection: String, Hashable {
         case findings
         case outreach
         case inbox
@@ -55,7 +56,19 @@ struct JarvisProactiveArea: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.jarvisOwnerControls) private var owner
 
-    @State private var filter: JarvisProactiveFilter = .all
+    @MainActor @Observable
+    final class Memory {
+        var filter = JarvisProactiveFilter.all
+        fileprivate var section = LogSection.findings
+        var showAllRuns = false
+        var expandedID: String?
+        let scroll = JarvisPageScroll()
+    }
+    @Bindable var memory: Memory = Memory()
+    private var filter: JarvisProactiveFilter {
+        get { memory.filter }
+        nonmutating set { memory.filter = newValue }
+    }
     @State private var status: JarvisInsightsLoad<JarvisProactiveStatus> = .loading
     @State private var statusRefreshFailure: JarvisInsightsFailure?
     @State private var openItems: [JarvisProactiveItem] = []
@@ -65,10 +78,17 @@ struct JarvisProactiveArea: View {
     @State private var itemsFailure: JarvisInsightsFailure?
     @State private var runs: [JarvisProactiveRun] = []
     @State private var runsLoaded = false
+    @State private var handledRetry = 0
     @State private var runsFailure: JarvisInsightsFailure?
-    @State private var showAllRuns = false
+    private var showAllRuns: Bool {
+        get { memory.showAllRuns }
+        nonmutating set { memory.showAllRuns = newValue }
+    }
 
-    @State private var expandedID: String?
+    private var expandedID: String? {
+        get { memory.expandedID }
+        nonmutating set { memory.expandedID = newValue }
+    }
     @State private var busyIDs: Set<String> = []
     /// Findings whose last thumb save failed without an answer: id to "useful". The same tap sends again even when the
     /// finding already shows that thumb, so a missing mirror onto its message is repaired.
@@ -86,7 +106,7 @@ struct JarvisProactiveArea: View {
     @State private var wakesToken = 0
     @State private var inboxRefreshToken = 0
     @State private var showsXWatches = false
-    @State private var logSection: LogSection = .findings
+    private var logSection: LogSection { memory.section }
     @State private var inboxSearch = ""
     @State private var isInboxSearchOpen = false
 
@@ -187,6 +207,8 @@ struct JarvisProactiveArea: View {
                     .jarvisPadding(.bottom, .large)
                 }
                 .accessibilityIdentifier("proactive.scroll")
+                .jarvisRememberScroll(memory.scroll, key: "\(selectedTab.rawValue):\(logSection.rawValue)",
+                                      ready: loadedStatus != nil || itemsLoaded)
                 .refreshable {
                     await handleRefreshTap()
                 }
@@ -226,11 +248,11 @@ struct JarvisProactiveArea: View {
             )
             settingsModel.flush()
         }
-        .task(id: PollKey(active: scenePhase == .active, token: reloadToken)) {
+        .task(id: PollKey(active: scenePhase == .active, showsLog: selectedTab == .log, token: reloadToken)) {
             await poll()
         }
-        .task(id: selectedTab) {
-            if selectedTab == .checks, let client, !runsLoaded {
+        .task(id: scenePhase == .active && selectedTab == .checks) {
+            if scenePhase == .active, selectedTab == .checks, let client, !runsLoaded {
                 await loadRuns(client, force: false)
             }
         }
@@ -257,7 +279,7 @@ struct JarvisProactiveArea: View {
                     tint: filter != .all ? design.palette.accentInk : nil,
                     value: filter.title(language: language)
                 ) {
-                    Picker(text(.statusFilterLabel), selection: $filter) {
+                    Picker(text(.statusFilterLabel), selection: $memory.filter) {
                         ForEach(JarvisProactiveFilter.allCases) { option in
                             Text(option.title(language: language)).tag(option)
                         }
@@ -409,7 +431,7 @@ struct JarvisProactiveArea: View {
                     JarvisTabItem(tag: LogSection.outreach, title: "Outreach"),
                     JarvisTabItem(tag: LogSection.inbox, title: "Inbox"),
                 ],
-                selection: $logSection
+                    selection: $memory.section
             )
             switch logSection {
             case .findings:
@@ -961,13 +983,16 @@ struct JarvisProactiveArea: View {
     // MARK: Data loading & actions
 
     private func poll() async {
-        guard let client else { return }
-        await loadAll(client, force: reloadToken > 0)
+        guard scenePhase == .active, !Task.isCancelled, let client else { return }
+        let retry = reloadToken
+        await loadAll(client, force: retry != handledRetry, includeItems: selectedTab == .log)
+        guard !Task.isCancelled else { return }
+        handledRetry = retry
         guard liveUpdates, scenePhase == .active else { return }
         while !Task.isCancelled {
             do { try await Task.sleep(for: JarvisProactiveLogic.refreshInterval) } catch { return }
             guard !Task.isCancelled, scenePhase == .active else { return }
-            await loadAll(client, force: false)
+            if !isRefreshing { await loadAll(client, force: false, includeItems: selectedTab == .log) }
         }
     }
 
@@ -1002,8 +1027,9 @@ struct JarvisProactiveArea: View {
         isRefreshing = true
         defer { isRefreshing = false }
         if selectedTab == .settings {
+            async let limits: Void? = owner?.loadLimits()
             await settingsModel.load(force: true)
-            await owner?.loadLimits()
+            await limits
         }
         await refreshAll()
     }
@@ -1011,27 +1037,23 @@ struct JarvisProactiveArea: View {
     private func refreshAfterSettingsChange() async {
         await JarvisAppCache.invalidate(.proactive, scope: "status")
         guard let client else { return }
-        await loadAll(client, force: true)
-        if selectedTab == .checks || runsLoaded {
-            await loadRuns(client, force: true)
-        }
+        await loadAll(client, force: true, refreshRuns: selectedTab == .checks || runsLoaded)
         wakesToken += 1
     }
 
     private func refreshAll() async {
         inboxRefreshToken += 1
         guard let client else { return }
-        await loadAll(client, force: true)
-        if selectedTab == .checks || runsLoaded {
-            await loadRuns(client, force: true)
-        }
+        await loadAll(client, force: true, refreshRuns: selectedTab == .checks || runsLoaded)
         wakesToken += 1
     }
 
-    private func loadAll(_ client: JarvisProactiveClient, force: Bool) async {
+    private func loadAll(_ client: JarvisProactiveClient, force: Bool, includeItems: Bool = true, refreshRuns: Bool = false) async {
         let statusRepository: JarvisRepository<JarvisProactiveStatus> = await JarvisAppCache.repository(
             .proactive, scope: "status"
         ) { try await client.fetchStatus(validator: $0) }
+        async let statusDone: Void = consumeStatus(statusRepository, client: client, force: force, refreshRuns: refreshRuns)
+        guard includeItems else { await statusDone; return }
         let openItemsRepository: JarvisRepository<[JarvisProactiveItem]> = await JarvisAppCache.repository(
             .proactive, scope: "items"
         ) { try await client.fetchItems(validator: $0) }
@@ -1039,7 +1061,6 @@ struct JarvisProactiveArea: View {
             .proactive, scope: "all-items"
         ) { try await client.fetchAllItems(validator: $0) }
 
-        async let statusDone: Void = consumeStatus(statusRepository, client: client, force: force)
         async let openDone: Void = consumeOpenItems(openItemsRepository, force: force)
         async let allDone: Void = consumeAllItems(allItemsRepository, force: force)
         _ = await (statusDone, openDone, allDone)
@@ -1048,9 +1069,11 @@ struct JarvisProactiveArea: View {
     private func consumeStatus(
         _ repository: JarvisRepository<JarvisProactiveStatus>,
         client: JarvisProactiveClient,
-        force: Bool
+        force: Bool,
+        refreshRuns: Bool
     ) async {
         var last = loadedStatus
+        var needsRuns = refreshRuns
         for await update in repository.updates(force: force) {
             if Task.isCancelled { return }
             switch update {
@@ -1059,7 +1082,7 @@ struct JarvisProactiveArea: View {
                 status = .loaded(value)
                 statusRefreshFailure = nil
                 if runChanged, runsLoaded || selectedTab == .checks {
-                    await loadRuns(client, force: true)
+                    needsRuns = true
                 }
                 // A finished check can change the wake log, Outreach, Inbox, watches and the Home briefing, so they
                 // read again once it has settled, not only when Check now was tapped.
@@ -1079,7 +1102,10 @@ struct JarvisProactiveArea: View {
             case .failed(let error, let cached):
                 settingsModel.noteExternalAccessError(error)
                 let failure = JarvisInsightsFailure(error)
-                if let cached {
+                if JarvisReadFailure.withdrawsValue(error) {
+                    status = .failed(failure)
+                    statusRefreshFailure = nil
+                } else if let cached {
                     status = .loaded(cached)
                     statusRefreshFailure = failure
                 } else if last != nil {
@@ -1089,6 +1115,7 @@ struct JarvisProactiveArea: View {
                 }
             }
         }
+        if needsRuns, !Task.isCancelled { await loadRuns(client, force: true) }
     }
 
     private func consumeOpenItems(
@@ -1107,7 +1134,10 @@ struct JarvisProactiveArea: View {
             case .refreshing:
                 break
             case .failed(let error, let cached):
-                if let cached {
+                if JarvisReadFailure.withdrawsValue(error) {
+                    openItems = []
+                    openItemsLoaded = false
+                } else if let cached {
                     openItems = cached
                     openItemsLoaded = true
                 }
@@ -1132,7 +1162,10 @@ struct JarvisProactiveArea: View {
             case .refreshing:
                 break
             case .failed(let error, let cached):
-                if let cached {
+                if JarvisReadFailure.withdrawsValue(error) {
+                    allItems = []
+                    allItemsLoaded = false
+                } else if let cached {
                     allItems = cached
                     allItemsLoaded = true
                 }
@@ -1155,7 +1188,10 @@ struct JarvisProactiveArea: View {
             case .refreshing:
                 break
             case .failed(let error, let cached):
-                if let cached {
+                if JarvisReadFailure.withdrawsValue(error) {
+                    runs = []
+                    runsLoaded = false
+                } else if let cached {
                     runs = cached
                     runsLoaded = true
                 }
@@ -1174,10 +1210,7 @@ struct JarvisProactiveArea: View {
         do {
             try await client.checkNow()
             checkFeedback = .started
-            await loadAll(client, force: true)
-            if selectedTab == .checks || runsLoaded {
-                await loadRuns(client, force: true)
-            }
+            await loadAll(client, force: true, refreshRuns: selectedTab == .checks || runsLoaded)
             wakesToken += 1
         } catch JarvisClientError.rateLimited(let wait) {
             checkFeedback = .limited
@@ -1194,21 +1227,25 @@ struct JarvisProactiveArea: View {
         togglingPause = true
         actionFailure = nil
         defer { togglingPause = false }
-        await settingsModel.settle()
         do {
-            if currentlyActive {
-                let current = try await client.settings()
-                var patch = JarvisProactiveSettingsPatch(expectedRevision: current.revision)
-                patch.paused = true
-                _ = try await client.updateSettings(patch)
-            } else if status.background?.enabled == false {
-                _ = try await client.setBackgroundEnabled(true)
-            } else {
-                let current = try await client.settings()
-                var patch = JarvisProactiveSettingsPatch(expectedRevision: current.revision)
-                patch.paused = false
-                _ = try await client.updateSettings(patch)
+            // For the sign-in Dan tapped in: after another one nothing more is sent, and neither answer is shown.
+            let current: Void? = try await client.forCurrentSignIn {
+                await settingsModel.settle()
+                if currentlyActive {
+                    let current = try await client.settings()
+                    var patch = JarvisProactiveSettingsPatch(expectedRevision: current.revision)
+                    patch.paused = true
+                    _ = try await client.updateSettings(patch)
+                } else if status.background?.enabled == false {
+                    _ = try await client.setBackgroundEnabled(true)
+                } else {
+                    let current = try await client.settings()
+                    var patch = JarvisProactiveSettingsPatch(expectedRevision: current.revision)
+                    patch.paused = false
+                    _ = try await client.updateSettings(patch)
+                }
             }
+            guard current != nil else { return }
             await JarvisAppCache.invalidate(.proactive, scope: "status")
             await loadAll(client, force: true)
             await settingsModel.load(force: true)
@@ -1691,7 +1728,6 @@ private struct JarvisProactiveInboxSection: View {
         let isActive: Bool
     }
 
-    let notesClient: JarvisNotesClient
     let language: JarvisAppLanguage
     let refreshToken: Int
     /// Typed into the floating bar by the page; filters the loaded notes.
@@ -1713,7 +1749,6 @@ private struct JarvisProactiveInboxSection: View {
         searchText: String,
         onOpenNote: @escaping (String) -> Void
     ) {
-        self.notesClient = notesClient
         self.language = language
         self.refreshToken = refreshToken
         self.searchText = searchText
@@ -1852,10 +1887,10 @@ private struct JarvisProactiveInboxSection: View {
         .task(id: LoadKey(scope: model.scope, token: refreshToken + localReload, isActive: scenePhase == .active)) {
             guard scenePhase == .active else { return }
             await model.loadItems()
-            if showsClosed { await model.loadClosedItems() }
         }
-        .task(id: showsClosed) {
-            if showsClosed { await model.loadClosedItems() }
+        .task(id: showsClosed ? LoadKey(scope: model.scope, token: refreshToken + localReload, isActive: scenePhase == .active) : nil) {
+            guard scenePhase == .active, showsClosed else { return }
+            await model.loadClosedItems()
         }
         .onChange(of: searchText, initial: true) { _, value in
             if model.searchText != value { model.searchText = value }

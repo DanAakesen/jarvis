@@ -4,12 +4,40 @@ import JarvisCore
 
 // Synthetic peer: a scripted media stack and broker. No microphone, camera, network or WebRTC library.
 
+// A test's reading is asked for and answered at once, so it always belongs to the current reset.
+extension LiveSendReadiness {
+    mutating func read(_ records: [LiveStatsRecord]) { read(records, generation: generation) }
+}
+
 @MainActor
 final class FakeMedia: LiveMedia {
     enum Failure: Error { case rejected }
 
     var offerSDP: String?
     var applyError: Error?
+    var onSendReadiness: (@MainActor (LiveSendReadiness) -> Void)?
+    private var readiness = LiveSendReadiness()
+
+    /// Moves send readiness the way the native adapter does and tells the session.
+    func report(_ change: (inout LiveSendReadiness) -> Void) {
+        change(&readiness)
+        onSendReadiness?(readiness)
+    }
+
+    /// The system's interruption source this media follows; a rig gives all its medias the same one.
+    var system = LiveAudioInterruption()
+    /// What the session asked to be told, kept so a test can call it late.
+    private(set) var interruptionFollower: (@MainActor (Bool) -> Void)?
+    private var unfollow: (@MainActor () -> Void)?
+    func followAudioInterruption(_ follower: @escaping @MainActor (Bool) -> Void) {
+        interruptionFollower = follower
+        unfollow = system.follow(follower)
+    }
+    func awaitFreshAudio() { report { $0.awaitAudio() } }
+
+    static func sentAudio(_ packets: Double) -> [LiveStatsRecord] {
+        [LiveStatsRecord(type: "outbound-rtp", kind: "audio", numbers: ["packetsSent": packets])]
+    }
     private(set) var offers: [String] = []
     private(set) var appliedAnswers: [String] = []
     /// Every call to `setMicrophoneEnabled`, in order. A new libwebrtc audio track starts enabled.
@@ -74,10 +102,14 @@ final class FakeMedia: LiveMedia {
         flowReads += 1
         return flowSamples.isEmpty ? nil : flowSamples.removeFirst()
     }
-    func releaseAudio() { isAudioReleased = true }
+    func releaseAudio() {
+        isAudioReleased = true
+        unfollow?()
+    }
     func close() {
         isClosed = true
         attached = nil
+        unfollow?()
     }
 }
 
@@ -86,6 +118,9 @@ final class FakeBroker: LiveBroker {
     var replies: [LiveConnectOutcome] = []
     var holdsReplies = false
     private(set) var offers: [String] = []
+    /// The conversation each offer asked to return to, in the order the offers were made; nil is a new call.
+    private(set) var resumes: [String?] = []
+    private(set) var drops = 0
     /// The `share` each offer declared, in the order the offers were made; nil is an audio-only offer.
     private(set) var shares: [LiveShareSource?] = []
     /// Whether each offer asked for a video reservation, in the order the offers were made.
@@ -98,15 +133,19 @@ final class FakeBroker: LiveBroker {
     var waitingCount: Int { waiting.count }
 
     func connect(
-        offerSDP: String, share: LiveShareSource?, reserveVideo: Bool, homeBriefing: JarvisHomeBriefingRef?
+        offerSDP: String, share: LiveShareSource?, reserveVideo: Bool, homeBriefing: JarvisHomeBriefingRef?, resume: String?,
+        onlyIfIdle: Bool
     ) async -> LiveConnectOutcome {
         offers.append(offerSDP)
+        resumes.append(resume)
         shares.append(share)
         reserves.append(reserveVideo)
         briefings.append(homeBriefing)
         if holdsReplies { return await withCheckedContinuation { waiting.append($0) } }
         return replies.isEmpty ? .fallback("create_failed") : replies.removeFirst()
     }
+
+    func drop() { drops += 1 }
 
     func send(_ frame: LiveControlFrame) { sent.append(frame) }
 
@@ -257,6 +296,26 @@ final class SimulatedVoicePath: LiveTypedChannel {
     }
 }
 
+/// A wait the test ends by hand, in place of a real one. A cancelled waiter simply goes.
+@MainActor
+final class ManualDeadline {
+    private var waiting: [AsyncStream<Void>.Continuation] = []
+
+    func wait() async {
+        let (stream, continuation) = AsyncStream<Void>.makeStream()
+        waiting.append(continuation)
+        for await _ in stream {}
+    }
+
+    func expire() async {
+        for _ in 0..<20 { await Task.yield() }
+        let due = waiting
+        waiting = []
+        due.forEach { $0.finish() }
+        for _ in 0..<20 { await Task.yield() }
+    }
+}
+
 @MainActor
 final class Rig {
     let broker = FakeBroker()
@@ -267,10 +326,14 @@ final class Rig {
     var react: ((LivePeerEvent) -> Void)?
     /// Every media made from now on holds its offer until `releaseOffer()`.
     var holdsOffers = false
+    /// The one interruption source every media of this rig follows.
+    let system = LiveAudioInterruption()
     private(set) var session: LivePeerSession!
     private var requestCount = 0
 
     var media: FakeMedia { medias[medias.count - 1] }
+    /// Stands for the wait for Dan's audio to go out.
+    let audioDeadline = ManualDeadline()
 
     init(
         requestIDs: [String]? = nil, typed channel: (any LiveTypedChannel)? = nil, typedOwner: String? = nil,
@@ -281,6 +344,7 @@ final class Rig {
             makeMedia: { [unowned self] in
                 let media = FakeMedia()
                 media.holdsOffer = holdsOffers
+                media.system = system
                 medias.append(media)
                 return media
             },
@@ -292,6 +356,7 @@ final class Rig {
             },
             typedOwner: typedOwner,
             typedOwnerEpoch: typedOwnerEpoch,
+            audioDeadline: { [audioDeadline] in await audioDeadline.wait() },
             onEvent: { [unowned self] in
                 events.append($0)
                 react?($0)

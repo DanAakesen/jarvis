@@ -195,7 +195,6 @@ struct JarvisSettingsModelsPage: View {
 
     let model: JarvisSettingsSaveModel
     let language: JarvisAppLanguage
-    var initialSection: Section = .models
     var startsDetailedRequest = false
     var client: JarvisSettingsClient? = nil
     var activityClient: JarvisClient? = nil
@@ -228,7 +227,6 @@ struct JarvisSettingsModelsPage: View {
     ) {
         self.model = model
         self.language = language
-        self.initialSection = initialSection
         self.startsDetailedRequest = startsDetailedRequest
         self.client = client
         self.activityClient = activityClient
@@ -315,6 +313,8 @@ struct JarvisSettingsModelsPage: View {
         }
         .scrollDismissesKeyboard(.interactively)
         .refreshable { await refreshAll(bypassCaches: true) }
+        // The tab bar is this page's own panel, so the area sits inside it.
+        .jarvisDockArea()
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: theme.spacing.small) {
                 if model.undoSteps != nil {
@@ -354,6 +354,7 @@ struct JarvisSettingsModelsPage: View {
                 }
             }
         }
+        .jarvisOwnsDockArea()
         .jarvisPageBackground()
         .onAppear {
             deploymentsController.setSceneActive(scenePhase == .active)
@@ -385,10 +386,12 @@ struct JarvisSettingsModelsPage: View {
             } else if phase == .active {
                 if deploymentsController.hasDeferredVerifiedRefresh {
                     Task { await refreshDeferredIfNeeded() }
+                    Task { await reloadPiSelections() }
                 } else if deploymentsController.hasPendingApproval {
                     Task { await refreshAll(bypassCaches: true, requireVisible: true) }
+                } else {
+                    Task { await reloadPiSelections() }
                 }
-                Task { await reloadPiSelections() }
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .jarvisSettingsChanged)) { _ in
@@ -552,9 +555,9 @@ struct JarvisSettingsModelsPage: View {
             onRefreshSettings: onRefreshSettings,
             onEnsureSettingsFresh: onEnsureSettingsFresh
         )
-        _ = await (piRefresh, piBackgroundRefresh, deploymentsRefresh)
-        await owner?.loadPiBudget()
-        await owner?.loadVoice()
+        async let budget: Void? = owner?.loadPiBudget()
+        async let voice: Void? = owner?.loadVoice()
+        _ = await (piRefresh, piBackgroundRefresh, deploymentsRefresh, budget, voice)
     }
 
     /// Reads both PI selections again after a change elsewhere, leaving an unsaved choice alone.

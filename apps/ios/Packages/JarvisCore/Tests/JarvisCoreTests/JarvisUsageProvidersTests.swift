@@ -562,6 +562,54 @@ final class JarvisUsageProvidersTests: XCTestCase {
     }
 
     @MainActor
+    func testReturningDuringCancelledAzureReadRetriesOnceAndKeepsTheWarmResult() async throws {
+        let day = try XCTUnwrap(JarvisUsageDates.instant("2026-12-13T11:00:00Z"))
+        let store = JarvisProviderUsageStore(clock: { day })
+        let (account, gate) = try makeGatedClient()
+        let key = JarvisProviderUsageStore.AzureKey(period: .currentMonth, groupBy: "service")
+        let leaving = startAzureRead(store, key, account, now: day, force: false)
+        try await waitForRead(on: gate)
+        let returning = startAzureRead(store, key, account, now: day, force: false)
+        await Task.yield()
+        leaving.cancel()
+        await gate.release(.failure(CancellationError()))
+        await leaving.value
+        try await waitForRead(on: gate)
+        await gate.release(.success(HTTPResponse(statusCode: 200, body: Data(azureBody(total: 70).utf8))))
+        await returning.value
+        let warm = startAzureRead(store, key, account, now: day.addingTimeInterval(1), force: false)
+        await Task.yield()
+        await warm.value
+        let count = await gate.requests
+        XCTAssertEqual(count, 2)
+        XCTAssertEqual(store.azureSlot(key, for: account).value?.bill.value?.total, 70)
+        let pull = startAzureRead(store, key, account, now: day.addingTimeInterval(2), force: true)
+        try await waitForRead(on: gate)
+        await gate.release(.success(HTTPResponse(statusCode: 200, body: Data(azureBody(total: 71).utf8))))
+        await pull.value
+        XCTAssertEqual(store.azureSlot(key, for: account).value?.bill.value?.total, 71)
+    }
+
+    @MainActor
+    func testAzureRefusalRemovesThePreviousBill() async throws {
+        let day = try XCTUnwrap(JarvisUsageDates.instant("2026-12-13T11:00:00Z"))
+        let store = JarvisProviderUsageStore(clock: { day })
+        let (account, gate) = try makeGatedClient()
+        let key = JarvisProviderUsageStore.AzureKey(period: .currentMonth, groupBy: "service")
+        let first = startAzureRead(store, key, account, now: day)
+        try await waitForRead(on: gate)
+        await gate.release(.success(HTTPResponse(statusCode: 200, body: Data(azureBody(total: 70).utf8))))
+        await first.value
+        let second = startAzureRead(store, key, account, now: day)
+        try await waitForRead(on: gate)
+        await gate.release(.success(HTTPResponse(statusCode: 403)))
+        await second.value
+        let slot = store.azureSlotOrSamePeriod(key, for: account, now: day)
+        XCTAssertNil(slot.value)
+        XCTAssertEqual(slot.failure, .signInRequired)
+    }
+
+    @MainActor
     func testACancelledReadLeavesTheHeldFigureAndClearsLoading() async throws {
         // The fixture bill belongs to this local day. A different day correctly discards it before the read.
         let day = try XCTUnwrap(JarvisUsageDates.instant("2026-12-13T11:00:00Z"))
@@ -805,11 +853,13 @@ private func startGitHubRead(
 
 /// Holds each request until the test lets it end, so a read can finish after the account has changed.
 private actor GatedTransport: HTTPTransport {
+    private(set) var requests = 0
     private var waiting: [CheckedContinuation<HTTPResponse, Error>] = []
     var pending: Int { waiting.count }
 
     func send(_ request: HTTPRequest) async throws -> HTTPResponse {
-        try await withCheckedThrowingContinuation { waiting.append($0) }
+        requests += 1
+        return try await withCheckedThrowingContinuation { waiting.append($0) }
     }
 
     func release(_ result: Result<HTTPResponse, Error>) {

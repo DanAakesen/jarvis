@@ -2,271 +2,53 @@ import JarvisCore
 import SwiftUI
 import WidgetKit
 
+// What the complications read: the snapshots the Watch app saved in the App Group. A complication never calls the
+// network. The widget extension and the Watch app compile this file; the app uses it in its DEBUG previews.
+
 struct WatchEntry: TimelineEntry {
     var date: Date
     var health: WatchHealthSnapshot?
     var dashboard: WatchDashboardSnapshot? = nil
-    var dashboardStale = false
+    /// Read by the widget when its timeline was made; dropped once it is old.
+    var battery: WatchBatteryReading? = nil
 }
 
 enum WatchComplicationKind {
-    static let steps = "jarvis.watch.health"
+    // Kinds kept from the earlier complications, so a placed one updates where it stands.
+    static let today = "jarvis.watch.health"
+    static let tasks = "jarvis.watch.tasks"
+    static let dictate = "jarvis.watch.dictate"
+    static let fat = "jarvis.watch.body-fat"
+    static let talk = "jarvis.watch.voice"
+    static let logLift = "jarvis.watch.logLift"
+    static let briefing = "jarvis.watch.home"
+    static let date = "jarvis.watch.date"
+    static let weight = "jarvis.watch.weight"
+    static let lean = "jarvis.watch.lean"
+    static let nextTask = "jarvis.watch.next-task"
+    static let healthCard = "jarvis.watch.health-card"
 }
 
-struct WatchMacroBar: View {
-    let label: String
-    let consumed: Double?
-    let goal: Double?
-    var compact = false
-    var partial = false
-    private var validConsumed: Double? { consumed.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil } }
-    private var validGoal: Double? { goal.flatMap { $0.isFinite && $0 > 0 ? $0 : nil } }
-    private var nutritionAccessibilityValue: String {
-        guard let consumed = validConsumed else { return "Unavailable" }
-        let amount: String = "\(consumed.formatted()) grams"
-        let goalDescription: String
-        if let goal = validGoal {
-            goalDescription = " of \(goal.formatted()) grams"
-        } else {
-            goalDescription = ", goal unavailable"
-        }
-        let prefix: String = partial ? "At least " : ""
-        let caveat: String = partial ? ", lower-bound intake: some logged meals are missing this nutrient" : ""
-        return prefix + amount + goalDescription + caveat
-    }
-    var body: some View {
-        HStack(spacing: compact ? 4 : 7) {
-            Text(label + (partial ? "*" : "")).font(.system(size: compact ? 10 : 12, weight: .semibold, design: .rounded))
-                .frame(width: compact ? 31 : 39, alignment: .leading)
-            if let consumed = validConsumed {
-                if let validGoal {
-                    GeometryReader { proxy in
-                        let count = compact ? 16 : 20
-                        let gap: CGFloat = 2
-                        let width = max(0, (proxy.size.width - gap * CGFloat(count - 1)) / CGFloat(count))
-                        let fraction = min(1, max(0, consumed / validGoal))
-                        HStack(spacing: gap) {
-                            ForEach(0..<count, id: \.self) { index in
-                                let fill = min(1, max(0, fraction * Double(count) - Double(index)))
-                                RoundedRectangle(cornerRadius: 1)
-                                    .fill(.white.opacity(0.18))
-                                    .overlay(alignment: .leading) {
-                                        RoundedRectangle(cornerRadius: 1).fill(JarvisPalette.shared.primaryDarkColor)
-                                            .frame(width: width * CGFloat(fill))
-                                    }
-                                    .frame(width: width)
-                            }
-                        }
-                    }.frame(height: compact ? 9 : 13)
-                } else {
-                    Text("No goal").font(.caption2).foregroundStyle(JarvisTextTone.secondary.style)
-                    Spacer(minLength: 0)
-                }
-                Text("\(partial ? "≥" : "")\((partial ? floor(consumed) : consumed).formatted(.number.precision(.fractionLength(0))))g")
-                    .font(.system(size: compact ? 10 : 12, weight: .medium, design: .rounded))
-                    .lineLimit(1).minimumScaleFactor(0.7)
-            } else {
-                Text("—").foregroundStyle(JarvisTextTone.secondary.style)
-                Spacer(minLength: 0)
-            }
-        }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(label == "CARB" ? "Carbohydrates" : label == "PROT" ? "Protein" : "Fat")
-        .accessibilityValue(nutritionAccessibilityValue)
-    }
-}
+extension WatchEntry {
+    /// The dashboard's time zone decides what "today" is for the calendar; the Watch's own when there is none.
+    var calendar: Calendar { WatchDay.calendar(timeZoneID: dashboard?.timeZoneID) }
 
-struct WatchBriefText: View {
-    let text: String
-    let highlightedTerms: [String]
-    var lines: Int? = 4
-    var compact = false
-    private var phrase: AttributedString {
-        var result = AttributedString(text)
-        result.foregroundColor = .white
-        for term in highlightedTerms where !term.isEmpty {
-            if let range = result.range(of: term, options: [.caseInsensitive]) {
-                result[range].foregroundColor = JarvisPalette.shared.primaryDarkColor
-            }
-        }
-        return result
+    /// Yesterday's numbers are not today's: before the first reading of the day a health value is unavailable.
+    var todayHealth: WatchHealthSnapshot? {
+        health.flatMap { WatchDay.isSameDay(date, $0.dayStart, timeZoneID: dashboard?.timeZoneID) ? $0 : nil }
     }
-    var body: some View {
-        Text(phrase).font(compact ? .system(size: 14, weight: .medium, design: .rounded) : .system(.body, design: .rounded, weight: .medium))
-            .lineLimit(lines).frame(maxWidth: .infinity, alignment: .leading)
-    }
-}
 
-struct WatchBodyFatChart: View {
-    let dates: [Date]
-    let percentages: [Double]
-    var showDates = true
-    var compact = false
-    private var values: [Double] { percentages.filter { $0.isFinite && (0...100).contains($0) } }
-    private var lower: Double { max(0, floor(((values.min() ?? 0) - 1) / 5) * 5) }
-    private var upper: Double { min(100, max(lower + 5, ceil(((values.max() ?? 0) + 1) / 5) * 5)) }
-    var body: some View {
-        VStack(spacing: 3) {
-            JarvisThemeHStack(spacing: .xSmall) {
-                VStack(alignment: .trailing, spacing: 0) {
-                    Text(percent(upper))
-                    Spacer(minLength: 0)
-                    if !compact {
-                        Text(percent((lower + upper) / 2))
-                        Spacer(minLength: 0)
-                    }
-                    Text(percent(lower))
-                }.font(.system(size: 9, weight: .medium, design: .rounded)).foregroundStyle(JarvisTextTone.secondary.style)
-                Canvas { [accent = JarvisPalette.shared.primaryDarkColor] context, size in
-                    let inset: CGFloat = 3
-                    let width = max(0, size.width - 2 * inset)
-                    let height = max(0, size.height - 2 * inset)
-                    for fraction in [CGFloat(0), 0.5, 1] {
-                        let y = inset + height * fraction
-                        var guide = Path()
-                        guide.move(to: CGPoint(x: inset, y: y))
-                        guide.addLine(to: CGPoint(x: inset + width, y: y))
-                        context.stroke(guide, with: .color(.white.opacity(0.28)),
-                                       style: StrokeStyle(lineWidth: 0.6, dash: [3, 3]))
-                    }
+    var todayDashboard: WatchDashboardSnapshot? {
+        dashboard.flatMap { WatchDay.isSameDay(date, $0.dayStart, timeZoneID: dashboard?.timeZoneID) ? $0 : nil }
+    }
 
-                    guard !values.isEmpty, dates.count == percentages.count, values.count == percentages.count else { return }
-                    let start = dates.first?.timeIntervalSince1970 ?? 0
-                    let interval = (dates.last?.timeIntervalSince1970 ?? start) - start
-                    let points = zip(dates, values).map { date, value in
-                        CGPoint(x: inset + width * CGFloat(interval > 0 ? (date.timeIntervalSince1970 - start) / interval : 0.5),
-                                y: inset + height * CGFloat(1 - (value - lower) / (upper - lower)))
-                    }
-                    var line = Path()
-                    guard let first = points.first, let last = points.last else { return }
-                    line.move(to: first)
-                    points.dropFirst().forEach { line.addLine(to: $0) }
-                    if points.count > 1 {
-                        var area = line
-                        area.addLine(to: CGPoint(x: last.x, y: inset + height))
-                        area.addLine(to: CGPoint(x: first.x, y: inset + height))
-                        area.closeSubpath()
-                        context.fill(area, with: .linearGradient(
-                            Gradient(colors: [accent.opacity(0.28), .clear]),
-                            startPoint: CGPoint(x: 0, y: inset), endPoint: CGPoint(x: 0, y: inset + height)))
-                    }
-                    context.stroke(line, with: .color(accent),
-                                   style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round))
-                    for point in points {
-                        context.fill(Path(ellipseIn: CGRect(x: point.x - 1.7, y: point.y - 1.7, width: 3.4, height: 3.4)),
-                                     with: .color(.white))
-                    }
-                }
-            }
-            if showDates, let first = dates.first, let last = dates.last {
-                HStack {
-                    Text(first, format: .dateTime.month(.abbreviated).day())
-                    Spacer()
-                    if first != last { Text(last, format: .dateTime.month(.abbreviated).day()) }
-                }.font(compact ? .system(size: 9, weight: .medium, design: .rounded) : .caption2).foregroundStyle(JarvisTextTone.secondary.style)
-            }
-        }.accessibilityHidden(true)
-    }
-    private func percent(_ value: Double) -> String {
-        value.formatted(.number.precision(.fractionLength(0...1))) + "%"
-    }
-}
-enum WatchDashboardFormatting {
-    static func day(_ value: String) -> Date? {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.calendar = Calendar(identifier: .gregorian)
-        formatter.dateFormat = "yyyy-MM-dd"
-        return formatter.date(from: String(value.prefix(10)))
-    }
-    /// "Dec 11" for a `yyyy-MM-dd` day; any other text is shown unchanged.
-    static func dayLabel(_ value: String) -> String {
-        day(value)?.formatted(.dateTime.month(.abbreviated).day()) ?? value
-    }
-    static func percentage(_ value: Double) -> String {
-        value.formatted(.number.precision(.fractionLength(1))) + "%"
-    }
-    static func isPartialNutrient(_ label: String, in names: [String]) -> Bool {
-        let aliases: Set<String>
-        switch label {
-        case "CARB": aliases = ["carbohydrate_grams", "carbohydrates_grams", "carbohydrates", "carbs"]
-        case "PROT": aliases = ["protein_grams", "protein"]
-        default: aliases = ["fat_grams", "fat"]
-        }
-        return names.contains { aliases.contains($0.lowercased()) }
-    }
-}
+    var taskRing: WatchTaskRing? { WatchTaskRing(summary: health?.taskSummary, now: date) }
 
-struct WatchHealthView: View {
-    let entry: WatchEntry
-    /// Yesterday's count is not today's steps; before the first reading of the day the value is unavailable.
-    private var health: WatchHealthSnapshot? {
-        entry.health.flatMap { Calendar.current.isDate(entry.date, inSameDayAs: $0.dayStart) ? $0 : nil }
+    /// Counts not read from the iPhone for two hours are drawn dimmed.
+    var countsAreOld: Bool {
+        guard let read = health?.newestReadAt ?? health?.generatedAt else { return false }
+        return date.timeIntervalSince(read) >= 7_200
     }
-    private func number(_ value: Int?) -> String { value.map { $0.formatted() } ?? "—" }
-    var body: some View {
-        JarvisThemeVStack(alignment: .leading, spacing: .xxSmall) {
-            Text(number(health?.steps))
-                .font(.system(size: 34, weight: .bold, design: .rounded))
-                .minimumScaleFactor(0.75).lineLimit(1)
-            WatchStepsChart(
-                values: health?.steps == nil ? [] : health?.cumulativeSteps ?? [],
-                goal: health?.stepGoal
-            ).frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(health?.steps != nil
-            ? "Daily steps \(number(health?.steps)), target \(number(health?.stepGoal))."
-            : "Steps unavailable. Open Jarvis on iPhone.")
-    }
-}
-struct WatchStepsChart: View {
-    var values: [Int]
-    var goal: Int? = nil
-    var body: some View {
-        Canvas { [accent = JarvisPalette.shared.primaryDarkColor, goalColor = JarvisPalette.shared.secondaryDarkColor] context, size in
-            let plot = WatchStepsPlot(values: values, goal: goal)
-            let inset: CGFloat = 1
-            let width = max(0, size.width - 2 * inset)
-            let height = max(0, size.height - 2 * inset)
-            let baseline = inset + height
-            if let target = plot.goalHeight {
-                var reference = Path()
-                let y = baseline - height * target
-                reference.move(to: CGPoint(x: inset, y: y))
-                reference.addLine(to: CGPoint(x: inset + width, y: y))
-                context.stroke(reference, with: .color(goalColor.opacity(0.8)),
-                               style: StrokeStyle(lineWidth: 0.7, dash: [3, 2]))
-            }
-            guard !plot.values.isEmpty, width > 0, height > 0 else { return }
-            let points = plot.values.enumerated().map { index, value in
-                CGPoint(x: inset + width * CGFloat(index) / 23,
-                        y: baseline - height * value / plot.ceiling)
-            }
-            // Fine luminous stems follow the measured curve without adding future hours.
-            let lastX = points.last?.x ?? inset
-            let count = Int(width / 3)
-            for index in 0...max(0, count) {
-                let x = inset + CGFloat(index) * 3
-                guard x <= lastX, let value = plot.height(at: Double((x - inset) / width * 23)) else { continue }
-                let y = baseline - height * value
-                let rect = CGRect(x: x, y: y, width: 1.8, height: max(0, baseline - y))
-                context.fill(Path(roundedRect: rect, cornerRadius: 0.9),
-                             with: .linearGradient(
-                                Gradient(colors: [accent, accent.opacity(0.03)]),
-                                startPoint: CGPoint(x: x, y: y), endPoint: CGPoint(x: x, y: baseline)))
-            }
-            var line = Path()
-            if let first = points.first {
-                line.move(to: first)
-                points.dropFirst().forEach { line.addLine(to: $0) }
-                if points.count == 1 {
-                    context.fill(Path(ellipseIn: CGRect(x: first.x - 1, y: first.y - 1, width: 2, height: 2)),
-                                 with: .color(accent))
-                }
-            }
-            context.stroke(line, with: .color(accent),
-                           style: StrokeStyle(lineWidth: 1.6, lineCap: .round, lineJoin: .round))
-        }.accessibilityHidden(true)
-    }
+
+    var freshBattery: WatchBatteryReading? { battery.flatMap { $0.isFresh(at: date) ? $0 : nil } }
 }

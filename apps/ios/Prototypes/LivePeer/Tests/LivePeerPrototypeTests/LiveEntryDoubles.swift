@@ -94,6 +94,12 @@ final class FakeLiveSocket: WebSocketTransport, @unchecked Sendable {
         continuation.finish(throwing: Dropped())
     }
 
+    /// The host closes with its service-restart reason, and nothing it sent just before arrived.
+    func hostStops() {
+        lock.withLock { open = false }
+        continuation.finish(throwing: LiveHostStopping())
+    }
+
     /// Writes fail while the reader stays quiet: the host got nothing, or got it and the answer is lost.
     func failWrites() { lock.withLock { failsSends = true } }
 
@@ -120,11 +126,16 @@ enum HostFrames {
     /// `shares` is what the host advertises it will take on an offer; nil is a host from before that frame existed.
     /// `reserveVideo` is whether it also takes an offer that reserves video with nothing shared; nil leaves the key out.
     /// `homeBriefing` is the advertised `homeBriefingVersion`; nil leaves the key out, a host from before the handoff.
-    static func entry(max: Int = 65_536, shares: [String]? = nil, reserveVideo: Bool? = nil, homeBriefing: Int? = nil) -> String {
+    /// `onlyIfIdle` says the host can start a call only if no other one runs; nil leaves the key out, an older host.
+    static func entry(
+        max: Int = 65_536, shares: [String]? = nil, reserveVideo: Bool? = nil, homeBriefing: Int? = nil,
+        onlyIfIdle: Bool? = nil
+    ) -> String {
         let advertised = shares.map { #","shares":[\#($0.map { "\"\($0)\"" }.joined(separator: ","))]"# } ?? ""
         let reserve = reserveVideo.map { #","reserveVideo":\#($0)"# } ?? ""
         let briefing = homeBriefing.map { #","homeBriefingVersion":\#($0)"# } ?? ""
-        return #"{"type":"jarvis.live.entry","experimental":true,"scope":"iphone","maxSdpChars":\#(max)\#(advertised)\#(reserve)\#(briefing)}"#
+        let idle = onlyIfIdle.map { #","onlyIfIdle":\#($0)"# } ?? ""
+        return #"{"type":"jarvis.live.entry","experimental":true,"scope":"iphone","maxSdpChars":\#(max)\#(advertised)\#(reserve)\#(briefing)\#(idle)}"#
     }
 
     static func ready(session: String = "js-1", grant: String = "grant-1", epoch: Int = 1, video: Bool = false) -> String {
@@ -170,10 +181,15 @@ final class EntryRig {
     var nextSockets: [() -> FakeLiveSocket] = []
     var holdsOffers = false
     var holdsApply = false
+    var failsApply = false
+    /// Whether the host's entry says it can check that no other call runs. False is an older host.
+    var checksIdle = false
     /// While set, the entry's wait for the host to answer a hangup does not end by itself: the window in which the host
     /// has not answered yet, until `releaseHangupWait()` stands in for the wait running out.
     var holdsHangupWait = false
     private var hangupWaiting: [CheckedContinuation<Void, Never>] = []
+    let answerDeadline = ManualDeadline()
+    let audioDeadline = ManualDeadline()
     private(set) var call: LiveEntryCall!
 
     var session: LivePeerSession { call.session }
@@ -190,7 +206,8 @@ final class EntryRig {
         waiting.forEach { $0.resume() }
     }
 
-    init(owner: String = "owner-1", epoch: Int = 7) {
+    /// `recovery` stands for what the app keeps on the phone: a second rig on the same one is the app opened again.
+    init(owner: String = "owner-1", epoch: Int = 7, recovery: VoiceLiveRecovery? = nil) {
         call = LiveEntryCall(
             baseURL: Self.base,
             token: { [unowned self] in
@@ -201,7 +218,9 @@ final class EntryRig {
                 return try await provide()
             },
             transport: { [unowned self] in
-                let made = nextSockets.isEmpty ? FakeLiveSocket() : nextSockets.removeFirst()()
+                let made = nextSockets.isEmpty
+                    ? FakeLiveSocket(greeting: HostFrames.entry(onlyIfIdle: checksIdle ? true : nil))
+                    : nextSockets.removeFirst()()
                 sockets.append(made)
                 return made
             },
@@ -209,12 +228,16 @@ final class EntryRig {
                 let made = FakeMedia()
                 made.holdsOffer = holdsOffers
                 made.holdsApply = holdsApply
+                if failsApply { made.applyError = FakeMedia.Failure.rejected }
                 medias.append(made)
                 return made
             },
             typedOwner: owner,
             typedOwnerEpoch: epoch,
+            recovery: recovery,
             hangupWait: { [unowned self] in await self.waitForHangup() },
+            answerDeadline: { [answerDeadline] in await answerDeadline.wait() },
+            audioDeadline: { [audioDeadline] in await audioDeadline.wait() },
             onEvent: { [unowned self] in events.append($0) })
     }
 

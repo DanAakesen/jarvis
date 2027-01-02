@@ -4,15 +4,19 @@ import SwiftUI
 import UIKit
 
 enum JarvisControlMetrics {
+    /// The page-colour ring around a count on an icon's corner (`JarvisCountBadge`).
+    static let countBadgeRing: CGFloat = 1.5
     /// The hit target of an icon or menu button (44 pt); the visible button is `iconButtonVisible` (40 pt) with a
     /// 20 pt glyph (#2436). Every icon button, the floating plus and Search in the header share these.
     static let iconButtonDiameter: CGFloat = 44
     static let iconButtonVisible = CGFloat(JarvisDesignTokens.Size.iconButton)
+    /// The floating bar's height, and the drawn size of the large floating action beside it. Here rather than with the
+    /// shell's metrics, because the Voice activity extension compiles these controls without the shell.
+    static let floatingBarHeight: CGFloat = 46
     static let iconButtonGlyph = CGFloat(JarvisDesignTokens.Size.iconButtonGlyph)
     static let controlHeight = CGFloat(JarvisDesignTokens.Size.control)
     static let controlSmallHeight = CGFloat(JarvisDesignTokens.Size.controlSmall)
     static let hairline: CGFloat = 1
-    static var fallbackGlassTint: Color { JarvisDesignPalette.current.fillControl }
     static var controlInk: Color { JarvisDesignPalette.current.inkMuted }
     static let photoRemoveDiameter: CGFloat = 20
     static let photoRemoveGlyphSize: CGFloat = 10
@@ -26,12 +30,6 @@ enum JarvisControlMetrics {
     static let composerSurfaceFloor = 0.92
     static let voiceOrbStrokeWidth: CGFloat = 1.5
     static let labelledHorizontalPadding = CGFloat(JarvisDesignTokens.Space.s3)
-    static let labelledVerticalPadding: CGFloat = 6
-    static let periodSelectorHorizontalInset: CGFloat = 10
-    static let periodLensVerticalMargin: CGFloat = 6
-    static let periodLensMinimumHeight = JarvisSwiftUITheme.baseline.size.touchTarget - 2 * periodLensVerticalMargin
-    static let segmentedSelectionInset: CGFloat = 3
-    static let segmentedSelectionOpacity: Double = 0.08
     static let selectionPressScaleX: CGFloat = 0.97
     static let selectionPressScaleY: CGFloat = 0.94
     static let selectionResponseDuration: TimeInterval = 0.28
@@ -119,11 +117,6 @@ extension View {
     /// The same glass in any shape: list rows use it with their own corner pattern, so rows and buttons share one look.
     func jarvisGlassSurface<S: Shape>(in shape: S, tint: Color? = nil, hasAccentOutline: Bool = false) -> some View {
         modifier(JarvisGlassBackground(tint: tint, hasAccentOutline: hasAccentOutline, customShape: AnyShape(shape)))
-    }
-
-    /// Interactive glass in a capsule for the shared labelled buttons and tabs.
-    func jarvisGlassCapsule() -> some View {
-        modifier(JarvisGlassBackground(isInteractive: true))
     }
 
     /// Glass in a true circle for the shared icon and menu buttons.
@@ -697,6 +690,8 @@ struct JarvisIconButton: View {
     var isAccent = false
     /// A button that floats on its own above the page (the floating plus): the float shadow under its surface.
     var isFloating = false
+    /// A drawn 46 pt floating action (Mail's compose and reply).
+    var isLarge = false
     let action: () -> Void
 
     var body: some View {
@@ -731,7 +726,7 @@ struct JarvisIconButton: View {
         JarvisControlGlyph(
             systemImage: systemImage, text: text, badge: badge, isBusy: isBusy,
             isDisabled: isDisabled, isSelected: isSelected, tint: tint, showsBackground: showsBackground,
-            isPrimary: isPrimary, isAccent: isAccent, isFloating: isFloating
+            isPrimary: isPrimary, isAccent: isAccent, isFloating: isFloating, isLarge: isLarge
         )
     }
 }
@@ -852,6 +847,8 @@ enum JarvisButtonRole {
     case ghost
     /// Standard with critical text.
     case danger
+    /// The positive fill: a confirmation shown on the button that made it.
+    case positive
 }
 
 /// The text of a labelled control: optional leading icon or progress view, title, optional subtitle and chevron.
@@ -875,7 +872,7 @@ private struct JarvisLabelledContent: View {
     private var ink: Color {
         let palette = design.palette
         switch role {
-        case .primary: return palette.onAccent
+        case .primary, .positive: return palette.onAccent
         case .ghost: return isSelected ? palette.ink : palette.inkMuted
         case .danger: return palette.critical
         case .standard: return palette.ink
@@ -932,6 +929,8 @@ private struct JarvisLabelledContent: View {
                                       startPoint: .top, endPoint: .bottom))
         case .ghost:
             shape.fill(isSelected ? palette.fillSelected : Color.clear)
+        case .positive:
+            shape.fill(palette.positive)
         case .standard, .danger:
             shape.fill(isSelected ? palette.fillSelected : palette.fillControl)
                 .overlay { shape.strokeBorder(palette.line, lineWidth: JarvisControlMetrics.hairline) }
@@ -1538,6 +1537,7 @@ private struct JarvisControlGlyph: View {
     var isPrimary = false
     var isAccent = false
     var isFloating = false
+    var isLarge = false
 
     private var color: Color {
         let palette = design.palette
@@ -1569,8 +1569,8 @@ private struct JarvisControlGlyph: View {
             }
         }
         .padding(.horizontal, growsWithText ? theme.spacing.small : 0)
-        .frame(width: growsWithText ? nil : JarvisControlMetrics.iconButtonVisible, height: JarvisControlMetrics.iconButtonVisible)
-        .frame(minWidth: JarvisControlMetrics.iconButtonVisible)
+        .frame(width: growsWithText ? nil : visibleDiameter, height: visibleDiameter)
+        .frame(minWidth: visibleDiameter)
         .background {
             // A button floating on its own above the page is round; one in the page keeps the control corner.
             if isPrimary, isFloating {
@@ -1600,10 +1600,16 @@ private struct JarvisControlGlyph: View {
                     .accessibilityHidden(true)
             }
         }
-        .frame(width: growsWithText ? nil : JarvisControlMetrics.iconButtonDiameter, height: JarvisControlMetrics.iconButtonDiameter)
-        .frame(minWidth: JarvisControlMetrics.iconButtonDiameter)
+        .frame(width: growsWithText ? nil : hitDiameter, height: hitDiameter)
+        .frame(minWidth: hitDiameter)
         .contentShape(Rectangle())
     }
+
+    private var visibleDiameter: CGFloat {
+        isLarge ? JarvisControlMetrics.floatingBarHeight : JarvisControlMetrics.iconButtonVisible
+    }
+
+    private var hitDiameter: CGFloat { max(visibleDiameter, JarvisControlMetrics.iconButtonDiameter) }
 
     private var floatShadow: Color { .black.opacity(colorScheme == .dark ? 0.55 : 0.18) }
 }

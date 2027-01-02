@@ -382,17 +382,6 @@ public struct JarvisMemoryPage: Codable, Equatable, Sendable {
         self.rawCount = rawCount
         nextOffset = try container.decodeIfPresent(Int.self, forKey: .nextOffset) ?? offset + rawCount
     }
-
-    public func encode(to encoder: any Encoder) throws {
-        var container = encoder.container(keyedBy: CodingKeys.self)
-        try container.encode(items, forKey: .items)
-        try container.encode(count, forKey: .count)
-        try container.encode(limit, forKey: .limit)
-        try container.encode(offset, forKey: .offset)
-        try container.encode(hasMore, forKey: .hasMore)
-        try container.encode(rawCount, forKey: .rawCount)
-        try container.encode(nextOffset, forKey: .nextOffset)
-    }
 }
 
 public struct JarvisOwnerProfile: Codable, Equatable, Sendable {
@@ -897,17 +886,29 @@ public struct JarvisSettingsClient: Sendable {
         try await send(.get, path: ["me"], idempotent: true)
     }
 
-    public func signOut() async throws {
-        do {
-            try await client.revokeCurrentSession()
-        } catch {
-            throw Self.map(error)
-        }
+    /// Signs this device out. `leaving` runs first, while the session still authorises what the server must be told;
+    /// its requests and the revoke are sent only as the session being signed out. False when a newer sign-in replaced
+    /// it: the phone stays signed in.
+    @discardableResult
+    public func signOut(leaving: @escaping @Sendable () async -> Void = {}) async throws -> Bool {
+        try await endSession(after: leaving) { try await $0.revokeCurrentSession() }
     }
 
-    public func signOutAllDevices() async throws {
+    /// As `signOut(leaving:)`, for every device.
+    @discardableResult
+    public func signOutAllDevices(leaving: @escaping @Sendable () async -> Void = {}) async throws -> Bool {
+        try await endSession(after: leaving) { try await !$0.revokeAllSessions().keptNewerSignIn }
+    }
+
+    private func endSession(
+        after leaving: @escaping @Sendable () async -> Void,
+        revoke: @Sendable (JarvisClient) async throws -> Bool
+    ) async throws -> Bool {
         do {
-            _ = try await client.revokeAllSessions()
+            return try await client.forCurrentSignIn {
+                await leaving()
+                return try await revoke(client)
+            } ?? false
         } catch {
             throw Self.map(error)
         }
@@ -1147,7 +1148,6 @@ public enum JarvisSettingsLogic {
         }
         return proactiveRedirectSearchTerms.contains { candidate in
             let candidateTokens = searchTokens(candidate, locale: language.locale)
-            guard !candidateTokens.isEmpty else { return false }
             // Keep bare "watch" from hijacking Watch queries; require explicit "x" for "x watch".
             if candidateTokens == ["x", "watch"], !queryTokens.contains("x") {
                 return false
@@ -1178,7 +1178,6 @@ public enum JarvisSettingsLogic {
         text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: locale)
             .split { !$0.isLetter && !$0.isNumber }
             .map(String.init)
-            .filter { !$0.isEmpty }
     }
 
     private static func tokenMatchesWord(_ token: String, _ word: String) -> Bool {

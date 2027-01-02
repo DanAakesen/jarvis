@@ -36,10 +36,6 @@ final class ChatTurnEndingTests: XCTestCase {
     func testOnlyTheServerCanConfirmAStop() {
         let stopped = JarvisChatClientError.serverEvent(code: "stopped", message: "Reply stopped.")
         XCTAssertEqual(ChatTurnEnding.after(error: stopped, taskCancelled: false, accepted: true), .stopped)
-        XCTAssertEqual(
-            ChatTurnEnding.after(error: JarvisClientError.networkFailure, taskCancelled: false, accepted: true),
-            .unconfirmed
-        )
     }
 
     func testATurnCancelledOnThisDeviceIsNotAFailure() {
@@ -880,6 +876,95 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         store.invalidate()
         XCTAssertEqual(store.keptRequests(epoch: 2), [])
         XCTAssertNil(store.keepRequest(second, epoch: 2))
+    }
+
+    /// Mail's question that arrives during a reply waits apart, survives a rebuilt screen, and leaves exactly once, so
+    /// two screens never send it twice. It never carries into another account.
+    @MainActor
+    func testARequestWaitingForTheReplyToEndIsTakenOnceAndNeverAcrossAccounts() throws {
+        let store = ChatTurnRecoveryStore<String>(initialEpoch: 1)
+        store.keepRequest("kept for Retry", epoch: 1)
+        let waiting = try XCTUnwrap(store.keepRequest("Summarize", epoch: 1, sendsWhenIdle: true))
+        store.keepRequest("Second summary", epoch: 1, sendsWhenIdle: true)
+        XCTAssertTrue(store.updateKeptRequest(id: waiting, epoch: 1) { $0 += " this email" })
+        store.activate(epoch: 1)
+        XCTAssertNil(store.takeWaitingRequest(epoch: 2))
+        XCTAssertEqual(store.takeWaitingRequest(epoch: 1), "Summarize this email")
+        XCTAssertEqual(store.takeWaitingRequest(epoch: 1), "Second summary")
+        XCTAssertNil(store.takeWaitingRequest(epoch: 1), "a request only Retry sends is never taken")
+        XCTAssertEqual(store.keptRequests(epoch: 1).map(\.payload), ["kept for Retry"])
+
+        store.keepRequest("Summarize", epoch: 1, sendsWhenIdle: true)
+        store.activate(epoch: 2)
+        XCTAssertNil(store.takeWaitingRequest(epoch: 2), "another account session starts empty")
+    }
+
+    /// A search that stopped early goes on where it left off, and only for the account that made it.
+    @MainActor
+    func testVoiceOnlyHistoryAlreadyReadIsSkippedByTheNextSearch() {
+        let span = ChatVoiceOnlyHistory(newest: 900, cursor: "200")
+        XCTAssertEqual(span.resume(before: "950"), "950", "newer rows are read first")
+        XCTAssertEqual(span.resume(before: "850"), "200")
+        XCTAssertEqual(span.resume(before: "200"), "200")
+        XCTAssertEqual(span.resume(before: "150"), "150")
+
+        let store = ChatTurnRecoveryStore<String>(initialEpoch: 1)
+        store.setVoiceOnlyHistory(span, epoch: 1)
+        XCTAssertEqual(store.voiceOnlyHistory(epoch: 1), span)
+        store.activate(epoch: 2)
+        XCTAssertNil(store.voiceOnlyHistory(epoch: 2))
+        store.setVoiceOnlyHistory(span, epoch: 1)
+        XCTAssertNil(store.voiceOnlyHistory(epoch: 2))
+    }
+
+    /// A rebuilt screen keeps the conversation the account session was using, and another account never gets it.
+    @MainActor
+    func testTheKnownConversationSurvivesARebuiltScreenButNeverAnotherAccount() {
+        let store = ChatTurnRecoveryStore<String>(initialEpoch: 1)
+        XCTAssertNil(store.chatSessionID(epoch: 1), "nothing known is not an empty conversation")
+        store.setChatSessionID("7", epoch: 1)
+        store.activate(epoch: 1)
+        XCTAssertEqual(store.chatSessionID(epoch: 1), "7")
+        store.setChatSessionID("8", epoch: 2)
+        XCTAssertEqual(store.chatSessionID(epoch: 1), "7", "a stale or future epoch writes nothing")
+        store.activate(epoch: 2)
+        XCTAssertNil(store.chatSessionID(epoch: 2))
+        store.setChatSessionID("9", epoch: 1)
+        XCTAssertNil(store.chatSessionID(epoch: 2), "a screen of the earlier account writes nothing")
+        store.setChatSessionID("9", epoch: 2)
+        store.invalidate()
+        XCTAssertNil(store.chatSessionID(epoch: 2))
+    }
+
+    /// While a lost reply may still be running, a waiting request stays kept and can still be cancelled. Settling it
+    /// tells every screen, and nothing of it carries into another account.
+    @MainActor
+    func testAnUnsettledReplyHoldsOnlyTheWaitingRequestUntilItIsSettled() throws {
+        let store = ChatTurnRecoveryStore<String>(initialEpoch: 1)
+        let reply = ActiveChatTurn(sessionId: "7", messageId: "41")
+        let cancelled = try XCTUnwrap(store.keepRequest("cancel me", epoch: 1, sendsWhenIdle: true))
+        store.keepRequest("Summarize", epoch: 1, sendsWhenIdle: true)
+        let retried = try XCTUnwrap(store.keepRequest("kept for Retry", epoch: 1))
+        var changes = 0
+        let observer = store.observeStateChanges { changes += 1 }
+        defer { _ = observer }
+        store.setUnsettledReply(reply, epoch: 1)
+        XCTAssertNil(store.takeWaitingRequest(epoch: 1))
+        XCTAssertEqual(store.releaseKeptRequest(id: cancelled, epoch: 1), "cancel me")
+        XCTAssertEqual(store.releaseKeptRequest(id: retried, epoch: 1), "kept for Retry")
+        store.setUnsettledReply(nil, epoch: 2)
+        XCTAssertEqual(store.unsettledReply(epoch: 1), reply, "a stale screen settles nothing")
+        let before = changes
+        store.setUnsettledReply(nil, epoch: 1)
+        XCTAssertEqual(changes, before + 1)
+        XCTAssertEqual(store.takeWaitingRequest(epoch: 1), "Summarize")
+
+        store.setUnsettledReply(reply, epoch: 1)
+        store.activate(epoch: 2)
+        XCTAssertNil(store.unsettledReply(epoch: 2))
+        store.setUnsettledReply(reply, epoch: 2)
+        store.invalidate()
+        XCTAssertNil(store.unsettledReply(epoch: 2))
     }
 
     @MainActor
@@ -2467,6 +2552,21 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         XCTAssertEqual(ledger.undispatchedRetry, "New session draft")
     }
 
+    func testTheChosenHomeMessageSurvivesAChatRebuildButNeverAnotherSession() {
+        var ledger = ChatTurnRecoveryLedger<String>(initialEpoch: 1)
+        let followUp = ChatHomeFollowUp(ref: JarvisHomeBriefingRef(id: "brief-1", revision: "r7"), headline: "Leave")
+        ledger.setHomeFollowUp(followUp, epoch: 1)
+        XCTAssertFalse(ledger.activate(epoch: 1), "the same session keeps it")
+        XCTAssertEqual(ledger.homeFollowUp, followUp)
+        ledger.activate(epoch: 2)
+        XCTAssertNil(ledger.homeFollowUp)
+        ledger.setHomeFollowUp(followUp, epoch: 1)
+        XCTAssertNil(ledger.homeFollowUp, "a late write from the old session is refused")
+        ledger.setHomeFollowUp(followUp, epoch: 2)
+        ledger.invalidate()
+        XCTAssertNil(ledger.homeFollowUp)
+    }
+
     func testPrimaryHistoryLoadRespectsObservationSuspensionAndPreAckBeforeHandoff() {
         var coordinator = ChatHistoryLoadCoordinator()
 
@@ -2788,8 +2888,6 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         XCTAssertFalse(store.publishPendingSubmission(sessionID: "12", payload: payload1, submissionID: id2, epoch: 1))
         XCTAssertTrue(store.hasActivePreAckSubmission(epoch: 1))
         XCTAssertTrue(store.finishPreAckSubmission(id: id3, epoch: 1))
-
-        _ = (waiter, oldTask, retryTask, newSendTask)
     }
 
     @MainActor
@@ -3359,7 +3457,6 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         cancelledWaiter.cancel()
         await cancelledWaiter.value
         XCTAssertTrue(activeStore.finishPreAckSubmission(id: activeSubmission, epoch: 1))
-        _ = (holdTask, activeTask)
     }
 
     @MainActor

@@ -94,7 +94,6 @@ struct JarvisBarChart: View {
     let points: [JarvisChartPoint]
     var goal: Double?
     var highlightsLast = true
-    var unit = ""
     var height: CGFloat = 120
     @Environment(\.jarvisDesign) private var design
 
@@ -270,7 +269,7 @@ extension JarvisLegend {
 }
 
 /// Wraps its children onto new lines like text.
-private struct FlowLayout: Layout {
+struct FlowLayout: Layout {
     var spacing: CGFloat
     var lineSpacing: CGFloat
 
@@ -315,6 +314,112 @@ private struct FlowLayout: Layout {
             rows[rows.count - 1] = row
         }
         return rows
+    }
+}
+
+// MARK: - Queue flow
+
+/// Work through a queue (ScreenPhoneFactory `.flow`): what waits, the stages it passes with a column each and failing
+/// work in red on top, and what is done. A stage not counted reads a dash.
+struct JarvisQueueFlow: View {
+    struct Stage: Identifiable {
+        let id: String
+        let title: String
+        let count: Int?
+        var failing = 0
+    }
+
+    let queued: Int
+    let stages: [Stage]
+    let done: Int
+    let doneTitle: String
+    let accessibilityText: String
+    @Environment(\.jarvisDesign) private var design
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    var body: some View {
+        let palette = design.palette
+        Group {
+            if dynamicTypeSize.isAccessibilitySize {
+                VStack(spacing: 0) {
+                    JarvisKeyValueRow(label: "Queued", value: String(queued))
+                    ForEach(stages) { stage in
+                        JarvisKeyValueRow(
+                            label: stage.title, value: stage.count.map(String.init) ?? "–",
+                            tone: stage.failing > 0 ? .bad : nil)
+                    }
+                    JarvisKeyValueRow(label: doneTitle, value: String(done))
+                }
+                .padding(.horizontal, 12)
+            } else {
+                HStack(alignment: .top, spacing: 0) {
+                    end(queued, title: "Queued", color: palette.ink)
+                    divider
+                    HStack(alignment: .top, spacing: 0) {
+                        ForEach(stages) { column($0) }
+                    }
+                    .frame(maxWidth: .infinity)
+                    divider
+                    end(done, title: doneTitle, color: palette.positive)
+                }
+                .padding(.horizontal, 4)
+                .padding(.vertical, 9)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(accessibilityText)
+    }
+
+    private var divider: some View {
+        Rectangle().fill(design.palette.line).frame(width: 1)
+    }
+
+    private func end(_ value: Int, title: String, color: Color) -> some View {
+        let palette = design.palette
+        return VStack(spacing: 2) {
+            Spacer(minLength: 0)
+            Text(String(value))
+                .font(JarvisFont.font(size: 17, weight: value == 0 ? .regular : .semibold))
+                .monospacedDigit()
+                .foregroundStyle(value == 0 ? palette.inkFaint : color)
+            Spacer(minLength: 0)
+            Text(title).font(JarvisFont.font(size: 10.5)).foregroundStyle(palette.inkFaint).lineLimit(1)
+                .minimumScaleFactor(0.8)
+        }
+        .frame(width: 62)
+    }
+
+    private func column(_ stage: Stage) -> some View {
+        let palette = design.palette
+        let largest = max(stages.compactMap(\.count).max() ?? 0, 1)
+        let count = stage.count ?? 0
+        let failing = min(stage.failing, count)
+        func height(_ value: Int) -> CGFloat { value == 0 ? 0 : max(CGFloat(value) / CGFloat(largest), 0.09) * 28 }
+        return VStack(spacing: 0) {
+            Text(stage.count.map(String.init) ?? "–")
+                .font(JarvisFont.font(size: 12.5, weight: count == 0 ? .regular : .semibold))
+                .monospacedDigit()
+                .foregroundStyle(count == 0 ? palette.inkFaint : palette.ink)
+            VStack(spacing: 1) {
+                Spacer(minLength: 0)
+                if failing > 0 {
+                    UnevenRoundedRectangle(topLeadingRadius: 3, topTrailingRadius: 3).fill(palette.critical)
+                        .frame(width: 22, height: height(failing))
+                }
+                UnevenRoundedRectangle(topLeadingRadius: failing > 0 ? 0 : 3, topTrailingRadius: failing > 0 ? 0 : 3)
+                    .fill(palette.accent)
+                    .frame(width: 22, height: height(count - failing))
+            }
+            .frame(height: 30)
+            .frame(maxWidth: .infinity)
+            .overlay(alignment: .bottom) { Rectangle().fill(palette.lineStrong).frame(height: 1) }
+            .padding(.top, 2)
+            .padding(.bottom, 4)
+            Text(stage.title).font(JarvisFont.font(size: 10.5)).foregroundStyle(palette.inkFaint)
+                .lineLimit(1).minimumScaleFactor(0.7)
+        }
+        .frame(maxWidth: .infinity)
     }
 }
 

@@ -53,6 +53,7 @@ struct JarvisNoteEditorSheet: View {
                 client: client, copy: copy, initial: note, graph: graph,
                 onSaved: onSaved, onDeleted: onDeleted, onRelatedChanged: onRelatedChanged
             )
+            .jarvisDockExcluded()
         }
     }
 }
@@ -658,7 +659,6 @@ struct JarvisNoteEditSheet: View {
     @MainActor
     private func finish(path: String, confirmed: VaultNote? = nil) async {
         await JarvisAppCache.invalidateAll(.notes)
-        await JarvisAppCache.invalidateAll(.tasks)
         if baseline.path != path {
             await JarvisSharedNotes.shared.change(.init(.renameNote, from: baseline.path, to: path), client: client)
         }
@@ -1094,7 +1094,6 @@ struct JarvisNoteCreateSheet: View {
     @MainActor
     private func finish(path: String, confirmed: VaultNote? = nil) async {
         await JarvisAppCache.invalidateAll(.notes)
-        await JarvisAppCache.invalidateAll(.tasks)
         let refreshed: VaultNote
         do {
             if let confirmed { refreshed = confirmed } else { refreshed = try await client.readNote(path: path) }

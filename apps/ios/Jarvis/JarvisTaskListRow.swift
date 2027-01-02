@@ -15,10 +15,13 @@ struct JarvisTaskListRow: View {
     let identifier: String
     let onToggle: () -> Void
     let onOpen: () -> Void
+    var pin: JarvisTaskPinControl?
     @Environment(\.jarvisDesign) private var design
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
         let palette = design.palette
+        let wraps = typeSize.isAccessibilitySize
         HStack(spacing: JarvisTaskMetrics.gap) {
             RoundedRectangle(cornerRadius: JarvisTaskMetrics.markRadius, style: .continuous)
                 .fill(markColor)
@@ -39,23 +42,16 @@ struct JarvisTaskListRow: View {
                         Text(JarvisTaskTitle.formatted(task.text))
                             .font(JarvisFont.font(size: 14, weight: .medium))
                             .foregroundStyle(palette.ink)
-                            .lineLimit(1)
+                            .lineLimit(wraps ? nil : 1)
+                            .multilineTextAlignment(.leading)
                         Text(detail)
                             .font(JarvisFont.font(size: 11.5))
                             .foregroundStyle(palette.inkFaint)
                             .lineLimit(1)
+                        if wraps { metaText }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    if let meta {
-                        HStack(spacing: JarvisTaskMetrics.gapSmall) {
-                            if task.remindAtDue == true {
-                                Image(systemName: JarvisTaskMetrics.bell).font(JarvisFont.font(size: 10, weight: .medium))
-                                    .accessibilityHidden(true)
-                            }
-                            Text(meta).font(JarvisFont.font(size: 12)).monospacedDigit()
-                        }
-                        .foregroundStyle(isLate ? palette.critical : palette.inkFaint)
-                    }
+                    if !wraps { metaText }
                 }
                 .frame(minHeight: JarvisTaskMetrics.rowHeight)
                 .contentShape(Rectangle())
@@ -63,11 +59,26 @@ struct JarvisTaskListRow: View {
             .buttonStyle(.plain)
             .disabled(isLocked)
             .accessibilityIdentifier("\(identifier).open")
+            if let pin { JarvisTaskPinButton(pin: pin) }
         }
-        .padding(.horizontal, JarvisTaskMetrics.inset)
+        .padding(.leading, JarvisTaskMetrics.inset)
+        .padding(.trailing, pin == nil ? JarvisTaskMetrics.inset : JarvisTaskMetrics.gapSmall)
         .frame(minHeight: JarvisTaskMetrics.rowHeight)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(identifier)
+    }
+
+    @ViewBuilder private var metaText: some View {
+        if let meta {
+            HStack(spacing: JarvisTaskMetrics.gapSmall) {
+                if task.remindAtDue == true {
+                    Image(systemName: JarvisTaskMetrics.bell).font(JarvisFont.font(size: 10, weight: .medium))
+                        .accessibilityHidden(true)
+                }
+                Text(meta).font(JarvisFont.font(size: 12)).monospacedDigit()
+            }
+            .foregroundStyle(isLate ? design.palette.critical : design.palette.inkFaint)
+        }
     }
 
     private var markColor: Color {

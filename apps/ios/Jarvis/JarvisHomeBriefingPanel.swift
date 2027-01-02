@@ -1,45 +1,112 @@
 import JarvisCore
 import SwiftUI
+import UIKit
 
-/// The Home briefing card on Home: the same message, in the same order, that the Windows Home and the Lock Screen
-/// widget show. It replaces the old Today card. It draws what `JarvisHomeBriefingStore` holds and never asks for a new
-/// briefing: stepping between messages is local, and a vote or a dismissal is the one write.
+/// The Home briefing card on Home: the same messages, in the same order, that the Windows Home and the Lock Screen
+/// widget show. Dan swipes anywhere on the card between them and presses the eye on the one he has seen, which then
+/// leaves the card; nothing turns or is marked on its own. It draws what `JarvisHomeBriefingStore` holds and never asks
+/// for a new briefing: paging is local, and the seen receipt is the one write.
 struct JarvisHomeBriefingPanel: View {
     let store: JarvisHomeBriefingStore
     let language: JarvisAppLanguage
     let onRetry: () -> Void
-    let openHealth: () -> Void
+    let onContinueInChat: (JarvisHomeBriefingItem) -> Void
 
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
     @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// The finger's travel while it swipes.
+    @State private var drag: CGFloat = 0
+    @State private var width: CGFloat = 0
+    @State private var hasLeft = false
 
     private func copy(_ key: JarvisTodayLocalizationKey) -> String {
         JarvisTodayLocalization.string(key, language: language)
     }
 
-    /// The card has no title and no header row: the message starts at the top left and the answer buttons lie over the
-    /// top right corner, with the text wrapping around them and then using the full width. The notice sits under the
-    /// message, so nothing but the message's own first lines is ever beside the buttons.
+    /// The card has no title and no header row: the message starts at the top left and the eye lies over the top right
+    /// corner, with the text wrapping around it and then using the full width. The notice sits under the message, so
+    /// nothing but the message's own first lines is ever beside the eye. There is a footer only with a message to
+    /// continue.
     var body: some View {
-        JarvisPanel(accessory: { EmptyView() }, content: {
-            content
-            if let notice = store.notice {
-                JarvisStatusBanner(
-                    systemImage: "info.circle", title: noticeText(notice), isBad: notice == .saveFailed || notice == .busy,
-                    actionTitle: copy(.gotIt), action: { store.clearNotice() }
-                )
-                .accessibilityIdentifier("today.briefing.notice")
+        // One container, so the panel with and without its footer is one view to the modifiers below.
+        VStack(spacing: 0) {
+            if store.phase == .ready {
+                JarvisPanel(accessory: { EmptyView() }, content: { card.jarvisTypeBoundary() }, foot: {
+                    Spacer(minLength: 0)
+                    if let item = store.selected {
+                        JarvisLabelledButton(
+                            title: copy(.briefingContinueChat), systemImage: "bubble.left",
+                            identifier: "today.briefing.chat", isDisabled: !store.canFollowUp(item), isCompact: true
+                        ) { continueInChat(item) }
+                    }
+                })
+            } else {
+                JarvisPanel { card.jarvisTypeBoundary() }
             }
-        }, foot: {
-            Spacer(minLength: 0)
-            JarvisLabelledButton(title: copy(.openHealthBriefing), trailingSystemImage: "chevron.right",
-                                 identifier: "today.briefing.openHealth", isCompact: true, action: openHealth)
-        })
-        .overlay(alignment: .topTrailing) { overlayActions }
+        }
+        .overlay(alignment: .topTrailing) { overlayEye }
+        // Text, padding and foot all take the finger.
+        .contentShape(Rectangle())
+        // Sideways only, so Home still scrolls. It stays the card's only recogniser: a second `.gesture` ranks below the
+        // first, so one that waits for the finger to lift would keep a later swipe from ever starting. A finger on the
+        // card (reading, swiping or pressing) keeps a late read from moving it.
+        .gesture(JarvisSwipeThroughPan(
+            isEnabled: true, onMove: follow, onEnd: swipe, onCancel: settle, onTouch: { store.readerHolds() }
+        ))
+        .jarvisMotion(.base, value: store.phase)
+        .task { await store.beginVisit() }
+        .onChange(of: scenePhase) { _, phase in
+            switch phase {
+            case .active:
+                store.expire()
+                if hasLeft {
+                    hasLeft = false
+                    Task { await store.beginVisit() }
+                }
+            case .background:
+                hasLeft = true
+                leave()
+            default:
+                break
+            }
+        }
+        .onDisappear { leave() }
         .accessibilityElement(children: .contain)
         .accessibilityLabel(copy(.panelBriefing))
         .accessibilityIdentifier("today.panel")
+    }
+
+    @ViewBuilder private var card: some View {
+        content
+        if let notice = store.notice {
+            JarvisStatusBanner(
+                systemImage: "info.circle", title: noticeText(notice), isBad: notice == .saveFailed || notice == .busy,
+                actionTitle: copy(.gotIt), action: { store.clearNotice() }
+            )
+            .accessibilityIdentifier("today.briefing.notice")
+        }
+    }
+
+    // MARK: Seen
+
+    /// Leaving the card: a receipt may have changed the server's order, so it is read now, while nothing is on screen,
+    /// and the next visit and the Lock Screen start from it. Leaving marks nothing.
+    private func leave() {
+        store.endVisit()
+        let store = store
+        var lease = UIBackgroundTaskIdentifier.invalid
+        lease = UIApplication.shared.beginBackgroundTask(withName: "Home briefing seen") {
+            UIApplication.shared.endBackgroundTask(lease)
+            lease = .invalid
+        }
+        Task { @MainActor in
+            await store.refreshAfterSeen()
+            if lease != .invalid { UIApplication.shared.endBackgroundTask(lease) }
+            lease = .invalid
+        }
     }
 
     // MARK: States
@@ -48,6 +115,9 @@ struct JarvisHomeBriefingPanel: View {
         switch store.phase {
         case .ready:
             if let item = store.selected { message(item) }
+        case .caughtUp:
+            JarvisEmptyState(title: copy(.briefingCaughtUp), message: copy(.briefingCaughtUpMessage), isPadded: false)
+                .accessibilityIdentifier("today.briefing.caughtUp")
         case .loading:
             VStack(alignment: .leading, spacing: theme.spacing.small) {
                 JarvisSkeletonLine(width: nil)
@@ -85,7 +155,7 @@ struct JarvisHomeBriefingPanel: View {
     }
 
     /// Messages that are older than the last attempt say so, so they never read as fresh. The line sits under the
-    /// message at full width, where it wraps and never runs under the answer buttons.
+    /// message at full width, where it wraps and never runs under the eye.
     @ViewBuilder private var issue: some View {
         if store.isShowingOldItems {
             JarvisFreshness(
@@ -97,118 +167,144 @@ struct JarvisHomeBriefingPanel: View {
         }
     }
 
-    /// Helpful, Not helpful and Dismiss lie over the card's top right corner, so a single message has no footer. At
-    /// accessibility text sizes three 44 pt buttons would take too much of the line, so they stack under the message
-    /// instead and the text keeps the full width.
-    private var showsOverlay: Bool { !typeSize.isAccessibilitySize }
+    /// The eye lies over the card's top right corner, so a single message needs no row of its own. At accessibility
+    /// text sizes it moves under the message and the text keeps the full width.
+    private var showsOverlay: Bool { !typeSize.isAccessibilitySize && store.canMarkSeen }
 
-    @ViewBuilder private var overlayActions: some View {
+    @ViewBuilder private var overlayEye: some View {
         if showsOverlay, case .ready = store.phase, let item = store.selected {
-            answering(item)
+            eye(item)
                 .padding(.top, overlayInset)
                 .padding(.trailing, overlayInset)
         }
     }
 
     /// An icon button's 44 pt hit area reaches past its glyph, so the overlay sits that far into the card's own
-    /// padding: the last glyph then ends on the text's right edge and the glyphs' tops on the first line's top.
+    /// padding: the glyph then ends on the text's right edge and its top on the first line's top.
     private var overlayInset: CGFloat {
         max(0, theme.spacing.large - (JarvisControlMetrics.iconButtonDiameter - JarvisControlMetrics.iconButtonGlyph) / 2)
     }
 
-    /// The rectangle of the three hit areas in the text's coordinates (the text starts one padding in from the card's
-    /// top and right), so the message keeps the full 44 pt tap targets clear.
+    /// The rectangle of the eye's hit area in the text's coordinates (the text starts one padding in from the card's
+    /// top and right), so the message keeps the full 44 pt tap target clear.
     private var corner: JarvisCornerFlow.Corner {
         guard showsOverlay else { return .none }
-        let diameter = JarvisControlMetrics.iconButtonDiameter
-        let buttons = 3 * diameter + 2 * theme.spacing.xSmall
-        let padding = theme.spacing.large
-        return JarvisCornerFlow.Corner(width: Double(buttons + overlayInset - padding), height: Double(diameter + overlayInset - padding))
+        let side = Double(JarvisControlMetrics.iconButtonDiameter + overlayInset - theme.spacing.large)
+        return JarvisCornerFlow.Corner(width: side, height: side)
+    }
+
+    /// The one control on a message: Dan says he has seen it. It is filled only once the server has confirmed it.
+    private func eye(_ item: JarvisHomeBriefingItem) -> some View {
+        let state = store.seenState(of: item.ref)
+        let title: JarvisTodayLocalizationKey
+        let image: String
+        switch state {
+        case .unseen: (title, image) = (.briefingMarkSeen, "eye")
+        case .saving: (title, image) = (.briefingMarkingSeen, "eye")
+        case .seen: (title, image) = (.briefingSeen, "eye.fill")
+        case .failed: (title, image) = (.briefingSeenRetry, "eye.trianglebadge.exclamationmark")
+        }
+        return JarvisIconButton(
+            title: copy(title), systemImage: image, identifier: "today.briefing.seen",
+            isBusy: state == .saving, isSelected: state == .seen, showsBackground: false
+        ) { store.markSeen(item.ref) }
     }
 
     // MARK: Message
 
     private func message(_ item: JarvisHomeBriefingItem) -> some View {
-        let runs = JarvisHomeBriefingSelection.accents(for: item)
-        return VStack(alignment: .leading, spacing: theme.spacing.small) {
+        VStack(alignment: .leading, spacing: theme.spacing.small) {
             VStack(alignment: .leading, spacing: theme.spacing.small) {
-                JarvisCornerText(
-                    paragraphs: [
-                        .init(role: .heading, color: design.palette.ink, runs: runs.headline.map(cornerRun)),
-                        .init(role: .body, color: design.palette.inkMuted, runs: runs.body.map(cornerRun)),
-                    ],
-                    accent: design.palette.accentInk, corner: corner, paragraphSpacing: theme.spacing.xSmall,
-                    label: [runs.headline, runs.body].map { $0.map(\.text).joined() }.filter { !$0.isEmpty }
-                        .joined(separator: ", "),
-                    identifier: "today.briefing.item"
-                )
-                .frame(maxWidth: .infinity, alignment: .leading)
-                footer(item)
+                pages(item)
+                // At accessibility text sizes the eye stands under the message, its glyph on the text's edge.
+                if typeSize.isAccessibilitySize, store.canMarkSeen {
+                    eye(item)
+                        .padding(.leading, -(JarvisControlMetrics.iconButtonDiameter - JarvisControlMetrics.iconButtonGlyph) / 2)
+                }
             }
             .jarvisStale(store.isShowingOldItems)
             issue
         }
     }
 
+    /// All messages lie side by side, so the card keeps the height of the longest and never jumps. Nothing else is
+    /// drawn for paging.
+    private func pages(_ item: JarvisHomeBriefingItem) -> some View {
+        JarvisBriefingPageRow(position: CGFloat(store.selectedIndex), drag: drag) {
+            ForEach(store.pages, id: \.id) { message in text(message) }
+        }
+        .clipped()
+        .onGeometryChange(for: CGFloat.self, of: { $0.size.width }, action: { width = $0 })
+        .jarvisMotion(.base, value: store.selectedID)
+        .jarvisMotion(.base, value: store.pages.map(\.id))
+        .accessibilityRepresentation { spoken(item) }
+    }
+
+    private func follow(_ translation: CGFloat) {
+        drag = JarvisHomeBriefingPaging.travel(
+            translation, index: store.selectedIndex, count: store.pages.count,
+            motionScale: theme.motion.scale, reduceMotion: reduceMotion
+        )
+    }
+
+    private func swipe(_ translation: CGFloat, _ velocity: CGFloat) {
+        let pages = store.pages
+        let turn = JarvisHomeBriefingPaging.turn(
+            translation, velocity: velocity, width: width, index: store.selectedIndex, count: pages.count
+        )
+        JarvisMotion.animate(.snappy, profileScale: theme.motion.scale, reduceMotion: reduceMotion) {
+            drag = 0
+            if let turn { store.select(id: pages[turn].id) }
+        }
+    }
+
+    private func settle() {
+        JarvisMotion.animate(.snappy, profileScale: theme.motion.scale, reduceMotion: reduceMotion) { drag = 0 }
+    }
+
+    /// VoiceOver and Switch Control get one element that stays while the pages move under it: the shown message and,
+    /// with several, its position, paged by adjusting it or by scrolling.
+    @ViewBuilder private func spoken(_ item: JarvisHomeBriefingItem) -> some View {
+        let runs = JarvisHomeBriefingSelection.accents(for: item)
+        let message = Color.clear
+            .accessibilityElement()
+            .accessibilityLabel([runs.headline, runs.body].map { $0.map(\.text).joined() }.filter { !$0.isEmpty }
+                .joined(separator: ", "))
+            .accessibilityAddTraits([.isStaticText, .isHeader])
+            .accessibilityIdentifier("today.briefing.item")
+        if store.pages.count > 1 {
+            message
+                .accessibilityValue(JarvisTodayLocalization.string(
+                    .briefingPosition, String(store.selectedIndex + 1), String(store.pages.count), language: language
+                ))
+                .accessibilityAdjustableAction { direction in store.step(direction == .increment ? 1 : -1) }
+                .accessibilityScrollAction { edge in
+                    if edge == .leading { store.step(-1) } else if edge == .trailing { store.step(1) }
+                }
+        } else {
+            message
+        }
+    }
+
+    private func text(_ item: JarvisHomeBriefingItem) -> some View {
+        let runs = JarvisHomeBriefingSelection.accents(for: item)
+        return JarvisCornerText(
+            paragraphs: [
+                .init(role: .heading, color: design.palette.ink, runs: runs.headline.map(cornerRun)),
+                .init(role: .body, color: design.palette.inkMuted, runs: runs.body.map(cornerRun)),
+            ],
+            accent: design.palette.accentInk, corner: corner, paragraphSpacing: theme.spacing.xSmall
+        )
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
     private func cornerRun(_ run: JarvisHomeBriefingSelection.Run) -> JarvisCornerText.Run {
         .init(text: run.text, isAccent: run.isAccent)
     }
 
-    /// Paging is shown only for more than one message, in its own compact row under the text. At accessibility text
-    /// sizes the answer buttons join it there. The row starts where the icon button's glyph, not its 44 pt hit area,
-    /// meets the text edge, so its first button lines up with the message above it.
-    @ViewBuilder
-    private func footer(_ item: JarvisHomeBriefingItem) -> some View {
-        let stacked = typeSize.isAccessibilitySize
-        if store.items.count > 1 || stacked {
-            VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
-                if store.items.count > 1 { stepping }
-                if stacked { answering(item) }
-            }
-            .padding(.leading, -(JarvisControlMetrics.iconButtonDiameter - JarvisControlMetrics.iconButtonGlyph) / 2)
-        }
-    }
-
-    private var stepping: some View {
-        HStack(spacing: theme.spacing.xSmall) {
-            JarvisIconButton(
-                title: copy(.briefingPrevious), systemImage: "chevron.left", identifier: "today.briefing.previous",
-                showsBackground: false
-            ) { store.step(-1) }
-            Text(JarvisTodayLocalization.string(
-                .briefingPosition, String(store.selectedIndex + 1), String(store.items.count), language: language
-            ))
-            .jarvisType(.bodySmall)
-            .foregroundStyle(design.palette.inkMuted)
-            .monospacedDigit()
-            .accessibilityIdentifier("today.briefing.position")
-            JarvisIconButton(
-                title: copy(.briefingNext), systemImage: "chevron.right", identifier: "today.briefing.next",
-                showsBackground: false
-            ) { store.step(1) }
-        }
-    }
-
-    private func answering(_ item: JarvisHomeBriefingItem) -> some View {
-        let canAnswer = store.isCurrent(item)
-        let busy = store.pending.contains(item.id)
-        return HStack(spacing: theme.spacing.xSmall) {
-            JarvisIconButton(
-                title: copy(.briefingHelpful), systemImage: item.feedback == .up ? "hand.thumbsup.fill" : "hand.thumbsup",
-                identifier: "today.briefing.up", isDisabled: !canAnswer || busy, isSelected: item.feedback == .up,
-                showsBackground: false
-            ) { Task { await store.act(.up, on: item.id) } }
-            JarvisIconButton(
-                title: copy(.briefingNotHelpful),
-                systemImage: item.feedback == .down ? "hand.thumbsdown.fill" : "hand.thumbsdown",
-                identifier: "today.briefing.down", isDisabled: !canAnswer || busy, isSelected: item.feedback == .down,
-                showsBackground: false
-            ) { Task { await store.act(.down, on: item.id) } }
-            JarvisIconButton(
-                title: copy(.briefingDismiss), systemImage: "xmark", identifier: "today.briefing.dismiss",
-                isDisabled: !canAnswer || busy, showsBackground: false
-            ) { Task { await store.act(.dismiss, on: item.id) } }
-        }
+    private func continueInChat(_ item: JarvisHomeBriefingItem) {
+        guard store.canFollowUp(item) else { return }
+        onContinueInChat(item)
     }
 
     private func noticeText(_ notice: JarvisHomeBriefingStore.Notice) -> String {
@@ -218,6 +314,31 @@ struct JarvisHomeBriefingPanel: View {
         case .busy: copy(.briefingNoticeBusy)
         case .latest: copy(.briefingNoticeLatest)
         case .gone: copy(.briefingNoticeGone)
+        }
+    }
+}
+
+/// The messages side by side, each as wide as the card and the row as tall as the longest; `position` is the shown one
+/// and `drag` the finger's travel.
+private struct JarvisBriefingPageRow: Layout {
+    var position: CGFloat
+    var drag: CGFloat
+
+    var animatableData: AnimatablePair<CGFloat, CGFloat> {
+        get { AnimatablePair(position, drag) }
+        set { (position, drag) = (newValue.first, newValue.second) }
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let sizes = subviews.map { $0.sizeThatFits(ProposedViewSize(width: proposal.width, height: nil)) }
+        return CGSize(width: proposal.width ?? sizes.map(\.width).max() ?? 0, height: sizes.map(\.height).max() ?? 0)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let page = ProposedViewSize(width: bounds.width, height: nil)
+        for (index, subview) in subviews.enumerated() {
+            let x = bounds.minX + (CGFloat(index) - position) * bounds.width + drag
+            subview.place(at: CGPoint(x: x, y: bounds.minY), anchor: .topLeading, proposal: page)
         }
     }
 }

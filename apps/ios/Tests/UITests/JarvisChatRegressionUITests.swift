@@ -590,20 +590,21 @@ final class JarvisChatRegressionUITests: XCTestCase {
         XCTAssertTrue(dock.waitForExistence(timeout: 8), "Recreated Chat dock did not appear")
         XCTAssertTrue(transcript.waitForExistence(timeout: 8), "Recreated Chat transcript did not appear")
 
-        // Recreated Chat must show pending/reconnecting state and refuse a duplicate Send while pre-ack is in flight.
+        // The kept conversation is still sending, exactly as if Chat was never left: it shows its pending status, and a
+        // typed Send would join this reply rather than post a second turn.
         XCTAssertTrue(
             turnStatus.waitForExistence(timeout: 6),
-            "Recreated Chat did not show pending status while awaiting shared pre-ack submission"
+            "Returned Chat did not show pending status while its submission awaited acknowledgement"
         )
         let recreatedInput = app.textViews["chat.input"]
         focusChatInput(recreatedInput)
         recreatedInput.typeText("x")
-        XCTAssertFalse(
-            sendButton.exists,
-            "Composer enabled Send for a duplicate POST while shared pre-ack submission was still in flight"
+        XCTAssertTrue(
+            sendButton.waitForExistence(timeout: 4),
+            "Returned Chat did not offer to add to the reply it is still sending"
         )
         let stopButton = app.buttons["chat.stop"]
-        XCTAssertTrue(stopButton.exists && !stopButton.isEnabled, "Stop/busy slot should stay disabled pre-ack")
+        XCTAssertTrue(stopButton.exists && !stopButton.isEnabled, "Stop should stay disabled pre-ack")
         recreatedInput.typeText(XCUIKeyboardKey.delete.rawValue)
 
         // Release delayed ack: recreated Chat must immediately reattach mid-tool without waiting for SSE completion.

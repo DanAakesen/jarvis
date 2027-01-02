@@ -1,9 +1,9 @@
 import JarvisCore
 import SwiftUI
 
-// Agenda, Body Fat, Notes and the note reader, the Home brief and Nutrition. Each reads from the iPhone through the
-// shared loaders and `WatchPage`, so each has the same loading, empty, offline, failed and signed-out states, and each
-// drops what it read when the account signs out.
+// Agenda, Notes and the note reader. Each reads from the iPhone through the shared loaders and `WatchPage`, so each
+// has the same loading, empty, offline, failed and signed-out states, and each drops what it read when the account
+// signs out.
 
 private func watchDayTitle(_ day: Date) -> String {
     if day == .distantPast { return "Undated" }
@@ -70,7 +70,7 @@ struct WatchAgendaView: View {
                 VStack(alignment: .leading, spacing: 0) {
                     Text(entry.title).watchType(.rowTitle)
                         .foregroundStyle(past ? WatchColor.inkMuted : WatchColor.ink).lineLimit(2)
-                    let detail = [WatchHomeSummary.durationText(from: entry.start, to: entry.end), entry.location]
+                    let detail = [WatchTimeText.duration(of: entry), entry.location]
                         .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
                     if entry.allDay != true && !detail.isEmpty {
                         Text(detail).watchType(.caption).foregroundStyle(WatchColor.inkMuted).lineLimit(1)
@@ -119,82 +119,6 @@ struct WatchEventDetailView: View {
         .navigationTitle("Event")
         .watchDismissOnSignOut()
         .navigationBarTitleDisplayMode(.inline)
-    }
-}
-
-// MARK: - Body fat
-
-struct WatchBodyFatView: View {
-    @EnvironmentObject private var connection: WatchConnection
-    @StateObject private var loader = WatchLoader<[WatchBodyFatPoint]>()
-
-    var body: some View {
-        let points = loader.value ?? []
-        WatchPage(
-            hasLoaded: loader.value != nil, isEmpty: points.isEmpty, isLoading: loader.isLoading,
-            failure: loader.failure,
-            empty: .empty("No measurements", message: "None in the last three months.", icon: .chartLineUptrendXyaxis),
-            reload: { await load() },
-            clear: { loader.clear() }
-        ) {
-            if let latest = points.last {
-                WatchCard {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(WatchDashboardFormatting.percentage(latest.percent))
-                            .watchType(.number).foregroundStyle(WatchColor.ink)
-                        Text("Measured \(WatchDashboardFormatting.dayLabel(latest.date))").watchType(.caption).foregroundStyle(WatchColor.inkMuted)
-                        WatchLineChart(values: points.map(\.percent))
-                            .frame(height: WatchDesignMetrics.dataBarHeight * 3)
-                            .padding(.top, WatchDesignMetrics.gap)
-                    }
-                }
-                .accessibilityElement(children: .combine)
-                .accessibilityValue(WatchBodyFatSummary.trend(points))
-                WatchNote(text: WatchBodyFatSummary.trend(points))
-                WatchSectionLabel(title: "Measurements", trailing: "\(points.count)")
-                ForEach(Array(points.reversed())) { point in
-                    WatchRow {
-                        HStack {
-                            Text(WatchDashboardFormatting.dayLabel(point.date)).watchType(.body).foregroundStyle(WatchColor.inkMuted)
-                            Spacer(minLength: WatchDesignMetrics.gap)
-                            Text(WatchDashboardFormatting.percentage(point.percent))
-                                .watchType(.rowTitle).foregroundStyle(WatchColor.ink)
-                        }
-                    }
-                    .accessibilityElement(children: .combine)
-                }
-                WatchFreshness(date: loader.readAt)
-            }
-        }
-        .navigationTitle("Body fat")
-        .navigationBarTitleDisplayMode(.inline)
-    }
-
-    private func load() async {
-        await loader.load { try await connection.load(.bodyFat) }
-    }
-}
-
-/// A plain line through the values, oldest first, scaled to the range they cover.
-struct WatchLineChart: View {
-    let values: [Double]
-
-    var body: some View {
-        GeometryReader { geometry in
-            let low = values.min() ?? 0
-            let span = max((values.max() ?? 0) - low, 0.1)
-            let step = values.count > 1 ? geometry.size.width / Double(values.count - 1) : 0
-            Path { path in
-                for (index, value) in values.enumerated() {
-                    let point = CGPoint(x: step * Double(index),
-                                        y: geometry.size.height * (1 - (value - low) / span))
-                    if index == 0 { path.move(to: point) } else { path.addLine(to: point) }
-                }
-            }
-            .stroke(WatchColor.data1, style: StrokeStyle(lineWidth: WatchDesignMetrics.tickLine, lineCap: .round,
-                                                          lineJoin: .round))
-        }
-        .accessibilityHidden(true)
     }
 }
 
@@ -348,125 +272,5 @@ struct WatchNoteReaderView: View {
         }
         .navigationTitle("Note")
         .navigationBarTitleDisplayMode(.inline)
-    }
-}
-
-// MARK: - Home brief
-
-struct WatchHomeBriefView: View {
-    @EnvironmentObject private var connection: WatchConnection
-    @State private var attempted = false
-    @State private var loading = false
-    @State private var failure: String?
-
-    var body: some View {
-        let brief = connection.dashboard?.brief
-        let unavailable = brief == nil || brief?.state == "unavailable"
-        WatchPage(
-            hasLoaded: brief != nil || (attempted && failure == nil), isEmpty: unavailable, isLoading: loading,
-            failure: failure, loadingTitle: "Reading your brief",
-            empty: .empty("No brief yet", message: brief?.text ?? "Your Home brief is not ready yet.", icon: .sunrise),
-            reload: { await load() },
-            clear: { attempted = false; failure = nil; loading = false }
-        ) {
-            if let brief, !unavailable {
-                Text(highlighted(brief.fullText ?? brief.text,
-                                 terms: brief.fullText == nil ? brief.highlights : (brief.fullHighlights ?? brief.highlights)))
-                    .watchType(.reply).foregroundStyle(WatchColor.ink)
-                    .fixedSize(horizontal: false, vertical: true)
-                WatchFreshness(date: brief.generatedAt, label: "Generated")
-            }
-        }
-        .navigationTitle("Home brief")
-        .navigationBarTitleDisplayMode(.inline)
-    }
-
-    private func highlighted(_ text: String, terms: [String]) -> AttributedString {
-        var result = AttributedString(text)
-        for term in terms where !term.isEmpty {
-            var from = text.startIndex
-            while let found = text.range(of: term, options: .caseInsensitive, range: from..<text.endIndex) {
-                if let target = Range(found, in: result) { result[target].foregroundColor = WatchColor.accentInk }
-                from = found.upperBound
-            }
-        }
-        return result
-    }
-
-    private func load() async {
-        guard !loading else { return }
-        loading = true
-        failure = nil
-        await connection.refreshBrief(force: true)
-        loading = false
-        attempted = true
-        if !Task.isCancelled { failure = connection.briefError }
-    }
-}
-
-// MARK: - Nutrition
-
-struct WatchNutritionView: View {
-    @EnvironmentObject private var connection: WatchConnection
-    @StateObject private var loader = WatchLoader<WatchNutritionSnapshot>()
-
-    var body: some View {
-        WatchPage(
-            hasLoaded: loader.value != nil, isEmpty: false, isLoading: loader.isLoading, failure: loader.failure,
-            empty: .empty("No nutrition", message: "Log meals on your iPhone.", icon: .forkKnife),
-            reload: { await load() },
-            clear: { loader.clear() }
-        ) {
-            if let nutrition = loader.value {
-                Text(WatchDashboardFormatting.dayLabel(nutrition.date)).watchType(.caption).foregroundStyle(WatchColor.inkMuted)
-                macro("Carbs", key: "CARB", consumed: nutrition.carbsGrams, goal: nutrition.carbsGoalGrams,
-                      color: WatchColor.data1, partials: nutrition.partialNutrients)
-                macro("Fat", key: "FAT", consumed: nutrition.fatGrams, goal: nutrition.fatGoalGrams,
-                      color: WatchColor.data2, partials: nutrition.partialNutrients)
-                macro("Protein", key: "PROT", consumed: nutrition.proteinGrams, goal: nutrition.proteinGoalGrams,
-                      color: WatchColor.data3, partials: nutrition.partialNutrients)
-                if nutrition.carbsGrams == nil && nutrition.fatGrams == nil && nutrition.proteinGrams == nil {
-                    WatchNote(text: "No nutrition values for today. Log meals on your iPhone.")
-                }
-                if !nutrition.partialNutrients.isEmpty {
-                    WatchNote(text: "* At least this much: some logged meals have no value for it.", kind: .caution)
-                }
-                WatchNote(text: "Grams against your saved goals. A missing goal is not estimated.")
-                if let updatedAt = nutrition.updatedAt {
-                    Text("Source updated \(updatedAt.formatted(date: .abbreviated, time: .shortened))")
-                        .watchType(.small).foregroundStyle(WatchColor.inkMuted)
-                }
-                WatchFreshness(date: loader.readAt)
-            }
-        }
-        .navigationTitle("Nutrition")
-        .navigationBarTitleDisplayMode(.inline)
-    }
-
-    private func macro(_ title: String, key: String, consumed: Double?, goal: Double?, color: Color,
-                       partials: [String]) -> some View {
-        let partial = WatchDashboardFormatting.isPartialNutrient(key, in: partials)
-        let grams = { (value: Double) in value.formatted(.number.precision(.fractionLength(0))) }
-        return WatchCard {
-            VStack(alignment: .leading, spacing: WatchDesignMetrics.gap) {
-                HStack {
-                    Text(title).watchType(.label).foregroundStyle(WatchColor.inkMuted)
-                    Spacer(minLength: WatchDesignMetrics.gap)
-                    Text(consumed.map { (partial ? "≥ " : "") + grams($0) + " g" + (partial ? "*" : "") } ?? "No value")
-                        .watchType(.rowTitle).foregroundStyle(WatchColor.ink)
-                }
-                if let consumed, let goal, goal > 0 {
-                    WatchMeter(value: consumed, goal: goal, color: color)
-                }
-                if let goal {
-                    Text("Goal \(grams(goal)) g").watchType(.caption).foregroundStyle(WatchColor.inkMuted)
-                }
-            }
-        }
-        .accessibilityElement(children: .combine)
-    }
-
-    private func load() async {
-        await loader.load { try await connection.load(.nutrition) }
     }
 }

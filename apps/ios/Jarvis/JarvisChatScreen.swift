@@ -9,11 +9,7 @@ enum JarvisChatScreenMetrics {
     static let chatMessageMaximumWidth: CGFloat = 360
     static let chatComposerSpacing: CGFloat = 10
     static let chatComposerTextInset: CGFloat = 14
-    static let chatUserBubbleBorderOpacity: Double = 0.34
-    static let chatUserBubbleBorderWidth: CGFloat = 1
     static let chatSheetCornerRadius: CGFloat = 28
-    static let chatGlassOpacity: CGFloat = 0.16
-    static let chatBubbleVerticalInset: CGFloat = 4
     static let chatComposerPhotoSize: CGFloat = 76
     static let chatMessagePhotoSize: CGFloat = 220
     static let chatMergePreviewMaxHeight: CGFloat = 160
@@ -81,13 +77,18 @@ private final class ChatWarmOpenLiveContext {
 }
 
 struct JarvisChatScreen: View {
-    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.jarvisTheme) private var theme
     @Environment(\.jarvisDesign) private var design
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.jarvisBackgroundPaused) private var backgroundPaused
+    @Environment(\.jarvisComposerCovered) private var isCovered
+    @Environment(\.jarvisOpening) private var opening
     @StateObject private var model: JarvisChatModel
+    /// What survives leaving Chat: the model above and the reader's place.
+    private let page: JarvisChatPageState
+    @State private var rowPositions = ChatRowPositions()
+    @State private var shownRows = ChatShownRows()
     @State private var presentedSheet: ChatSheet?
     @State private var expandedChatBlock: ExpandedChatBlock?
     @State private var pendingNativeResult: ChatNativeResult?
@@ -114,6 +115,8 @@ struct JarvisChatScreen: View {
     private let voiceModel: VoiceScreenModel?
     let onNavigate: (JarvisDestination) -> Void
     @Binding private var handoff: JarvisChatHandoff?
+    /// Mail's own name for a selected email, for the screen only.
+    private let mailName: @MainActor (JarvisMailSelection) -> String?
     @EnvironmentObject private var navigation: JarvisNavigationModel
     private let dictationClient: JarvisClient?
     private let screenShareBridge = VoiceScreenShareBridge()
@@ -121,7 +124,7 @@ struct JarvisChatScreen: View {
     @State private var readingHistory = false
     /// Reading earlier messages away from the latest, and whether there are enough to scroll away from it.
     @State private var awayFromLatest = false
-    @State private var transcriptOverflows = false
+    @State private var transcriptOverflows: Bool
     @State private var synapseRowHeight = SynapseDesign.headerRowHeight
     private let onVoiceEnded: () -> Void
     private let onOpenLiveUsage: () -> Void
@@ -132,11 +135,6 @@ struct JarvisChatScreen: View {
     @State private var warmOpenOrchestrator: ChatWarmOpenOrchestrator
     @State private var warmOpenContext: ChatWarmOpenLiveContext
     @State private var didOpenInitialActivitySheet = false
-
-    private var reduceMotion: Bool {
-        systemReduceMotion || (JarvisChatFeedbackFixtureTransport.isEnabled &&
-            ProcessInfo.processInfo.arguments.contains("--ui-test-chat-follow-reduced-motion"))
-    }
 
     init(
         client: JarvisClient?,
@@ -156,17 +154,26 @@ struct JarvisChatScreen: View {
         turnRecovery: JarvisChatTurnRecoveryStore? = nil,
         sessionEpoch: Int = 0,
         handoff: Binding<JarvisChatHandoff?> = .constant(nil),
+        mailName: @escaping @MainActor (JarvisMailSelection) -> String? = { _ in nil },
+        onHomeFollowUpRefused: @escaping @MainActor (JarvisHomeBriefingRef?) -> Void = { _ in },
+        page: JarvisChatPageState,
         onNavigate: @escaping (JarvisDestination) -> Void
     ) {
-        let chatModel = JarvisChatModel(
-            client: client,
-            fixtureMode: fixtureMode,
-            startupError: startupError,
-            replyTarget: replyTarget,
-            turnRecovery: turnRecovery,
-            sessionEpoch: sessionEpoch
-        )
-        _model = StateObject(wrappedValue: chatModel)
+        // An alert opened while Chat was away is a new open for the kept conversation.
+        let opensTargetOnReturn = replyTarget != nil && page.existingModel(epoch: sessionEpoch)?.hasLoaded == true
+        _model = StateObject(wrappedValue: page.model(epoch: sessionEpoch) {
+            JarvisChatModel(
+                client: client,
+                fixtureMode: fixtureMode,
+                startupError: startupError,
+                replyTarget: replyTarget,
+                turnRecovery: turnRecovery,
+                sessionEpoch: sessionEpoch,
+                onHomeFollowUpRefused: onHomeFollowUpRefused
+            )
+        })
+        self.page = page
+        _transcriptOverflows = State(initialValue: page.transcriptOverflows)
         dictationClient = client
         self.initialActivitySheet = fixtureMode ? initialActivitySheet : nil
         self.notificationContextError = notificationContextError
@@ -181,8 +188,9 @@ struct JarvisChatScreen: View {
         self.voiceFixture = voiceFixture
         self.onNavigate = onNavigate
         _handoff = handoff
+        self.mailName = mailName
         _warmOpenOrchestrator = State(initialValue: ChatWarmOpenOrchestrator(
-            initialReplyRevision: replyOpenRevision,
+            initialReplyRevision: opensTargetOnReturn ? replyOpenRevision &- 1 : replyOpenRevision,
             initialProactiveRevision: proactiveOpenRevision
         ))
         _warmOpenContext = State(initialValue: ChatWarmOpenLiveContext(
@@ -211,6 +219,13 @@ struct JarvisChatScreen: View {
     }
 
     private var inCall: Bool { navigation.currentDestination == .voice && voiceModel != nil }
+
+    /// Chat is what Dan is looking at: the page itself, unlocked, with no opening, call, sheet or search over it.
+    private var isInFront: Bool {
+        isActiveSession && opening == nil && navigation.currentDestination == .chat && !isCovered
+            && presentedSheet == nil && expandedChatBlock == nil && !showsCameraScreen
+            && !fileImporterPresented && !photosPickerPresented
+    }
 
     private var inspection: SynapseTurn? {
         guard let inspectedTurn, let row = model.renderedRows.first(where: { $0.id == inspectedTurn }) else { return nil }
@@ -290,6 +305,7 @@ struct JarvisChatScreen: View {
                 composerFocused = false
                 dictation.stop()
             } else {
+                if isActiveSession { model.warmPiIfNeeded() }
                 Task { await model.returnedFromCall() }
             }
         }
@@ -297,11 +313,16 @@ struct JarvisChatScreen: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .navigationBar)
         .onChange(of: notificationContextError, initial: true) { _, _ in syncWarmOpenContext() }
-        .task(id: isActiveSession && (handoff?.action != nil || (model.isReadyForHandoff && !model.isAwaitingSharedSubmission)) ? handoff?.id : nil) {
+        .task(id: isActiveSession && isHandoffDue ? handoff?.id : nil) {
             // Observe the root-owned action directly, even when navigation renders
             // Chat before its parent refreshes. Readiness replaces the old 10s poll.
-            guard !Task.isCancelled, isActiveSession, let pending = handoff,
-                  pending.action != nil || (model.isReadyForHandoff && !model.isAwaitingSharedSubmission) else { return }
+            guard !Task.isCancelled, isActiveSession, let pending = handoff, isHandoffDue else { return }
+            if let followUp = pending.homeFollowUp {
+                model.continueHomeMessage(followUp, words: pending.text, handoffID: pending.id)
+                composerFocused = true
+                handoff = nil
+                return
+            }
             if let photo = pending.mealPhoto {
                 // Joins the composer only when it is free; beside any other draft it is a request of its own.
                 if model.placeMealPhoto(photo) { composerFocused = true }
@@ -343,10 +364,20 @@ struct JarvisChatScreen: View {
         .task(id: isActiveSession) {
             syncWarmOpenContext()
             guard isActiveSession else { return }
+            // Under a call, Chat's reads and PI's warm-up wait for the Live start; Dan leaving Voice lets them go.
+            if inCall {
+                await JarvisStartPriority.live.clear()
+                guard !Task.isCancelled, isActiveSession else { return }
+            }
             let wasColdLoad = !model.hasLoaded
             let context = warmOpenContext
             let chatModel = model
             let orchestrator = warmOpenOrchestrator
+            if chatModel.hasLoaded {
+                orchestrator.noteReplyRevision(context.replyOpenRevision, hasTarget: context.replyTarget != nil)
+            } else {
+                chatModel.setInitialReplyTarget(context.replyTarget)
+            }
             let shouldContinue = await orchestrator.runActiveResume(
                 isActiveSession: { context.isActiveSession },
                 isObservationSuspended: { chatModel.isObservationSuspended },
@@ -354,7 +385,7 @@ struct JarvisChatScreen: View {
                 hasReplyTarget: { context.replyTarget != nil },
                 currentReplyRevision: { context.replyOpenRevision },
                 beforeDrain: {
-                    chatModel.warmPiIfNeeded()
+                    if !(inCall && JarvisStartPriority.liveCall.isHeld) { chatModel.warmPiIfNeeded() }
                     if !chatModel.hasLoaded {
                         chatModel.prepareForActiveLoad()
                         let outcome = await orchestrator.runColdPrimaryLoad(
@@ -363,7 +394,7 @@ struct JarvisChatScreen: View {
                             currentReplyRevision: { context.replyOpenRevision },
                             clearInitialReplyTarget: { chatModel.clearInitialReplyTarget() },
                             loadPrimary: { onReplyTargetApplied in
-                                await chatModel.loadPrimaryOutcome(onReplyTargetApplied: onReplyTargetApplied)
+                                await chatModel.loadPrimaryOutcome(startsActivityStream: true, onReplyTargetApplied: onReplyTargetApplied)
                             },
                             onReplyAcknowledged: { acknowledged in
                                 context.onReplyTargetOpened?(acknowledged)
@@ -476,7 +507,11 @@ struct JarvisChatScreen: View {
                     ) {
                         presentedSheet = nil
                     }
-                    .jarvisSheetChrome(detents: [.large], dragIndicator: .visible)
+                    // A calendar result opens halfway, so the conversation stays in view (#2876).
+                    .jarvisSheetChrome(
+                        detents: result.payload.calendarLink == nil ? [.large] : [.medium, .large],
+                        dragIndicator: .visible
+                    )
                     .presentationCornerRadius(theme.radius.scaled(JarvisChatScreenMetrics.chatSheetCornerRadius))
                 } else {
                     EmptyView()
@@ -497,6 +532,7 @@ struct JarvisChatScreen: View {
 
     var body: some View {
         attachmentPickers
+        .modifier(JarvisChatSeenTracking(isInFront: isInFront, rows: shownRows, account: model.badgeAccount))
         .fullScreenCover(item: $expandedChatBlock, onDismiss: presentPendingNativeResult) { item in
             JarvisChatBlockView(
                 block: item.block,
@@ -518,7 +554,8 @@ struct JarvisChatScreen: View {
             || fileImporterPresented || photosPickerPresented)
         .onAppear {
             adoptVoiceTypedHandoff()
-            guard isActiveSession else { return }
+            // No PI warm-up under a Live call: Dan's first ask would queue behind it. Leaving Voice warms it.
+            guard isActiveSession, !(inCall && JarvisStartPriority.liveCall.isHeld) else { return }
             model.warmPiIfNeeded()
         }
         .onChange(of: voiceHandoffTrigger) { _, _ in adoptVoiceTypedHandoff() }
@@ -587,7 +624,8 @@ struct JarvisChatScreen: View {
         warmOpenContext.isActiveSession = false
         warmOpenOrchestrator.teardown()
         dictation.stop()
-        model.suspendObservation()
+        model.leaveHomeQuestion()
+        model.leaveScreen()
         model.stopLiveStream()
         // A running call keeps the share it is watching when Chat is left; sign-out ends it for both.
         if isScreenSharing, voiceModel?.watchesSharedScreen != true || model.isSessionInvalidated { stopScreenSharing() }
@@ -793,7 +831,9 @@ struct JarvisChatScreen: View {
                                         presentedSheet = .nativeResult(result)
                                     },
                                     loadAttachment: { try await model.attachmentImageData($0) },
-                                    timeString: timeString
+                                    timeString: timeString,
+                                    positions: rowPositions,
+                                    shownRows: shownRows
                                 )
                                 .id(row.message.id)
                             }
@@ -823,9 +863,18 @@ struct JarvisChatScreen: View {
                             .id(JarvisChatFollowLatest.bottomAnchorID)
                             .accessibilityHidden(true)
                     }
+                    .coordinateSpace(.named(ChatShownRows.contentSpace))
                 }
                 .accessibilityIdentifier("chat.transcript")
                 .scrollDismissesKeyboard(.interactively)
+                // The room between the header and the composer, in the content's own coordinates.
+                .onScrollGeometryChange(for: CGRect.self) { geometry in
+                    CGRect(
+                        x: 0, y: geometry.visibleRect.minY + geometry.contentInsets.top, width: 0,
+                        height: max(0, geometry.visibleRect.height - geometry.contentInsets.top - geometry.contentInsets.bottom))
+                } action: { _, room in
+                    shownRows.scrolled(top: room.minY, bottom: room.maxY)
+                }
                 .modifier(JarvisChatFollowLatest(
                     proxy: proxy,
                     contentState: JarvisChatFollowContent(
@@ -857,7 +906,15 @@ struct JarvisChatScreen: View {
                     awayFromLatest: $awayFromLatest,
                     overflows: $transcriptOverflows,
                     headerRowHeight: synapseRowHeight,
-                    header: chatHeaderSpace(reservesStage: !transcriptOverflows).jarvisTypeBoundary()
+                    header: chatHeaderSpace(reservesStage: !transcriptOverflows).jarvisTypeBoundary(),
+                    rows: rowPositions,
+                    // An alert goes to its own message instead of the earlier place.
+                    returnsTo: replyTarget == nil ? keptReadingPlace : nil,
+                    onReadingPlaceChange: { place in
+                        guard navigation.currentDestination == .chat || navigation.currentDestination == .voice else { return }
+                        page.readingPlace = place
+                        page.transcriptOverflows = transcriptOverflows
+                    }
                 ))
                 .onChange(of: readingHistory) { _, _ in inspectedTurn = nil }
                 .onChange(of: model.isSending) { _, sending in
@@ -867,6 +924,13 @@ struct JarvisChatScreen: View {
                     if focused { keyboardRevision += 1 }
                 }
             }
+        }
+    }
+
+    /// The kept place, while its message is still in the transcript.
+    private var keptReadingPlace: ChatReadingPlace? {
+        page.readingPlace.flatMap { place in
+            model.renderedRows.contains { $0.id == place.messageID } ? place : nil
         }
     }
 
@@ -1013,15 +1077,27 @@ struct JarvisChatScreen: View {
                                 ? "Message from your call, not sent again: \(preview)"
                                 : "Message Retry sends: \(preview)"
                         )
+                    if let selection = model.retrySelection, let email = mailName(selection) {
+                        Text(email)
+                            .font(JarvisFont.font(size: JarvisChatThreadMetrics.metaSize))
+                            .foregroundStyle(design.palette.inkMuted)
+                            .lineLimit(2)
+                            .jarvisPadding(.horizontal, .large)
+                            .accessibilityLabel("About the email: \(email)")
+                    }
+                    if let followUp = model.retryHomeFollowUp {
+                        retryHomeFollowUpLine(followUp).jarvisTypeBoundary()
+                    }
                 }
                 attachmentStrip(model.keptRequestAttachments, identifierPrefix: "chat.keptPhoto", removable: false)
             }
             if let title = dockedNowTitle {
                 nowDock(title).jarvisTypeBoundary()
             }
-            if let voiceModel, voiceModel.isMinimized, !model.pendingAttachments.isEmpty {
-                VoiceMiniBar(model: voiceModel, onRestore: { onNavigate(.voice) })
-                    .jarvisPadding(.horizontal, .large)
+            // Only when there is a row to show, so an empty stack never adds a gap above the composer.
+            if let voiceModel, composerKeepsExtras,
+               voiceModel.isMinimized || voiceModel.stoppedWhileMinimized || voiceModel.liveUsageCheckOffered {
+                chatCallRows(voiceModel).jarvisTypeBoundary()
             }
             JarvisChatComposerEditor(draft: model.composerDraft) { draft in
                 JarvisComposerBar(
@@ -1035,7 +1111,7 @@ struct JarvisChatScreen: View {
                     rimState: rimState,
                     isRimAnimated: !model.fixtureMode,
                     waveformLevels: dictation.isListening ? dictation.levels : nil,
-                    voice: model.pendingAttachments.isEmpty ? voiceModel : nil,
+                    voice: composerKeepsExtras ? nil : voiceModel,
                     announcesVoiceStatus: presentedSheet == nil && !navigation.isSidebarOpen,
                     onRestoreVoice: { onNavigate(.voice) },
                     sends: sendRevision,
@@ -1049,15 +1125,109 @@ struct JarvisChatScreen: View {
                         trailingButton
                     }
                 )
+                .onChange(of: draft.wrappedValue.text.isEmpty) { _, _ in model.composerEmptinessChanged() }
             }
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("chat.dock")
     }
 
+    /// The Home line shows at once, so no question typed here goes without it unseen. Words from Home wait for the saved
+    /// draft, so they never overwrite it. Other plus actions run at once, and typed words wait for the conversation.
+    private var isHandoffDue: Bool {
+        guard let pending = handoff else { return false }
+        if pending.homeFollowUp != nil { return pending.text.isEmpty || (model.sharedDraft?.isRestoreSettled ?? true) }
+        return pending.action != nil || (model.isReadyForHandoff && !model.isAwaitingSharedSubmission)
+    }
+
+    /// The composer holds files or a Home message, so a minimised call stands above it instead of in its place.
+    private var composerKeepsExtras: Bool {
+        !model.pendingAttachments.isEmpty || model.homeFollowUp != nil
+    }
+
+    /// Above such a composer: the minimised call, or the notice left when it stopped.
+    private func chatCallRows(_ voiceModel: VoiceScreenModel) -> some View {
+        VStack(spacing: JarvisChatScreenMetrics.chatComposerSpacing) {
+            VoiceMiniBar(model: voiceModel, onRestore: { onNavigate(.voice) })
+            VoiceStoppedNotice(model: voiceModel, onOpen: { onNavigate(.voice) })
+            LiveUsageNotice(model: voiceModel)
+        }
+        .jarvisPadding(.horizontal, .large)
+        .jarvisYieldsToSearch()
+    }
+
     @ViewBuilder
     private var composerAttachments: some View {
+        if let followUp = model.homeFollowUp {
+            homeFollowUpLine(followUp).jarvisTypeBoundary()
+        }
         attachmentStrip(model.pendingAttachments, identifierPrefix: "chat.pendingPhoto", removable: true)
+    }
+
+    /// One quiet line at the top of the composer naming the Home message the next question continues, starting where the
+    /// typed text starts. With the field right below, the line's spare height folds into the field's own top inset.
+    private func homeFollowUpLine(_ followUp: ChatHomeFollowUp) -> some View {
+        let stacked = dynamicTypeSize.isAccessibilitySize
+        let layout = stacked
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 0))
+            : AnyLayout(HStackLayout(spacing: theme.spacing.xSmall))
+        let meetsField = model.pendingAttachments.isEmpty && (composerFocused || dictation.isListening)
+        return HStack(spacing: 0) {
+            layout {
+                HStack(spacing: theme.spacing.xSmall) {
+                    JarvisIcon(systemName: "bubble.left")
+                        .accessibilityHidden(true)
+                    Text(followUp.headline)
+                        .lineLimit(stacked ? 2 : 1)
+                        .accessibilityLabel("\(copy(.homeFollowUp)): \(followUp.headline)")
+                    if let refusal = followUp.refusal {
+                        Text(copy(refusal == .stale ? .homeFollowUpChanged : .homeFollowUpNotTaken))
+                            .foregroundStyle(design.palette.critical)
+                            .fixedSize()
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                if followUp.awaitsDraft {
+                    JarvisLabelledButton(
+                        title: copy(.keptRequestAddToMessage), systemImage: "plus",
+                        identifier: "chat.homeFollowUp.add", isCompact: true,
+                        accessibilityTitle: "Add the Home message to this draft", role: .ghost
+                    ) { model.attachHomeFollowUp() }
+                    .fixedSize(horizontal: !stacked, vertical: false)
+                }
+            }
+            JarvisComposerIconButton(
+                title: copy(.homeFollowUpRemove), systemImage: "xmark", identifier: "chat.homeFollowUp.remove",
+                iconSize: CGFloat(JarvisDesignTokens.Size.iconSmall)
+            ) { model.removeHomeFollowUp() }
+        }
+        .jarvisType(.caption)
+        .foregroundStyle(design.palette.inkMuted)
+        .padding(.leading, JarvisChatScreenMetrics.chatComposerTextInset)
+        .padding(.bottom, meetsField ? -JarvisChatScreenMetrics.chatComposerTextInset : 0)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("chat.homeFollowUp")
+    }
+
+    /// The Home message that goes with the question Retry holds, with Dan's own removal of it.
+    private func retryHomeFollowUpLine(_ followUp: ChatHomeFollowUp) -> some View {
+        HStack(spacing: theme.spacing.xSmall) {
+            JarvisIcon(systemName: "bubble.left")
+                .accessibilityHidden(true)
+            Text(followUp.headline)
+                .lineLimit(2)
+                .accessibilityLabel("\(copy(.homeFollowUp)): \(followUp.headline)")
+            Spacer(minLength: 0)
+            JarvisComposerIconButton(
+                title: copy(.homeFollowUpRemove), systemImage: "xmark", identifier: "chat.retryHomeFollowUp.remove",
+                iconSize: CGFloat(JarvisDesignTokens.Size.iconSmall)
+            ) { model.removeRetryHomeFollowUp() }
+        }
+        .jarvisType(.caption)
+        .foregroundStyle(design.palette.inkMuted)
+        .jarvisPadding(.horizontal, .large)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("chat.retryHomeFollowUp")
     }
 
     /// The unsent files of the draft (removable) or of a request kept apart (not removable here: Dismiss drops the whole
@@ -1312,6 +1482,11 @@ struct JarvisChatScreen: View {
 
     private func sendMessage() {
         guard model.canSend else { return }
+        if model.holdsRefusedHomeFollowUp {
+            // Only says why; nothing is sent, so there is no send moment.
+            model.send()
+            return
+        }
         // While a reply runs only the text joins it, without a live frame, and dictation keeps listening.
         if model.isSending {
             model.send()
@@ -1402,14 +1577,6 @@ struct JarvisChatScreen: View {
         } else {
             model.stopLiveStream()
         }
-    }
-
-    private var addAttachmentHint: String {
-        if model.fixtureMode { return copy(.attachmentsUnavailable) }
-        if model.pendingAttachments.count >= ChatAttachmentLimits.maximumCount {
-            return copy(.removeAttachmentHint)
-        }
-        return ""
     }
 
     private var sendHint: String {
@@ -1583,6 +1750,23 @@ struct JarvisChatScreen: View {
     }
 }
 
+/// Marks the replies that have rested on screen for a moment while Chat is in front. A reply above or below what Dan
+/// looks at stays unread, as does everything while Chat is covered or in the background.
+private struct JarvisChatSeenTracking: ViewModifier {
+    let isInFront: Bool
+    let rows: ChatShownRows
+    let account: String
+
+    func body(content: Content) -> some View {
+        let shown = isInFront ? rows.ids : []
+        return content.task(id: shown) {
+            guard !shown.isEmpty else { return }
+            do { try await Task.sleep(for: .milliseconds(600)) } catch { return }
+            JarvisBadges.shared.chatShown(shown, account: account)
+        }
+    }
+}
+
 private extension NSItemProvider {
     func pastedData(ofType type: String) async throws -> Data {
         try await withCheckedThrowingContinuation { continuation in
@@ -1617,6 +1801,8 @@ struct JarvisChatTranscriptRow: View {
     var onOpenNativeResult: (ChatNativeResult) -> Void = { _ in }
     let loadAttachment: (ChatHistoryAttachment) async throws -> Data
     let timeString: (String) -> String
+    var positions: ChatRowPositions?
+    var shownRows: ChatShownRows?
 
     private func copy(_ key: JarvisChatLocalizationKey) -> String {
         JarvisChatLocalization.string(key, language: appLanguage)
@@ -1632,6 +1818,23 @@ struct JarvisChatTranscriptRow: View {
             if !holdsOnlyLiveVisual { messageRow }
             if !row.unansweredTools.isEmpty && !hideOpenSummary { completedTools(row.unansweredTools) }
         }
+        .onGeometryChange(for: CGFloat.self, of: { $0.frame(in: .scrollView).minY }) {
+            positions?.moved(row.id, top: Double($0))
+        }
+        .onGeometryChange(for: ClosedRange<Double>.self, of: {
+            let frame = $0.frame(in: .named(ChatShownRows.contentSpace))
+            return Double(frame.minY)...Double(frame.maxY)
+        }) {
+            shownRows?.placed(row.id, $0)
+        }
+        .onAppear {
+            positions?.appeared(row.id)
+            if row.message.role == .jarvis { shownRows?.appeared(row.id) }
+        }
+        .onDisappear {
+            positions?.disappeared(row.id)
+            shownRows?.disappeared(row.id)
+        }
     }
 
     @ViewBuilder
@@ -1644,6 +1847,9 @@ struct JarvisChatTranscriptRow: View {
         let receipts = blocks.compactMap { calendarReceipt($0) }
         let textBesideMenu = singleResult && hasText && receipts.isEmpty
         VStack(alignment: row.message.role == .dan ? .trailing : .leading, spacing: theme.spacing.small) {
+            if let quote = row.message.homeQuote {
+                homeQuoteLine(quote)
+            }
             if hasText && !textBesideMenu {
                 messageText
             }
@@ -1717,6 +1923,20 @@ struct JarvisChatTranscriptRow: View {
         .frame(maxWidth: .infinity, alignment: row.message.role == .dan ? .trailing : .leading)
     }
 
+    /// The Home message this question was sent about, drawn like the composer's line.
+    private func homeQuoteLine(_ quote: String) -> some View {
+        HStack(spacing: theme.spacing.xSmall) {
+            JarvisIcon(systemName: "bubble.left")
+            Text(quote)
+                .lineLimit(2)
+        }
+        .jarvisType(.caption)
+        .foregroundStyle(design.palette.inkMuted)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(copy(.homeFollowUp)): \(quote)")
+        .accessibilityIdentifier("chat.homeQuote.\(row.id)")
+    }
+
     /// A calendar write's list drawn as words and its action; only where the action can be offered.
     private func calendarReceipt(_ block: ChatBlock) -> ChatCalendarReceipt? {
         canOpenNativeResults ? ChatCalendarReceipt(block: block, result: row.message.nativeResult(for: block)) : nil
@@ -1740,10 +1960,13 @@ struct JarvisChatTranscriptRow: View {
     }
 
     private var messageText: some View {
-        JarvisChatMessageBubble(
+        let notes = [row.saidAloud ? copy(.turnSaidAloud) : nil, row.message.interrupted ? copy(.turnPartial) : nil]
+            .compactMap { $0 }
+        return JarvisChatMessageBubble(
             text: row.message.text,
             role: row.message.role,
-            note: row.message.interrupted ? copy(.turnPartial) : nil,
+            note: notes.isEmpty ? nil : notes.joined(separator: " · "),
+            isSecondary: row.saidAloud,
             messageID: row.message.id,
             onTap: { toggleTimestamp(row.id) }
         )
@@ -1778,6 +2001,7 @@ struct JarvisChatMessageBubble: View {
     let text: String
     let role: ConversationRole
     var note: String? = nil
+    var isSecondary = false
     let messageID: String
     var onTap: (() -> Void)? = nil
 
@@ -1789,6 +2013,7 @@ struct JarvisChatMessageBubble: View {
                     text: text,
                     identifier: "chat.reply.\(messageID)",
                     rendersMarkdown: role == .jarvis,
+                    isSecondary: isSecondary,
                     onTap: onTap
                 )
                 .font(JarvisFont.font(size: JarvisChatThreadMetrics.bodySize))
@@ -1823,6 +2048,7 @@ struct JarvisChatMessageBubble: View {
         JarvisChatScreen(
             client: try? JarvisFixtureScenario.makeClient(),
             fixtureMode: true,
+            page: JarvisChatPageState(),
             onNavigate: { _ in }
         )
     }

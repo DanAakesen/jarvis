@@ -4,6 +4,12 @@ import FoundationNetworking
 #endif
 import JarvisCore
 
+/// The host closes with this reason when the service stops. It can reach the phone without the `ended` frame sent just before
+/// it: swift-corelibs `URLSession` drops a frame it reads together with the close. The close still says what happened.
+struct LiveHostStopping: Error {
+    static let closeReason = Data("Service restarting; reconnect".utf8)
+}
+
 /// The real `URLSession` WebSocket adapter for the Live entry. It follows the app's own transport
 /// (apps/ios/Jarvis/URLSessionWebSocketTransport.swift), which a package cannot import, except in how the open is proven: a
 /// pong or the host's first frame, whichever comes first (`LiveOpenProof`), because the Live host speaks first. At the
@@ -42,18 +48,24 @@ public actor LiveURLSessionTransport: WebSocketTransport {
         do {
             try await LiveOpenProof.wait(firstFrame: first, ping: ping, timeout: Self.connectTimeout)
         } catch {
+            let meaning = Self.meaning(of: error, on: socket)
             // Closing the socket also ends the pending ping and receive.
             socket.cancel(with: .goingAway, reason: nil)
             first.cancel()
             firstMessage = nil
             self.socket = nil
-            throw error
+            throw meaning
         }
     }
 
     public func send(text: String) async throws {
         guard let socket else { throw VoiceProtocolError.invalidState }
-        try await socket.send(.string(text))
+        do { try await socket.send(.string(text)) } catch { throw Self.meaning(of: error, on: socket) }
+    }
+
+    /// What a failure of this socket means: the host's close reason says more than the error it arrives as.
+    private static func meaning(of error: any Error, on socket: URLSessionWebSocketTask) -> any Error {
+        socket.closeReason == LiveHostStopping.closeReason ? LiveHostStopping() : error
     }
 
     public func receive() async -> AsyncThrowingStream<String, any Error> {
@@ -87,7 +99,7 @@ public actor LiveURLSessionTransport: WebSocketTransport {
                 } catch is CancellationError {
                     continuation.finish()
                 } catch {
-                    continuation.finish(throwing: error)
+                    continuation.finish(throwing: Self.meaning(of: error, on: socket))
                 }
             }
             continuation.onTermination = { _ in reader.cancel() }

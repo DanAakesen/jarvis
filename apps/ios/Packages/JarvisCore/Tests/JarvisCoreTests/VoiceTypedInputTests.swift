@@ -789,6 +789,69 @@ final class VoiceTypedInputTests: XCTestCase {
         XCTAssertFalse(input.isSilenced(responseID: "answer"), "The retry must not silence the answer to the message")
     }
 
+    /// A retry the call refuses before writing says nothing about the first Send, which left the phone and may be saved.
+    func testARefusedRetryKeepsTheUnconfirmedPressWithItsChatAndHandsItOverOnce() throws {
+        var input = typing()
+        let chat = VoiceHeldPress.LaunchOrigin(epoch: 1, chatSessionID: "7")
+        let composer = ComposerDraft(text: "Book it")
+        let a = try XCTUnwrap(input.submit(draft: "Book it", scope: scope(), launchOrigin: chat))
+        input.outcomeUnknown(a.clientMessageID)
+        let other = try XCTUnwrap(input.submit(draft: "Call mum", scope: scope()))
+        input.outcomeUnknown(other.clientMessageID)
+
+        // Send again from the untouched draft, refused before anything is written.
+        let retry = try XCTUnwrap(input.submit(
+            draft: "Book it", scope: scope(),
+            origin: .init(composer: composer, claim: VoicePressClaim(clientMessageID: a.clientMessageID, composer: composer))
+        ))
+        XCTAssertEqual(retry.clientMessageID, a.clientMessageID)
+        input.sendRefused(a.clientMessageID)
+        XCTAssertEqual(input.notice, .unconfirmed)
+        XCTAssertEqual(input.uncertainPresses.map(\.clientMessageID), [a.clientMessageID, other.clientMessageID])
+        XCTAssertEqual(input.uncertainPresses.first?.heldPress, a.heldPress, "same id, conversation and Chat")
+
+        // A first Send that is refused never left the phone and holds nothing.
+        let fresh = try XCTUnwrap(input.submit(draft: "Never written", scope: scope()))
+        input.sendRefused(fresh.clientMessageID)
+        XCTAssertEqual(input.notice, .notReady)
+        XCTAssertFalse(input.uncertainPresses.contains { $0.clientMessageID == fresh.clientMessageID })
+
+        // Dan ends the call: the press reaches its source Chat once, and nothing is sent again.
+        var inbox = VoiceTypedHandoffInbox(epoch: 1)
+        let handoff = try XCTUnwrap(VoiceTypedHandoff(
+            draft: "", presses: input.uncertainPresses.map { VoiceTypedHandoff.Press($0) },
+            notice: input.uncertaintyNotice))
+        inbox.deposit(handoff, epoch: 1)
+        let taken = try XCTUnwrap(inbox.take(epoch: 1))
+        XCTAssertEqual(taken.presses.filter { $0.held?.clientMessageID == a.clientMessageID }.count, 1)
+        XCTAssertEqual(taken.presses.first?.held?.originChatSessionID(epoch: 1), "7")
+        XCTAssertEqual(taken.notice, .unconfirmed)
+        XCTAssertNil(inbox.take(epoch: 1))
+
+        // A late receipt still settles exactly the retried press.
+        input.receive(receipt(a.clientMessageID, .accepted(messageID: "m1")))
+        XCTAssertEqual(input.uncertainPresses.map(\.clientMessageID), [other.clientMessageID])
+    }
+
+    func testARetryKeepsTheCallsChatWhileANewCallTakesOnlyItsOwnStagedOne() {
+        let chat = VoiceHeldPress.LaunchOrigin(epoch: 1, chatSessionID: "7")
+        let other = VoiceHeldPress.LaunchOrigin(epoch: 1, chatSessionID: "9")
+        func origin(
+            retry: Bool, carPlay: Bool = false, epoch: Int? = 1,
+            staged: VoiceHeldPress.LaunchOrigin? = nil, call: VoiceHeldPress.LaunchOrigin? = nil
+        ) -> VoiceHeldPress.LaunchOrigin? {
+            .forConnection(isRetry: retry, fromCarPlay: carPlay, epoch: epoch, staged: staged, call: call)
+        }
+        XCTAssertEqual(origin(retry: false, staged: chat), chat)
+        XCTAssertEqual(origin(retry: true, call: chat), chat)
+        XCTAssertEqual(origin(retry: true, staged: other, call: chat), chat, "a Chat opened since does not take the call")
+        XCTAssertNil(origin(retry: false, call: chat), "a new call from Home takes no earlier call's Chat")
+        XCTAssertNil(origin(retry: true), "an originless call stays originless")
+        XCTAssertNil(origin(retry: true, carPlay: true, call: chat))
+        XCTAssertNil(origin(retry: true, epoch: 2, call: chat), "another sign-in never inherits it")
+        XCTAssertNil(origin(retry: true, epoch: nil, call: chat))
+    }
+
     /// Send again is one press's retry only from the composer that press left untouched. The words never decide it.
     func testAnUntouchedDraftRetriesItsOwnPressWhileAnEditedAndRetypedOneIsANewMessageThatLeavesTheFirstRecoverable() throws {
         var input = typing()
@@ -1895,8 +1958,10 @@ final class VoiceTypedInputTests: XCTestCase {
         let paged = await log.pages
         XCTAssertTrue(paged.isEmpty, "The cursor reads the one message; no paging back")
 
-        // A row that is not exactly that Jarvis message in that conversation, or none, is storage only.
-        for other in [try row("90"), try row("89", role: "dan"), try row("89", session: "13")] {
+        // A row that is not exactly that Jarvis message in that conversation, or none, is storage only. Neither is a reply
+        // the service marked cut off: it shows as partial in Chat and is never counted as the answer.
+        let cutOff = try history([stored("89", role: "jarvis", text: "Done", ["interrupted": true])]).messages[0]
+        for other in [try row("90"), try row("89", role: "dan"), try row("89", session: "13"), cutOff] {
             let outcomes = await check([press], LookupLog(), lookup: { _ in .stored(found) }, messages: ["89": other])
             XCTAssertEqual(outcomes[press.clientMessageID], .stored(found.voiceReceipt, answerMessageID: nil))
         }

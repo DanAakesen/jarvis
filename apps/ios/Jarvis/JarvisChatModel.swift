@@ -14,6 +14,7 @@ struct JarvisChatRow: Identifiable, Equatable {
     var sourceTurnID: String?
     var replyToTurnID: String?
     var interrupted: Bool
+    var isLiveSpeech = false
     var toolCalls: [ChatHistoryToolCall]
     let attachments: [ChatHistoryAttachment]
     var previewData: [String: Data] = [:]
@@ -23,6 +24,8 @@ struct JarvisChatRow: Identifiable, Equatable {
     var nativeResults: [ChatNativeResult] = []
     /// The live stream saw this reply's turn confirm a calendar write; History's stored tools replace it (#2876).
     var confirmedCalendarWrite = false
+    /// The Home message this question was sent about, known only on the iPhone that sent it: History stores none.
+    var homeQuote: String?
 
     init(_ message: ChatHistoryMessage) {
         id = message.id
@@ -35,6 +38,7 @@ struct JarvisChatRow: Identifiable, Equatable {
         sourceTurnID = message.sourceTurnId
         replyToTurnID = message.replyToTurnId
         interrupted = message.interrupted
+        isLiveSpeech = message.liveSpeech
         toolCalls = message.toolCalls
         attachments = message.attachments.filter { !Self.isLiveFrame($0) }
         blocks = message.blocks
@@ -94,6 +98,7 @@ struct RenderedChatRow: Identifiable {
     let message: JarvisChatRow
     let replyTools: [ChatHistoryToolCall]
     let unansweredTools: [ChatHistoryToolCall]
+    let saidAloud: Bool
 
     var id: String { message.id }
 }
@@ -193,19 +198,39 @@ struct PendingDispatchedSubmission {
     }
 
     /// The same request with one more file, for a file picked for a kept request. A request with another file is a
-    /// different message, so it is a new press.
+    /// different message, so it is a new press; it still continues the same Home message or asks about the same email.
     func adding(_ attachment: PendingChatAttachment) -> PendingDispatchedSubmission {
         PendingDispatchedSubmission(
             sessionID: sessionID, text: text, attachments: attachments + [attachment],
             uploadedAttachmentIDs: uploadedAttachmentIDs, visualFrame: visualFrame,
             draftRevision: draftRevision, priorServerMessageIDs: priorServerMessageIDs,
-            failureMessage: failureMessage
+            failureMessage: failureMessage,
+            press: press?.renewed()
         )
     }
 }
 
+/// The search for Dan's conversation stopped with older History still unread, so none may be started.
+private struct ConversationUnidentified: Error {}
+
 typealias JarvisBackgroundTaskLease = ChatBackgroundTaskLease
 typealias JarvisChatTurnRecoveryStore = ChatTurnRecoveryStore<PendingDispatchedSubmission>
+
+extension ChatTurnRecoveryStore where PendingPayload == PendingDispatchedSubmission {
+    /// Mail's Summarize, kept here rather than in Chat's single hand-off, so a second tap before Chat takes the first
+    /// never replaces it. Each tap is a request of its own, with its email and a new press id, that Chat sends once it
+    /// is free: never into a running reply, the composer or the shared draft. Nil for another account session.
+    @discardableResult
+    func askAboutMail(_ request: JarvisMailChatRequest, epoch: Int) -> UUID? {
+        guard ChatSteeringContinuationPolicy.keptRequestIsSendable(text: request.words) else { return nil }
+        return keepRequest(PendingDispatchedSubmission(
+            sessionID: nil, text: request.words, attachments: [], visualFrame: nil, draftRevision: nil,
+            priorServerMessageIDs: [],
+            failureMessage: JarvisChatLocalization.string(.mailAskWaits, language: .en),
+            press: .begin(mailSelection: request.selection)
+        ), epoch: epoch, sendsWhenIdle: true)
+    }
+}
 
 extension ChatBackgroundTaskLease {
     func install(_ identifier: UIBackgroundTaskIdentifier) {
@@ -244,11 +269,27 @@ final class JarvisChatModel: ObservableObject {
     let composerDraft = ChatComposerDraft()
     private(set) lazy var sharedDraft: JarvisSharedChatDraft? = {
         guard !fixtureMode, let client else { return nil }
-        return JarvisSharedChatDraft(client: client, editor: composerDraft)
+        let draft = JarvisSharedChatDraft(client: client, editor: composerDraft)
+        draft.onShow = { [weak self] text in self?.sharedDraftShowed(text) }
+        return draft
     }()
     @Published var pendingAttachments: [PendingChatAttachment] = []
+    /// The Home message the next question continues. Shown as a removable chip, and kept in the session's recovery
+    /// store so a recreated Chat shows it beside the synced draft, armed Send included.
+    @Published private(set) var homeFollowUp: ChatHomeFollowUp? {
+        didSet {
+            if oldValue != homeFollowUp { turnRecovery?.setHomeFollowUp(homeFollowUp, epoch: sessionEpoch) }
+        }
+    }
     @Published var isLoading = true
-    @Published private(set) var isReadyForHandoff = false
+    @Published private(set) var isReadyForHandoff = false {
+        didSet {
+            if isReadyForHandoff {
+                sendArmedHomeFollowUpIfIdle()
+                sendWaitingRequestIfIdle()
+            }
+        }
+    }
     @Published var isLoadingOlder = false
     @Published var isSending = false
     @Published private(set) var isAwaitingSharedSubmission = false
@@ -258,6 +299,7 @@ final class JarvisChatModel: ObservableObject {
     private var thinkingPhrase = ""
     @Published var isCancelling = false
     @Published var resolvingConfirmationDecisions = [String: ConfirmationDecision]()
+    @Published private(set) var answeringNotifications = Set<String>()
     /// Blocks whose data table is open. Held here, not in the block view, so it survives the list recycling the
     /// view when it scrolls away and the reply being replaced by its stored copy.
     @Published var expandedBlockDataIDs = Set<String>()
@@ -267,9 +309,20 @@ final class JarvisChatModel: ObservableObject {
     @Published var actionError: String?
     @Published private(set) var turnNotice: String?
     private var unconfirmedTurnID: String?
+    /// True once a History page has been read, so having no conversation is known rather than unread. A waiting
+    /// question never opens a second conversation because History could not be read.
+    private(set) var hasReadHistory = false {
+        didSet {
+            if hasReadHistory && !oldValue {
+                sendArmedHomeFollowUpIfIdle()
+                sendWaitingRequestIfIdle()
+            }
+        }
+    }
+    /// The reply followed once more after its followed stream was lost, so a failing stream is never chased in a loop.
+    private var refollowedTurn: ActiveChatTurn?
     @Published private(set) var replyFocusRequest: JarvisChatFocusRequest?
     @Published private(set) var prependAnchor: JarvisChatPrependAnchor?
-    var replyTargetMessageID: String? { replyFocusRequest?.messageID }
     /// Retry keeps what was sent, including its attachments.
     @Published private(set) var failedTurn: FailedTurn?
 
@@ -377,6 +430,8 @@ final class JarvisChatModel: ObservableObject {
     }
 
     private var observedMemoryWriteIDs = Set<String>()
+    /// Headlines of the Home messages this phone's questions were sent about, by message id.
+    private var homeQuotes = [String: String]()
 
     var liveTools: [ChatToolActivity] { toolActivities.filter { $0.source == "chat" && turnMessageIDs.contains($0.messageId) } }
     @Published var nowFeed: JarvisNowFeed?
@@ -396,23 +451,32 @@ final class JarvisChatModel: ObservableObject {
     private var prependAnchorRevision = 0
     private var replyTarget: JarvisReplyNotificationTarget?
     private var retryReplyTarget: JarvisReplyNotificationTarget?
-    private var sessionID: String?
+    private var sessionID: String? {
+        didSet { if let sessionID { turnRecovery?.setChatSessionID(sessionID, epoch: sessionEpoch) } }
+    }
+    /// The conversation this screen stands in: a rebuilt screen whose History page held only Voice rows has none of
+    /// its own, while the signed-in session still knows the one it used.
+    private var standingSessionID: String? { sessionID ?? turnRecovery?.chatSessionID(epoch: sessionEpoch) }
+    private var sessionLookup: Task<String, any Error>?
     private var activeMessageID: String? { lifecycle.activeMessageID }
     private var turnAcceptance: AsyncStream<String>.Continuation?
     private var acceptedTurnID: Task<String?, Never>?
-    /// Root messages of the turns this device saw the server accept. See `foreignRunningTurnMessageID`.
-    private var ownedTurnMessageIDs = Set<String>()
     private var uploadedAttachmentIDs: [UUID: String] = [:]
     private var sentTurnAttachments: [ChatHistoryAttachment] = []
     private let photoLoader = JarvisChatPhotoLoader()
     private var locallyResolvedConfirmationIDs = Set<String>()
     private let turnRecovery: JarvisChatTurnRecoveryStore?
     private let sessionEpoch: Int
+    /// The sign-in this conversation belongs to, so its reads never count under another. A fixture has none.
+    let badgeAccount: String
+    /// Home reads again when Chat is refused one of its messages.
+    private let onHomeFollowUpRefused: @MainActor (JarvisHomeBriefingRef?) -> Void
     private let initialDraftRevision: UUID
     @Published private(set) var isSessionInvalidated = false
     private var recoveryObserverToken: ChatTurnRecoveryObserverToken?
     private var adoptedUndispatchedRetryID: UUID?
     private var lifecycle = ChatTurnObservationCoordinator()
+    private let replyDetail = ChatReplyDetailRecovery()
     private var pendingDispatchedSubmission: PendingDispatchedSubmission?
     private var inFlightDispatchedSubmission: PendingDispatchedSubmission?
     private var inFlightUndispatchedSubmission: PendingDispatchedSubmission?
@@ -424,11 +488,17 @@ final class JarvisChatModel: ObservableObject {
     private var stopBackgroundLease: JarvisBackgroundTaskLease?
     private var stopBackgroundLeaseID: UUID?
     private var didLoad = false
+    /// The warm-up's History read, reused by the first open so it is not read twice.
+    private var preparedHistory: (task: Task<ChatHistoryPage, any Error>, started: ContinuousClock.Instant)?
+    private static let preparedHistoryLifetime = Duration.seconds(60)
     private var needsPostLoadResumeRecovery = false
     private var fixtureTurnUsed = false
     private var activityRefreshID = UUID()
+    private var initialActivityRead: Task<Void, Never>?
     let fixtureMode: Bool
     let startupError: String?
+    /// The session's Calendar and Mail write receipts.
+    var receipts: JarvisWriteReceipts?
 
     private static let preDispatchCancellationMessage =
         "Message was not sent before Jarvis went to the background. Send again when ready."
@@ -450,6 +520,40 @@ final class JarvisChatModel: ObservableObject {
         replyTarget = nil
     }
 
+    /// The alert Chat was opened for, before the first load. A kept conversation may have been made earlier.
+    func setInitialReplyTarget(_ target: JarvisReplyNotificationTarget?) {
+        guard !didLoad else { return }
+        replyTarget = target
+    }
+
+    /// Reads the latest History page before Chat is opened, so it opens on the conversation. Only this one read: nothing
+    /// is marked, reattached, sent or downloaded, and the first open still runs its full load.
+    func prepareForDisplay() async {
+        guard !fixtureMode, isSessionValid, !didLoad, preparedHistory == nil, messages.isEmpty, let client else { return }
+        let task = Task { try await client.history() }
+        preparedHistory = (task, .now)
+        guard let page = try? await task.value else {
+            if preparedHistory?.task == task { preparedHistory = nil }
+            return
+        }
+        // A load that began meanwhile owns the transcript and takes this read itself.
+        guard isSessionValid, !didLoad, messages.isEmpty else { return }
+        apply(page, replacing: true)
+        historyPaging.replaceHistory(nextCursor: page.nextCursor, pageIDs: page.messages.map(\.id))
+        isLoading = false
+    }
+
+    /// An alert may name something newer than the warm-up read, so its open reads History again.
+    func discardPreparedHistory() {
+        preparedHistory = nil
+    }
+
+    private func recentPreparedHistory() async -> ChatHistoryPage? {
+        guard let prepared = preparedHistory,
+              prepared.started.duration(to: .now) < Self.preparedHistoryLifetime else { return nil }
+        return try? await prepared.task.value
+    }
+
     private func chatCopy(_ key: JarvisChatLocalizationKey) -> String {
         JarvisChatLocalization.string(key, language: appLanguage)
     }
@@ -462,9 +566,11 @@ final class JarvisChatModel: ObservableObject {
         startupError: String? = nil,
         replyTarget: JarvisReplyNotificationTarget? = nil,
         turnRecovery: JarvisChatTurnRecoveryStore? = nil,
-        sessionEpoch: Int = 0
+        sessionEpoch: Int = 0,
+        onHomeFollowUpRefused: @escaping @MainActor (JarvisHomeBriefingRef?) -> Void = { _ in }
     ) {
-        self.client = client.map { JarvisChatClient(client: $0) }
+        self.onHomeFollowUpRefused = onHomeFollowUpRefused
+        self.client = client.map { JarvisChatClient(client: $0, supportsMessageDrafts: true) }
         nowClient = client.map { JarvisNowFeedClient(client: $0) }
         updatesClient = client.map { JarvisWorkspaceClient(client: $0) }
         factoryClient = client.map { JarvisFactoryClient(client: $0) }
@@ -475,6 +581,7 @@ final class JarvisChatModel: ObservableObject {
         self.replyTarget = replyTarget
         self.turnRecovery = turnRecovery
         self.sessionEpoch = sessionEpoch
+        badgeAccount = fixtureMode ? "" : JarvisOpeningEvidence.account
         initialDraftRevision = composerDraft.value.revision
         // Scope shared recovery synchronously to this epoch before adopting anything, even if ContentView's
         // async `.task(id: sessionEpoch)` has not executed yet.
@@ -482,6 +589,8 @@ final class JarvisChatModel: ObservableObject {
         recoveryObserverToken = turnRecovery?.observeStateChanges { [weak self] in
             self?.handleTurnRecoveryStateChange()
         }
+        // Before adopting a kept request, so restored words never pick up a message chosen for something else.
+        homeFollowUp = turnRecovery?.homeFollowUp(epoch: sessionEpoch)
         adoptSharedTurnRecovery()
         syncSharedSubmissionState()
         refreshKeptRequests()
@@ -525,12 +634,8 @@ final class JarvisChatModel: ObservableObject {
     }
 
     @discardableResult
-    func load() async -> Bool {
-        await loadPrimaryOutcome() == .completed
-    }
-
-    @discardableResult
     func loadPrimaryOutcome(
+        startsActivityStream: Bool = false,
         onReplyTargetApplied: (@MainActor () -> Void)? = nil
     ) async -> ChatWarmOpenOutcome {
         guard isSessionValid, !didLoad else { return .supersededOrInvalidated }
@@ -594,13 +699,16 @@ final class JarvisChatModel: ObservableObject {
             }
         } else {
             do {
-                let page = try await client.history()
+                let prepared = await recentPreparedHistory()
+                let page: ChatHistoryPage
+                if let prepared { page = prepared } else { page = try await client.history() }
                 guard isSessionValid, historyCoordinator.isCurrentGeneration(generation) else {
                     return .supersededOrInvalidated
                 }
                 guard !Task.isCancelled, !lifecycle.isObservationSuspended else { return .interrupted }
+                preparedHistory = nil
                 apply(page, replacing: true)
-                historyPaging.replaceHistory(nextCursor: page.nextCursor)
+                historyPaging.replaceHistory(nextCursor: page.nextCursor, pageIDs: page.messages.map(\.id))
                 historyError = nil
                 completedHistoryLoad = true
             } catch {
@@ -668,7 +776,8 @@ final class JarvisChatModel: ObservableObject {
         } else {
             needsPostLoadResumeRecovery = true
         }
-        await refreshActivity()
+        if startsActivityStream { await refreshOnActivityConnection() }
+        else { await refreshActivity() }
         guard isSessionValid, historyCoordinator.isCurrentGeneration(generation) else {
             return .supersededOrInvalidated
         }
@@ -723,7 +832,7 @@ final class JarvisChatModel: ObservableObject {
             let page = try await client.history()
             guard !Task.isCancelled, isSessionValid, historyCoordinator.isCurrentGeneration(generation) else { return }
             apply(page, replacing: true)
-            historyPaging.replaceHistory(nextCursor: page.nextCursor)
+            historyPaging.replaceHistory(nextCursor: page.nextCursor, pageIDs: page.messages.map(\.id))
         } catch {
             guard !Task.isCancelled, isSessionValid, historyCoordinator.isCurrentGeneration(generation) else { return }
             historyError = message(for: error)
@@ -1255,6 +1364,7 @@ final class JarvisChatModel: ObservableObject {
             composerText: composerDraft.value.text, hasPendingAttachments: !pendingAttachments.isEmpty
         ) {
             let before = pendingAttachments.count
+            holdBackHomeFollowUp()
             addAttachment(name: photo.name, contentType: photo.contentType, data: data)
             return pendingAttachments.count > before
         }
@@ -1271,6 +1381,175 @@ final class JarvisChatModel: ObservableObject {
         uploadedAttachmentIDs[attachment.id] = nil
     }
 
+    /// Continue in Chat from a Home message: nothing is sent now. Words typed on Home wait in the composer, or beside an
+    /// unsent draft as a request of their own that continues the same message. A draft already there is not about it, so
+    /// the message waits for the next question unless Dan adds it to that draft. A saved draft that comes back later
+    /// makes it wait the same way.
+    func continueHomeMessage(_ followUp: ChatHomeFollowUp, words: String, handoffID: UUID) {
+        if words.isEmpty, chooseAgainForRetry(followUp) { return }
+        let composerFree = ChatSteeringContinuationPolicy.composerIsFree(
+            composerText: composerDraft.value.text, hasPendingAttachments: !pendingAttachments.isEmpty
+        )
+        if case .keepApart = placeHandoff(words, handoffID: handoffID, sendsAtOnce: false, choiceUsesComposer: false) {
+            keepHandoffRequest(words, visualFrame: nil, voicePress: nil, press: .begin(homeFollowUp: followUp.chosen))
+            return
+        }
+        if homeFollowUp?.refusal != nil {
+            composerPressClaim = nil
+            actionError = nil
+        }
+        homeFollowUp = .selecting(
+            followUp, over: homeFollowUp, composerIsFree: composerFree, words: composerDraft.value.text
+        )
+    }
+
+    /// Choosing a refused card again on Home answers the refusal of the question Retry holds for it.
+    private func chooseAgainForRetry(_ followUp: ChatHomeFollowUp) -> Bool {
+        if failedTurn != nil {
+            guard !composerCarriesRefusedRequest, let press = failedTurn?.press?.choosingAgain(followUp) else {
+                return false
+            }
+            failedTurn?.press = press
+            turnRecovery?.clearUndispatchedRetry(epoch: sessionEpoch)
+        } else {
+            guard let kept = keptRequests.first, let press = kept.payload.press?.choosingAgain(followUp) else {
+                return false
+            }
+            updateKeptRequest(id: kept.id) {
+                $0.press = press
+                $0.failureMessage = nil
+            }
+        }
+        turnNotice = nil
+        actionError = chatCopy(.homeFollowUpChosenAgain)
+        return true
+    }
+
+    /// Add to message, or the composer emptied: the waiting Home message joins what comes next.
+    func attachHomeFollowUp() {
+        guard var followUp = homeFollowUp, followUp.awaitsDraft else { return }
+        followUp.awaitsDraft = false
+        followUp.words = composerDraft.value.text
+        homeFollowUp = followUp
+    }
+
+    /// Words from elsewhere took the composer: they are not about the chosen message, which waits for the next one.
+    private func holdBackHomeFollowUp() {
+        if homeFollowUp?.awaitsDraft == false { homeFollowUp?.awaitsDraft = true }
+    }
+
+    /// A saved or synced draft put words the message was not chosen with into the composer.
+    private func sharedDraftShowed(_ text: String) {
+        if !text.isEmpty, text != homeFollowUp?.words { holdBackHomeFollowUp() }
+        sendArmedHomeFollowUpIfIdle()
+    }
+
+    /// Leaving Chat: the message keeps the words it goes with, and an armed question he has not changed since pressing
+    /// Send may come back with the saved draft. A Send armed with attached files is cancelled, so it never goes while
+    /// Chat is away.
+    func leaveHomeQuestion() {
+        guard var followUp = homeFollowUp, !followUp.awaitsDraft else { return }
+        followUp.words = composerDraft.value.text
+        if var armed = followUp.armed {
+            let step = followUp.armedStep(
+                composer: composerDraft.value, attachmentIDs: pendingAttachments.map(\.id), sessionID: sessionID
+            )
+            armed.leftChat = true
+            followUp.armed = step == .disarm || !armed.attachmentIDs.isEmpty ? nil : armed
+        }
+        homeFollowUp = followUp
+    }
+
+    func composerEmptinessChanged() {
+        if composerDraft.value.text.isEmpty, pendingAttachments.isEmpty { attachHomeFollowUp() }
+        sendArmedHomeFollowUpIfIdle()
+    }
+
+    /// The chip's remove button: the next Send goes without the Home message, also for a restored draft.
+    func removeHomeFollowUp() {
+        guard let removed = homeFollowUp else { return }
+        homeFollowUp = nil
+        if composerPressClaim?.press.homeFollowUp?.ref == removed.ref { composerPressClaim = nil }
+        if removed.refusal != nil { actionError = nil }
+        if failedTurn?.press?.homeFollowUp?.ref == removed.ref, composerCarriesRefusedRequest {
+            failedTurn = nil
+            actionError = nil
+            turnRecovery?.clearUndispatchedRetry(epoch: sessionEpoch)
+        }
+    }
+
+    /// The Home message of the question Retry holds, when the composer does not already show it.
+    var retryHomeFollowUp: ChatHomeFollowUp? {
+        guard isSessionValid, let candidate = retryCandidate else { return nil }
+        if failedTurn != nil, composerCarriesRefusedRequest { return nil }
+        return candidate.press?.homeFollowUp
+    }
+
+    /// Dan's removal of the Home message from the question Retry holds: it then goes on its own.
+    func removeRetryHomeFollowUp() {
+        if failedTurn != nil {
+            failedTurn?.press = failedTurn?.press?.releasingHomeFollowUp()
+            turnRecovery?.clearUndispatchedRetry(epoch: sessionEpoch)
+            actionError = chatCopy(.homeFollowUpRemovedRetry)
+        } else if let id = keptRequests.first?.id {
+            updateKeptRequest(id: id) {
+                $0.press = $0.press?.releasingHomeFollowUp()
+                $0.failureMessage = nil
+            }
+        }
+    }
+
+    /// Send is refused until Dan removes this line or chooses the message again.
+    var holdsRefusedHomeFollowUp: Bool {
+        homeFollowUp?.awaitsDraft == false && homeFollowUp?.refusal != nil
+    }
+
+    /// A Home message never steers a running reply: Send keeps the words, and they go as their own turn once it ends.
+    private func armHomeFollowUp(_ followUp: ChatHomeFollowUp) {
+        var queued = followUp
+        queued.words = composerDraft.value.text
+        queued.armed = ChatHomeFollowUp.Armed(
+            composer: composerDraft.value, attachmentIDs: pendingAttachments.map(\.id), sessionID: sessionID
+        )
+        homeFollowUp = queued
+        actionError = nil
+    }
+
+    /// Shown for as long as a Send is armed, on a rebuilt screen too.
+    private var queuedHomeNotice: String? {
+        guard let armed = homeFollowUp?.armed else { return nil }
+        return chatCopy(armed.attachmentIDs.isEmpty ? .homeFollowUpQueued : .homeFollowUpQueuedFiles)
+    }
+
+    /// Deferred, so a Send never starts in the middle of the state change that reported the reply's end.
+    private func sendArmedHomeFollowUpIfIdle() {
+        guard homeFollowUp?.armed != nil else { return }
+        Task { @MainActor [weak self] in self?.sendArmedHomeFollowUp() }
+    }
+
+    /// A changed question is cancelled at once. It is sent only by a Chat on screen and loaded that sees no running or
+    /// unconfirmed turn, and only while the recovery store still holds this same armed question, so two screens never
+    /// send it twice.
+    private func sendArmedHomeFollowUp() {
+        guard isSessionValid, !lifecycle.isObservationSuspended,
+              turnRecovery == nil || turnRecovery?.homeFollowUp(epoch: sessionEpoch) == homeFollowUp,
+              // Until History is read this screen only stands where it saw the conversation itself.
+              let step = homeFollowUp?.armedStep(
+                  composer: composerDraft.value, attachmentIDs: pendingAttachments.map(\.id),
+                  sessionID: hasReadHistory ? standingSessionID : sessionID
+              ) else { return }
+        if step == .send {
+            // Only this automatic send waits for a lost reply's end; Dan's own Send does not.
+            guard isReadyForHandoff, !lifecycle.isSending, !hasActiveSharedPreAckSubmission,
+                  !hasPendingDispatchedSubmission,
+                  turnRecovery?.unsettledReply(epoch: sessionEpoch) == nil else { return }
+        } else if step == .wait {
+            return
+        }
+        homeFollowUp?.armed = nil
+        if step == .send { send() }
+    }
+
     func attachmentImageData(_ attachment: ChatHistoryAttachment) async throws -> Data {
         if fixtureMode && JarvisChatPhotoFixture.isEnabled {
             return try JarvisChatPhotoFixture.imageData(id: attachment.id)
@@ -1281,15 +1560,24 @@ final class JarvisChatModel: ObservableObject {
         return try await photoLoader.data(from: url)
     }
 
-    /// Creates the chat session on demand so a live stream can start before the first message.
-    private func liveSessionID() async -> String? {
-        if let sessionID { return sessionID }
-        guard let client, !fixtureMode,
-              let session = try? await client.createSession() else { return nil }
-        if sessionID == nil {
-            sessionID = session.id
+    /// The conversation a share feeds. While it cannot be identified the share waits, without more reads, until a
+    /// message or a History read settles it; Dan is told Jarvis is not receiving it yet.
+    private func shareSessionID() async -> String? {
+        guard let client, !fixtureMode else { return nil }
+        do {
+            return try await conversationSessionID(client)
+        } catch {
+            guard !Task.isCancelled, isSessionValid else { return nil }
+            actionError = chatCopy(.shareAwaitsConversation)
         }
-        return sessionID
+        while !Task.isCancelled && isSessionValid {
+            if let sessionID {
+                if actionError == chatCopy(.shareAwaitsConversation) { actionError = nil }
+                return sessionID
+            }
+            try? await Task.sleep(for: .seconds(1))
+        }
+        return nil
     }
 
     /// Keeps sending sampled frames of a live screen share or camera while it lasts, so Jarvis receives a
@@ -1298,7 +1586,7 @@ final class JarvisChatModel: ObservableObject {
         stopLiveStream()
         guard let watchClient, !fixtureMode else { return }
         liveStreamTask = Task { [weak self] in
-            guard let sessionID = await self?.liveSessionID(), !Task.isCancelled else { return }
+            guard let sessionID = await self?.shareSessionID(), !Task.isCancelled else { return }
             let feedId = UUID().uuidString
             await LiveFrameStreamer(
                 source: source,
@@ -1313,14 +1601,25 @@ final class JarvisChatModel: ObservableObject {
         liveStreamTask?.cancel()
         liveStreamTask = nil
         liveFrame = nil
+        if actionError == chatCopy(.shareAwaitsConversation) { actionError = nil }
     }
 
     /// Send, Enter and the Home and Search hand-offs all end here. While a reply runs, whoever started it, the typed
     /// text is added to that reply (`addToRunningReply`).
     func send(visualFrame: PendingVisualFrame? = nil) {
         guard canSend else { return }
+        if holdsRefusedHomeFollowUp, let refusal = homeFollowUp?.refusal {
+            // Never sent without its Home message and never with another: Dan removes it or chooses it again.
+            turnNotice = nil
+            actionError = message(for: JarvisChatClientError.homeFollowUpRefused(refusal))
+            return
+        }
         if isSending {
-            addToRunningReply()
+            if let followUp = homeFollowUp, !followUp.awaitsDraft {
+                armHomeFollowUp(followUp)
+            } else {
+                addToRunningReply()
+            }
             return
         }
         if composerCarriesRefusedRequest, failedTurn?.visualFrame != nil, visualFrame == nil {
@@ -1329,8 +1628,11 @@ final class JarvisChatModel: ObservableObject {
             return
         }
         let submission = sharedDraft?.beginSubmission()
-        let press = pressForComposer()
+        let press = pressForComposer().sending(homeFollowUp)
+        if homeFollowUp?.awaitsDraft == false { homeFollowUp = nil }
         let text = composerDraft.value.consume()
+        // The draft a waiting Home message stood beside has gone, so it joins the next question.
+        attachHomeFollowUp()
         startTurn(text: text, attachments: pendingAttachments, visualFrame: visualFrame,
                   draftRevision: composerDraft.value.revision, submission: submission, press: press)
     }
@@ -1343,19 +1645,6 @@ final class JarvisChatModel: ObservableObject {
             requestText: turn.text,
             restoredRevision: turn.restoredDraftRevision
         )
-    }
-
-    private func isOwnTurn(_ messageID: String) -> Bool {
-        ownedTurnMessageIDs.contains(messageID)
-            || (turnRecovery?.isOwnedTurn(messageID: messageID, epoch: sessionEpoch) ?? false)
-    }
-
-    /// The running turn another device started, which Retry never races. A turn is this device's own only when it saw
-    /// the server accept it; a turn found by a lookup, left after a refusal or kept across an app restart is another
-    /// device's, which fails safe.
-    var foreignRunningTurnMessageID: String? {
-        guard isSessionValid, lifecycle.isSending, let id = activeMessageID, !isOwnTurn(id) else { return nil }
-        return id
     }
 
     /// Adds the typed text to the reply that is running, mine or another device's: the turn shown now, or, before the
@@ -1422,9 +1711,11 @@ final class JarvisChatModel: ObservableObject {
         case .sendApart, .keepApart:
             break
         case .sendAtOnce:
+            holdBackHomeFollowUp()
             composerDraft.value.replace(with: text)
             bindComposer(toHandoff: handoffID, plusChoice: false)
         case .holdInComposer(let held):
+            if held != composerDraft.value.text { holdBackHomeFollowUp() }
             composerDraft.value.replace(with: held)
             bindComposer(toHandoff: handoffID, plusChoice: !sendsAtOnce && choiceUsesComposer)
         case .keepApartWithChoice:
@@ -1470,11 +1761,34 @@ final class JarvisChatModel: ObservableObject {
         keepHandoffRequest(text, visualFrame: visualFrame, voicePress: nil) != nil
     }
 
+    /// Only a loaded Chat on screen with no running, unaccepted or unconfirmed turn takes a waiting request, and the
+    /// take removes it, so it never goes twice.
+    private func sendWaitingRequest() {
+        guard isSessionValid, !lifecycle.isObservationSuspended, isReadyForHandoff, !lifecycle.isSending,
+              !hasActiveSharedPreAckSubmission, !hasPendingDispatchedSubmission,
+              sessionID != nil || hasReadHistory || turnRecovery?.chatSessionID(epoch: sessionEpoch) != nil,
+              let next = turnRecovery?.takeWaitingRequest(epoch: sessionEpoch) else { return }
+        refreshKeptRequests()
+        startTurn(text: next.text, attachments: next.attachments, visualFrame: nil, draftRevision: nil,
+                  press: next.press, targetSessionID: next.sessionID)
+    }
+
+    /// Deferred, so a send never starts in the middle of the state change that reported the reply's end.
+    private func sendWaitingRequestIfIdle() {
+        guard currentKeptRequests.contains(where: \.sendsWhenIdle) else { return }
+        Task { @MainActor [weak self] in self?.sendWaitingRequest() }
+    }
+
+    /// A question that goes by itself once the running reply ends: Mail's, or an armed Home question.
+    private var hasQuestionAfterReply: Bool {
+        homeFollowUp?.armed != nil || currentKeptRequests.contains(where: \.sendsWhenIdle)
+    }
+
     /// Who this Chat is, taken at the moment a call is started from it: the signed-in session and this conversation.
     /// Nil when the session is not usable or no conversation exists yet, so nothing is ever inferred later.
     func voiceLaunchOrigin() -> VoiceHeldPress.LaunchOrigin? {
         guard isSessionValid, !fixtureMode else { return nil }
-        return VoiceHeldPress.LaunchOrigin(epoch: sessionEpoch, chatSessionID: sessionID)
+        return VoiceHeldPress.LaunchOrigin(epoch: sessionEpoch, chatSessionID: standingSessionID)
     }
 
     /// Keeps one typed Voice press whose outcome is unknown, apart, together with who it went out as, so the owner's
@@ -1489,14 +1803,14 @@ final class JarvisChatModel: ObservableObject {
     }
 
     private func keepHandoffRequest(
-        _ text: String, visualFrame: PendingVisualFrame?, voicePress: VoiceHeldPress?
+        _ text: String, visualFrame: PendingVisualFrame?, voicePress: VoiceHeldPress?, press: ChatHeldPress? = nil
     ) -> UUID? {
         guard isSessionValid, ChatSteeringContinuationPolicy.keptRequestIsSendable(text: text) else { return nil }
         return keepRequest(PendingDispatchedSubmission(
             sessionID: voicePress == nil ? sessionID : voicePress?.originChatSessionID(epoch: sessionEpoch),
             text: text, attachments: [], visualFrame: visualFrame,
             draftRevision: nil, priorServerMessageIDs: [],
-            failureMessage: voicePress == nil ? nil : chatCopy(.keptVoiceCheck), voicePress: voicePress
+            failureMessage: voicePress == nil ? nil : chatCopy(.keptVoiceCheck), press: press, voicePress: voicePress
         ))
     }
 
@@ -1574,6 +1888,9 @@ final class JarvisChatModel: ObservableObject {
 
     var hasRetryCandidate: Bool { retryCandidate != nil }
 
+    /// The email that request is about, so the screen can name it beside words that read the same.
+    var retrySelection: JarvisMailSelection? { isSessionValid ? retryCandidate?.press?.mailSelection : nil }
+
     /// True when Retry would send a kept request, a message that is apart from the draft and from any failed request.
     var retryCandidateIsKept: Bool { failedTurn == nil && !keptRequests.isEmpty }
 
@@ -1630,10 +1947,11 @@ final class JarvisChatModel: ObservableObject {
     /// Retry waits, then why a request is kept apart. Nil when there is nothing to say.
     var composerBannerText: String? {
         let lead = actionError ?? turnNotice
+        let queued = queuedHomeNotice
         let kept = keptRequestNotice
         let behind = keptBehindNotice
-        guard lead != nil || kept != nil || behind != nil else { return nil }
-        return [lead, retryHoldNotice, kept, behind].compactMap { $0 }.joined(separator: " ")
+        guard lead != nil || queued != nil || kept != nil || behind != nil else { return nil }
+        return [lead, queued, retryHoldNotice, kept, behind].compactMap { $0 }.joined(separator: " ")
     }
 
     /// Only the first kept request shows in full, so the others say how many wait behind it. They come up in order,
@@ -1657,6 +1975,10 @@ final class JarvisChatModel: ObservableObject {
     /// request is never refused, so it always waits for the reply to end.
     var canRetryFailedTurn: Bool {
         guard isSessionValid, let turn = retryCandidate, !hasActiveSharedPreAckSubmission else { return false }
+        // The server would refuse the same Home message again: Dan removes it or chooses it again first.
+        if turn.press?.homeFollowUp?.refusal != nil { return false }
+        // A waiting question sends itself once Chat is free; sending it earlier could open a second conversation.
+        if retryCandidateIsKept, keptRequests.first?.sendsWhenIdle == true { return false }
         if retryCandidateIsKept, !ChatSteeringContinuationPolicy.keptRequestIsSendable(text: turn.text) { return false }
         return retryAvailability(for: turn) != .afterReplyEnds
     }
@@ -1721,7 +2043,6 @@ final class JarvisChatModel: ObservableObject {
             checkKeptVoicePress()
             return
         }
-        guard canRetryFailedTurn, retryCandidate != nil else { return }
         performRetry()
     }
 
@@ -1756,7 +2077,7 @@ final class JarvisChatModel: ObservableObject {
     /// that is open. The button names it, so it is never a surprise.
     var keptVoicePressTargetsEarlierChat: Bool {
         guard let target = keptVoicePress?.sessionID else { return false }
-        return target != sessionID
+        return target != standingSessionID
     }
 
     var keptVoicePressSendAgainTitle: String {
@@ -1799,6 +2120,7 @@ final class JarvisChatModel: ObservableObject {
             submission = sharedDraft?.beginSubmission()
             _ = composerDraft.value.consume()
             composerPressClaim = nil
+            if turn.press?.homeFollowUp?.ref == homeFollowUp?.ref { homeFollowUp = nil }
             draftRevision = composerDraft.value.revision
         }
         startTurn(
@@ -1818,6 +2140,7 @@ final class JarvisChatModel: ObservableObject {
             submission = sharedDraft?.beginSubmission()
             _ = composerDraft.value.consume()
             composerPressClaim = nil
+            if turn.press?.homeFollowUp?.ref == homeFollowUp?.ref { homeFollowUp = nil }
             draftRevision = composerDraft.value.revision
         }
         let queuedIDs = Set(turn.attachments.map(\.id))
@@ -1905,6 +2228,7 @@ final class JarvisChatModel: ObservableObject {
         statusLine = thinkingPhrase
         let optimisticID = "local-\(UUID().uuidString)"
         optimisticMessageID = optimisticID
+        if let headline = press?.homeFollowUp?.headline { homeQuotes[optimisticID] = headline }
         addOrReplace(JarvisChatRow(
             id: optimisticID,
             role: .dan,
@@ -1961,7 +2285,9 @@ final class JarvisChatModel: ObservableObject {
         }
         let submission = sharedDraft?.beginSubmission()
         let press = pressForComposer()
+        if press.homeFollowUp?.ref == homeFollowUp?.ref { homeFollowUp = nil }
         let text = composerDraft.value.consume()
+        attachHomeFollowUp()
         enqueueFollowUp(
             text: text, attachments: [], visualFrame: nil,
             draftRevision: intent == .steerRunningTurn ? nil : composerDraft.value.revision,
@@ -2307,7 +2633,7 @@ final class JarvisChatModel: ObservableObject {
         intent: ChatSteeringContinuationPolicy.FollowUpIntent,
         press: ChatHeldPress? = nil
     ) -> ChatFailedRequestPlacement {
-        if intent == .newTurnAfterRunningTurn, failedTurn == nil {
+        if intent == .newTurnAfterRunningTurn, failedTurn == nil, press?.mailSelection == nil {
             var failed = FailedTurn(text: text, attachments: attachments, visualFrame: visualFrame)
             failed.restoredDraftRevision = restoreDraftIfUntouched(PendingDispatchedSubmission(
                 sessionID: sessionID,
@@ -2323,9 +2649,10 @@ final class JarvisChatModel: ObservableObject {
             failedTurn = failed
             return failed.restoredDraftRevision == nil ? .keptApart : .backInComposer
         }
-        // A request that carried a live frame stays a whole request of its own, so its frame is never dropped.
+        // A request that carried a live frame or asks about an email stays a whole request of its own, so neither is
+        // ever dropped.
         let placement: ChatFailedRequestPlacement
-        if visualFrame != nil {
+        if visualFrame != nil || press?.mailSelection != nil {
             placement = .keptApart
         } else {
             placement = ChatSteeringContinuationPolicy.failedFollowUpPlacement(
@@ -2459,6 +2786,7 @@ final class JarvisChatModel: ObservableObject {
         let placement = handoff.placement { keepVoicePressApart($0) != nil }
         let ordinary = placement.ordinaryText
         if !ordinary.isEmpty {
+            holdBackHomeFollowUp()
             if let sharedDraft {
                 sharedDraft.adopt(ordinary)
             } else if let words = VoiceTypedHandoff(draft: ordinary, notice: nil) {
@@ -2560,6 +2888,19 @@ final class JarvisChatModel: ObservableObject {
         turnRecovery?.clearUndispatchedRetry(epoch: sessionEpoch)
     }
 
+    /// The initial workspace-ready and every reconnect already request Now and jobs. Let that
+    /// first event own the read, without holding up Chat or losing Now when the stream is slow.
+    private func refreshOnActivityConnection() async {
+        guard !fixtureMode, updatesClient != nil else { await refreshActivity(); return }
+        initialActivityRead?.cancel()
+        let previous = activityRefreshID
+        initialActivityRead = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            guard let self, !Task.isCancelled, self.activityRefreshID == previous else { return }
+            await self.refreshActivity()
+        }
+    }
+
     func refreshActivity() async {
         guard isSessionValid, !lifecycle.isObservationSuspended else { return }
         if fixtureMode && !JarvisChatFeedbackFixtureTransport.isEnabled, nowFeed != nil { return }
@@ -2580,7 +2921,7 @@ final class JarvisChatModel: ObservableObject {
         )
         guard !Task.isCancelled, isSessionValid, !lifecycle.isObservationSuspended, activityRefreshID == requestID else { return }
         await JarvisApprovalNotificationCoordinator.shared.synchronize(
-            nowFeed?.confirmations ?? [], language: appLanguage
+            nowFeed?.confirmations ?? [], language: appLanguage, questions: nowFeed.map { $0.questions ?? [] }
         )
         guard !Task.isCancelled, isSessionValid, !lifecycle.isObservationSuspended, activityRefreshID == requestID else { return }
         consumeLockScreenApprovalResult()
@@ -2629,7 +2970,12 @@ final class JarvisChatModel: ObservableObject {
 
     func resume() async {
         guard isSessionValid, !Task.isCancelled else { return }
-        guard !fixtureMode || JarvisChatFeedbackFixtureTransport.isEnabled else { return }
+        guard !fixtureMode || JarvisChatFeedbackFixtureTransport.isEnabled else {
+            // Fixtures read nothing again; the kept conversation is simply shown.
+            lifecycle.resumeObservation()
+            if didLoad { isReadyForHandoff = true }
+            return
+        }
         let previous = resumeTask
         previous?.cancel()
         if let previous {
@@ -2692,7 +3038,7 @@ final class JarvisChatModel: ObservableObject {
                 }
             },
             refreshActivity: {
-                await self.refreshActivity()
+                await self.refreshOnActivityConnection()
             }
         )
         if outcome != .aborted,
@@ -2703,9 +3049,24 @@ final class JarvisChatModel: ObservableObject {
            isReadyForHandoff {
             needsPostLoadResumeRecovery = false
         }
+        sendArmedHomeFollowUpIfIdle()
+        sendWaitingRequestIfIdle()
+    }
+
+    /// Chat left the screen but keeps the conversation. Nothing is read or sent until it is shown again, and words
+    /// handed to it meanwhile wait until the return has checked the server.
+    func leaveScreen() {
+        // An unacknowledged send is still followed, so Chat stays as if it had never been left.
+        let awaitsAcknowledgement = lifecycle.isSending && lifecycle.activeTurn == nil
+        suspendObservation()
+        if !awaitsAcknowledgement { isReadyForHandoff = false }
+        replyFocusRequest = nil
+        endPlusChoice()
     }
 
     func suspendObservation() {
+        initialActivityRead?.cancel()
+        initialActivityRead = nil
         resumeTask?.cancel()
         resumeTask = nil
         switch lifecycle.suspendObservation() {
@@ -2731,6 +3092,8 @@ final class JarvisChatModel: ObservableObject {
         }
         syncSharedSubmissionState()
         refreshKeptRequests()
+        sendArmedHomeFollowUpIfIdle()
+        sendWaitingRequestIfIdle()
     }
 
     private func handleSessionInvalidation(authFailure: Bool = false) {
@@ -2744,6 +3107,8 @@ final class JarvisChatModel: ObservableObject {
         needsPostLoadResumeRecovery = false
         replyTarget = nil
         retryReplyTarget = nil
+        preparedHistory?.task.cancel()
+        preparedHistory = nil
         turnAcceptance?.finish()
         turnAcceptance = nil
         acceptedTurnID?.cancel()
@@ -2755,10 +3120,14 @@ final class JarvisChatModel: ObservableObject {
         olderLoadTask?.cancel()
         olderLoadTask = nil
         historyCoordinator.invalidate()
+        initialActivityRead?.cancel()
+        initialActivityRead = nil
         activityRefreshID = UUID()
         stopLiveStream()
         endSendHandoffBackgroundTask()
         endStopBackgroundTask()
+        sessionLookup?.cancel()
+        sessionLookup = nil
         sessionID = nil
         optimisticMessageID = nil
         adoptedUndispatchedRetryID = nil
@@ -2771,6 +3140,8 @@ final class JarvisChatModel: ObservableObject {
         keptRequests = []
         handoffClaim = nil
         plusChoice = nil
+        homeFollowUp = nil
+        homeQuotes = [:]
         actionError = nil
         turnNotice = nil
         unconfirmedTurnID = nil
@@ -2779,6 +3150,7 @@ final class JarvisChatModel: ObservableObject {
         isLoading = false
         isLoadingOlder = false
         lifecycle.resetForNewSession()
+        replyDetail.reset()
         syncLifecyclePublishedState()
         if authFailure, let turnRecovery, turnRecovery.isCurrent(epoch: sessionEpoch) {
             turnRecovery.invalidate()
@@ -2811,10 +3183,24 @@ final class JarvisChatModel: ObservableObject {
             retry.restoredDraftRevision = restoreDraftIfUntouched(undispatched)
             retry.press = undispatched.press
             retry.sessionID = undispatched.sessionID
+            if let refusal = retry.press?.homeFollowUp?.refusal, retry.restoredDraftRevision != nil {
+                // The words and their Home message are back in the box together, as on screen.
+                turnRecovery.clearUndispatchedRetry(epoch: sessionEpoch)
+                actionError = message(for: JarvisChatClientError.homeFollowUpRefused(refusal))
+                return
+            }
             failedTurn = retry
             if actionError == nil {
                 actionError = undispatched.failureMessage ?? Self.preDispatchCancellationMessage
             }
+        }
+    }
+
+    private static func homeRetryNotice(_ refusal: ChatHomeFollowUpRefusal) -> JarvisChatLocalizationKey {
+        switch refusal {
+        case .stale: .homeFollowUpStaleRetry
+        case .unavailable: .homeFollowUpUnavailableRetry
+        case .unsupported: .homeFollowUpUnsupportedRetry
         }
     }
 
@@ -2859,6 +3245,10 @@ final class JarvisChatModel: ObservableObject {
         let cancelAvailable = lifecycle.activeMessageID != nil
         if canCancel != cancelAvailable { canCancel = cancelAvailable }
         syncSharedSubmissionState()
+        if !sending {
+            sendArmedHomeFollowUpIfIdle()
+            sendWaitingRequestIfIdle()
+        }
     }
 
     private func beginSendHandoffBackgroundTask() {
@@ -3014,6 +3404,7 @@ final class JarvisChatModel: ObservableObject {
                 switch event {
                 case .chatToolActivity(let tool):
                     observePersonalMemoryWrite(tool)
+                    receipts?.observe(tool)
                     if tool.source == "chat", !isSending, tool.outcome == nil,
                        let sessionID, !hasPendingDispatchedSubmission, !hasActiveSharedPreAckSubmission {
                         // A Windows question may start after Chat opened. Reattach through the existing
@@ -3025,6 +3416,8 @@ final class JarvisChatModel: ObservableObject {
                 case .pendingConfirmationsChanged, .activityChanged, .factoryBoardChanged:
                     refresh.yield(())
                 case .workspaceReady:
+                    initialActivityRead?.cancel()
+                    initialActivityRead = nil
                     refresh.yield(())
                     guard isSessionValid, !lifecycle.isObservationSuspended else { break }
                     if !hasActiveSharedPreAckSubmission {
@@ -3118,14 +3511,54 @@ final class JarvisChatModel: ObservableObject {
         }
     }
 
+    func respond(_ action: JarvisNotificationAction) async {
+        guard !fixtureMode, let nowClient, isSessionValid, !JarvisComposition.accountAccessSuspended else { return }
+        let id: String
+        switch action {
+        case .change(let proposal, _):
+            guard resolvingConfirmationDecisions[proposal] == nil,
+                  nowFeed?.confirmations.contains(where: { $0.id == proposal && $0.canChange == true }) == true else { return }
+            id = proposal
+        case .answer(let question, _, _): id = question.rawValue
+        case .undo: return
+        }
+        guard answeringNotifications.insert(id).inserted else { return }
+        defer { answeringNotifications.remove(id) }
+        activityMessage = nil
+        do {
+            let result = try await nowClient.respond(to: action) { [weak self] in
+                guard await self?.hasValidSession == true else { throw CancellationError() }
+            }
+            guard isSessionValid, !Task.isCancelled else { return }
+            activityMessage = result.message
+            if result == .correctionSent {
+                locallyResolvedConfirmationIDs.insert(id)
+                await JarvisApprovalNotificationCoordinator.shared.dismissNotification(confirmationID: id)
+            }
+        } catch {
+            guard isSessionValid, !Task.isCancelled else { return }
+            activityMessage = JarvisNotificationResult.unverified.message
+        }
+        await JarvisAppCache.invalidate(.notifications)
+        await refreshActivity()
+        // Both answers and corrections are saved on the original turn. Reconcile without replacing the draft.
+        _ = await refreshHistory(.liveUpdate)
+    }
+
     func resolve(_ confirmation: PendingConfirmation, decision: ConfirmationDecision) async {
         guard !fixtureMode, let nowClient,
-              resolvingConfirmationDecisions[confirmation.id] == nil else { return }
+              !isResolving(confirmation) else { return }
         resolvingConfirmationDecisions[confirmation.id] = decision
         activityMessage = nil
         defer { resolvingConfirmationDecisions.removeValue(forKey: confirmation.id) }
         do {
             try await nowClient.resolveConfirmation(id: confirmation.id, decision: decision)
+            if decision == .approve {
+                NotificationCenter.default.post(
+                    name: .jarvisChangeApproved, object: nil,
+                    userInfo: ["id": confirmation.id, "kind": confirmation.actionKind]
+                )
+            }
             await JarvisAppCache.invalidate(.notifications)
             locallyResolvedConfirmationIDs.insert(confirmation.id)
             let result: JarvisApprovalLocalizationKey = decision == .approve ? .recorded : .declinedInApp
@@ -3155,7 +3588,7 @@ final class JarvisChatModel: ObservableObject {
     }
 
     func isResolving(_ confirmation: PendingConfirmation) -> Bool {
-        resolvingConfirmationDecisions[confirmation.id] != nil
+        resolvingConfirmationDecisions[confirmation.id] != nil || answeringNotifications.contains(confirmation.id)
     }
 
     private func consumeLockScreenApprovalResult() {
@@ -3209,6 +3642,7 @@ final class JarvisChatModel: ObservableObject {
             sharedDraft?.finish(submission, acceptedRevision: nil)
             sentTurnAttachments = []
             finishObservingTurn(token: token)
+            restoreReplyDetail()
         }
         var retry = FailedTurn(
             text: text, attachments: attachments, visualFrame: visualFrame, press: held, sessionID: intendedSessionID
@@ -3250,8 +3684,7 @@ final class JarvisChatModel: ObservableObject {
             }
             if (targetSessionID ?? self.sessionID) == nil {
                 statusLine = thinkingPhrase
-                let session = try await client.createSession()
-                sessionID = session.id
+                _ = try await conversationSessionID(client)
             }
             statusLine = thinkingPhrase
             guard let sessionID = targetSessionID ?? self.sessionID else { throw JarvisClientError.invalidRequest }
@@ -3288,7 +3721,9 @@ final class JarvisChatModel: ObservableObject {
                 attachmentIds: attachmentIDs,
                 visualContext: visualContext,
                 draftRevision: sentRevision,
-                submissionId: held.id
+                submissionId: held.id,
+                homeBriefingRef: held.homeFollowUp?.ref,
+                mailSelection: held.mailSelection
             )
             try await consume(
                 events,
@@ -3327,8 +3762,53 @@ final class JarvisChatModel: ObservableObject {
         removeMessages(ids: [id])
     }
 
+    /// The conversation a send or a share goes into: the one this screen holds, else the existing one, else a new
+    /// one. Callers that arrive together share the search, so only one conversation is ever started.
+    private func conversationSessionID(_ client: JarvisChatClient) async throws -> String {
+        if let sessionID { return sessionID }
+        let lookup = sessionLookup ?? Task {
+            if let existing = try await existingSessionID(client) { return existing }
+            return try await client.createSession().id
+        }
+        sessionLookup = lookup
+        defer { if sessionLookup == lookup { sessionLookup = nil } }
+        let id = try await lookup.value
+        guard isSessionValid else { throw CancellationError() }
+        if sessionID == nil { sessionID = id }
+        return sessionID ?? id
+    }
+
+    /// The conversation Dan already has, for a screen that holds none: the one this signed-in session last used, else
+    /// the newest History names. Nil only when History was read to its start and holds no Chat message. A failed read
+    /// throws, and so does a search that is not finished, so nothing is started on a guess. A long Voice call can fill
+    /// many pages: each try reads at most seven and the next goes on from there.
+    private func existingSessionID(_ client: JarvisChatClient) async throws -> String? {
+        if let known = turnRecovery?.chatSessionID(epoch: sessionEpoch) { return known }
+        if hasReadHistory && historyPaging.nextCursor == nil { return nil }
+        var page = try await client.history(limit: 100)
+        let newest = page.messages.compactMap { Int64($0.id) }.max()
+        var reads = 0
+        while !page.messages.contains(where: { $0.channel == .chat }), let cursor = page.nextCursor {
+            let span = turnRecovery?.voiceOnlyHistory(epoch: sessionEpoch)
+            guard reads < 6 else {
+                if let newest {
+                    turnRecovery?.setVoiceOnlyHistory(.init(newest: newest, cursor: cursor), epoch: sessionEpoch)
+                }
+                throw ConversationUnidentified()
+            }
+            page = try await client.history(limit: 100, before: span?.resume(before: cursor) ?? cursor)
+            reads += 1
+        }
+        try Task.checkCancellation()
+        guard isSessionValid else { throw CancellationError() }
+        return page.messages.last { $0.channel == .chat }?.sessionId
+    }
+
     private func reattach(_ turn: ActiveChatTurn, token: ChatTurnObservationCoordinator.ObservationToken) async {
-        defer { finishObservingTurn(token: token) }
+        defer {
+            finishObservingTurn(token: token)
+            restoreReplyDetail()
+        }
         guard isSessionValid, let client else { return }
         do {
             try await consume(client.reattachTurn(sessionId: turn.sessionId, messageId: turn.messageId), token: token)
@@ -3383,6 +3863,15 @@ final class JarvisChatModel: ObservableObject {
         endSendHandoffBackgroundTask()
         acknowledgment = nil
         progressUpdates = []
+        var retry = retry
+        let homeRefusal = (error as? JarvisChatClientError)?.homeFollowUpRefusal
+        if let homeRefusal, let ref = retry.press?.homeFollowUp?.ref {
+            // The question keeps its Home message wherever it is held; only Dan removes or replaces it.
+            retry.press = retry.press?.refused(homeRefusal)
+            if homeRefusal.blocksResend, homeFollowUp?.ref == ref { homeFollowUp?.refusal = homeRefusal }
+            // Home reads again, so Dan can choose the current card. An older server refuses every message.
+            if homeRefusal != .unsupported { onHomeFollowUpRefused(ref) }
+        }
         switch action {
         case .ignore:
             finishActivePreAckSubmission(id: submissionRegistrationID)
@@ -3401,6 +3890,18 @@ final class JarvisChatModel: ObservableObject {
             finishActivePreAckSubmission(id: submissionRegistrationID)
             dismissTurnNotice()
             actionError = message(for: error)
+            // The message is stored and unanswered, so nothing is sent again by itself. Its words go back into a free
+            // box with their Home message, as a new draft; beside anything newer they stay only in the conversation.
+            if homeRefusal != nil, homeFollowUp == nil,
+               ChatSteeringContinuationPolicy.composerIsFree(
+                   composerText: composerDraft.value.text, hasPendingAttachments: !pendingAttachments.isEmpty
+               ) {
+                composerDraft.value.replace(with: retry.text)
+                composerPressClaim = nil
+                var line = retry.press?.homeFollowUp
+                line?.words = retry.text
+                homeFollowUp = line
+            }
         case .deferRecoveryUntilActive(let pendingSessionID):
             streamingText = ""
             let resolvedSessionID = pendingSessionID ?? retry.sessionID ?? sessionID
@@ -3462,6 +3963,8 @@ final class JarvisChatModel: ObservableObject {
                 return
             }
             let failureMessage = message(for: error)
+            // Where only Retry still holds the question, the notice says what it needs.
+            let retryMessage = homeRefusal.map { chatCopy(Self.homeRetryNotice($0)) } ?? failureMessage
             let undispatched = PendingDispatchedSubmission(
                 sessionID: retry.sessionID ?? sessionID,
                 text: retry.text,
@@ -3469,7 +3972,7 @@ final class JarvisChatModel: ObservableObject {
                 visualFrame: retry.visualFrame,
                 draftRevision: draftRevision,
                 priorServerMessageIDs: [],
-                failureMessage: failureMessage,
+                failureMessage: retryMessage,
                 press: retry.press
             )
             // The submission stays registered while this awaits the network, so the composer cannot send and a
@@ -3492,6 +3995,10 @@ final class JarvisChatModel: ObservableObject {
             }
             let ownsFailure = turnRecovery?.finishPreAckSubmission(id: submissionRegistrationID, epoch: sessionEpoch) ?? true
             guard ownsFailure else { return }
+            if retry.press?.mailSelection != nil {
+                keepMailQuestion(undispatched)
+                return
+            }
             // Restoring is only allowed while the composer is untouched, so a newer draft is never consumed or replaced.
             // A 409 alone never queues anything, and neither does the lookup that shows the running reply: only the
             // server's typed busy confirmation for this exact session and submission, under the shared idempotency key,
@@ -3530,6 +4037,15 @@ final class JarvisChatModel: ObservableObject {
             dismissTurnNotice()
             actionError = failureMessage
             failedTurn = failed
+            // Words back in the box go with the next Send, Home message included. Otherwise only Retry holds them.
+            if homeRefusal != nil {
+                if failed.restoredDraftRevision != nil {
+                    failedTurn = nil
+                    turnRecovery?.clearUndispatchedRetry(epoch: sessionEpoch)
+                } else {
+                    actionError = retryMessage
+                }
+            }
         case .draftAlreadySent(let refusal):
             if activePreAckSubmissionID == submissionRegistrationID {
                 activePreAckSubmissionID = nil
@@ -3622,6 +4138,10 @@ final class JarvisChatModel: ObservableObject {
             }
             let ownsFailure = turnRecovery?.finishPreAckSubmission(id: submissionRegistrationID, epoch: sessionEpoch) ?? true
             guard ownsFailure else { return }
+            if retry.press?.mailSelection != nil {
+                keepMailQuestion(undispatched)
+                return
+            }
             var failed = retry
             failed.restoredDraftRevision = restoreDraftIfUntouched(undispatched)
             dismissTurnNotice()
@@ -3631,8 +4151,18 @@ final class JarvisChatModel: ObservableObject {
             streamingText = ""
             turnRecovery?.clearRememberedTurn(matching: turn, epoch: sessionEpoch)
             finishActivePreAckSubmission(id: submissionRegistrationID)
-            await resolveUnconfirmedTurn(turn, shouldDiscoverActive: false)
+            // A waiting email question or armed Home question goes after this reply, so a reply the server still runs
+            // is followed again.
+            await resolveUnconfirmedTurn(turn, shouldDiscoverActive: hasQuestionAfterReply)
         }
+    }
+
+    /// A question about an email that did not go waits apart, with its email and the reason, where a rebuilt screen
+    /// still finds it, until Retry or Dismiss. It is never restored to the composer.
+    private func keepMailQuestion(_ request: PendingDispatchedSubmission) {
+        dismissTurnNotice()
+        actionError = nil
+        keepRequest(request)
     }
 
     /// The server refused this request because that revision of the shared draft was already sent (`draft_already_sent`),
@@ -3748,6 +4278,7 @@ final class JarvisChatModel: ObservableObject {
         }
         let owns = registrationID.map { turnRecovery?.finishPreAckSubmission(id: $0, epoch: sessionEpoch) ?? true } ?? true
         guard isSessionValid, owns else { return }
+        if let headline = request.press?.homeFollowUp?.headline { homeQuotes[receipt.messageID] = headline }
         for attachment in request.attachments { uploadedAttachmentIDs[attachment.id] = nil }
         sharedDraft?.finish(submission, acceptedRevision: acceptedRevision)
         if failedTurn == nil { actionError = nil }
@@ -3856,6 +4387,7 @@ final class JarvisChatModel: ObservableObject {
             // again, the unconfirmed notice goes, and the transcript shows the message. Whatever the owner has typed or
             // attached since stays exactly where it is, and no new notice is made up.
             guard let pending, case .storedHere? = pending.press?.verdict(for: receipt) else { return }
+            if let headline = pending.press?.homeFollowUp?.headline { homeQuotes[receipt.messageID] = headline }
             clearPendingSubmissionRecovery()
             for attachment in pending.attachments { uploadedAttachmentIDs[attachment.id] = nil }
             unconfirmedTurnID = nil
@@ -3944,9 +4476,12 @@ final class JarvisChatModel: ObservableObject {
     }
 
     /// Restores an unconfirmed turn into the composer only when the owner has not typed a newer draft or added
-    /// attachments on either the original model or a recreated model after tab switches.
+    /// attachments on either the original model or a recreated model after tab switches. A question about an email never
+    /// goes back: in the composer it would be a shared draft, or a Steer, without its email.
     private func restoreDraftIfUntouched(_ pending: PendingDispatchedSubmission) -> UUID? {
-        guard pendingAttachments.isEmpty else { return nil }
+        guard pendingAttachments.isEmpty, pending.press?.mailSelection == nil else { return nil }
+        // Another Home message chosen since stays: these words wait for Retry with their own.
+        if let own = pending.press?.homeFollowUp, let newer = homeFollowUp, newer.ref.id != own.ref.id { return nil }
         if let revision = pending.draftRevision,
            composerDraft.value.restore(pending.text, revision: revision) {
             pendingAttachments = pending.attachments
@@ -3964,6 +4499,15 @@ final class JarvisChatModel: ObservableObject {
     /// Remembers that the composer holds exactly the words and files of a request that may already be stored, so the
     /// owner's next Send of it, untouched, carries the same submission id and any edit or new attachment starts a new one.
     private func claimComposer(for press: ChatHeldPress?) {
+        // A restored draft brings its own Home message back, as chosen again since if it was; one without it is not
+        // about a message chosen meanwhile.
+        if var own = press?.homeFollowUp {
+            if let newer = homeFollowUp, newer.ref != own.ref { own = newer.chosen }
+            own.words = composerDraft.value.text
+            homeFollowUp = own
+        } else {
+            holdBackHomeFollowUp()
+        }
         composerPressClaim = press.map {
             ChatPressClaim(press: $0, composer: composerDraft.value, attachmentIDs: pendingAttachments.map(\.id))
         }
@@ -4011,17 +4555,25 @@ final class JarvisChatModel: ObservableObject {
             turnRecovery?.clearRememberedTurn(epoch: sessionEpoch)
             dismissTurnNotice()
             actionError = message(for: error)
+            // A followed reply does not say which message it was about, so Home just reads again.
+            if (error as? JarvisChatClientError)?.homeFollowUpRefusal != nil { onHomeFollowUpRefused(nil) }
         case .verifyHistory(let turn, let shouldDiscoverActive):
             streamingText = ""
             turnRecovery?.clearRememberedTurn(matching: turn, epoch: sessionEpoch)
-            await resolveUnconfirmedTurn(turn, shouldDiscoverActive: shouldDiscoverActive)
+            // A question waiting on this reply follows it once more; a further loss waits for the next read.
+            let followsAgain = hasQuestionAfterReply && refollowedTurn != turn
+            if followsAgain { refollowedTurn = turn }
+            await resolveUnconfirmedTurn(turn, shouldDiscoverActive: shouldDiscoverActive || followsAgain)
         }
     }
 
     private func resolveUnconfirmedTurn(_ turn: ActiveChatTurn, shouldDiscoverActive: Bool) async {
         guard isSessionValid else { return }
+        // Set before the first wait, so the waiting question cannot be taken while this reply is checked.
+        turnRecovery?.setUnsettledReply(turn, epoch: sessionEpoch)
         if await refreshHistoryConfirmingTurn(turn.messageId, sessionID: turn.sessionId) {
             guard isSessionValid else { return }
+            settleUnsettledReply()
             dismissTurnNotice()
             return
         }
@@ -4035,6 +4587,10 @@ final class JarvisChatModel: ObservableObject {
         }
         unconfirmedTurnID = turn.messageId
         turnNotice = chatCopy(.turnUnconfirmed)
+    }
+
+    private func settleUnsettledReply() {
+        turnRecovery?.setUnsettledReply(nil, epoch: sessionEpoch)
     }
 
     private func refreshHistoryConfirmingTurn(_ turnID: String, sessionID: String) async -> Bool {
@@ -4085,6 +4641,11 @@ final class JarvisChatModel: ObservableObject {
                         return .noActiveTurn
                     }
                     let targetSessionID = preferredSessionID ?? lifecycle.pendingSubmissionSessionID ?? sessionID
+                    // Also counts a turn this screen no longer follows: the server would still refuse another beside it.
+                    if let unsettled = turnRecovery?.unsettledReply(epoch: sessionEpoch),
+                       !active.contains(where: { $0.sessionId == unsettled.sessionId }) {
+                        settleUnsettledReply()
+                    }
                     turn = ActiveChatTurnSelection.select(
                         turns: active,
                         forSessionID: targetSessionID,
@@ -4103,6 +4664,8 @@ final class JarvisChatModel: ObservableObject {
             turnRecovery?.remember(turn, epoch: sessionEpoch)
             sessionID = turn.sessionId
             turnMessageIDs = [turn.messageId]
+            // Following it now, so its end frees Chat in the usual way.
+            settleUnsettledReply()
             resetTurnActivities()
             turnStartedAt = nil
             streamingText = ""
@@ -4205,7 +4768,6 @@ final class JarvisChatModel: ObservableObject {
                 let wasUnaccepted = lifecycle.activeTurn == nil
                 let ackTurn = ActiveChatTurn(sessionId: message.sessionId, messageId: message.id)
                 let ackAction = lifecycle.recordUserAcknowledgement(turn: ackTurn, token: token)
-                guard ackAction != .ignore else { throw CancellationError() }
                 let rootTurn: ActiveChatTurn
                 switch ackAction {
                 case .ignore:
@@ -4217,6 +4779,7 @@ final class JarvisChatModel: ObservableObject {
                 // the held request. A followed turn of another device (even with the same words) never does.
                 let heldPress = pendingDispatchedSubmission?.press ?? inFlightDispatchedSubmission?.press
                 if onAccepted != nil || submissionRegistrationID != nil || heldPress?.proof(inUserEvent: message) != nil {
+                    if let headline = heldPress?.homeFollowUp?.headline { homeQuotes[message.id] = headline }
                     inFlightDispatchedSubmission = nil
                     pendingDispatchedSubmission = nil
                 }
@@ -4227,7 +4790,10 @@ final class JarvisChatModel: ObservableObject {
                 }
                 turnMessageIDs.insert(message.id)
                 if wasUnaccepted {
-                    ownedTurnMessageIDs.insert(rootTurn.messageId)
+                    // The server takes one reply at a time, so accepting this one shows a lost one is over.
+                    if turnRecovery?.unsettledReply(epoch: sessionEpoch)?.sessionId == message.sessionId {
+                        settleUnsettledReply()
+                    }
                     turnRecovery?.recordOwnedTurn(messageID: rootTurn.messageId, epoch: sessionEpoch)
                     turnAcceptance?.yield(rootTurn.messageId)
                     turnAcceptance?.finish()
@@ -4258,21 +4824,25 @@ final class JarvisChatModel: ObservableObject {
                 progressUpdates.append(text)
                 streamingText = ChatWorkProgress.removingUpdate(text, from: streamingText)
             case .interrupted(let message):
-                var row = JarvisChatRow(message)
-                row.interrupted = true
-                addOrReplace(row)
+                if admitsReply(message) {
+                    var row = JarvisChatRow(message)
+                    row.interrupted = true
+                    addOrReplace(row)
+                }
                 streamingText = ""
                 // Preserve interim updates across steering within the same turn.
                 // An interrupted round can continue with a steering message on the same turn.
             case .continued(let message):
-                addOrReplace(JarvisChatRow(message))
+                if admitsReply(message) { addOrReplace(JarvisChatRow(message)) }
                 streamingText = ""
             case .superseded:
                 streamingText = ""
             case .done(let message):
-                var reply = JarvisChatRow(message)
-                reply.confirmedCalendarWrite = confirmsCalendarWrite(for: message)
-                addOrReplace(reply)
+                if admitsReply(message) {
+                    var reply = JarvisChatRow(message)
+                    reply.confirmedCalendarWrite = confirmsCalendarWrite(for: message)
+                    addOrReplace(reply)
+                }
                 if let completedTurn = lifecycle.activeTurn {
                     turnRecovery?.clearRememberedTurn(matching: completedTurn, epoch: sessionEpoch)
                 }
@@ -4287,6 +4857,7 @@ final class JarvisChatModel: ObservableObject {
                 return
             case .toolActivity(let tool):
                 observePersonalMemoryWrite(tool)
+                receipts?.observe(tool)
                 recordToolActivity(tool)
             case .progress(let progress):
                 statusLine = JarvisChatLocalization.string(
@@ -4300,6 +4871,28 @@ final class JarvisChatModel: ObservableObject {
         }
         try Task.checkCancellation()
         throw JarvisChatClientError.streamEnded
+    }
+
+    /// A stream copy never replaces the row that already has this reply's detail.
+    private func admitsReply(_ message: ChatMessage) -> Bool {
+        replyDetail.admits(
+            message, isShown: messages.contains { $0.id == message.id && $0.sessionID == message.sessionId }
+        )
+    }
+
+    /// Reads the saved replies a turn delivered without their detail, however it ended. Only their rows change. A
+    /// suspended observation leaves them to the history read on return.
+    private func restoreReplyDetail() {
+        guard isSessionValid, !lifecycle.isObservationSuspended, replyDetail.isWaiting, let client else { return }
+        Task { [weak self, replyDetail] in
+            await replyDetail.restore(read: { try await client.storedMessage(id: $0, sessionId: $1) }) { stored in
+                guard let self, self.isSessionValid,
+                      self.messages.contains(where: { $0.id == stored.id && $0.sessionID == stored.sessionId }) else {
+                    return
+                }
+                self.addOrReplace(JarvisChatRow(stored))
+            }
+        }
     }
 
     @discardableResult
@@ -4322,19 +4915,42 @@ final class JarvisChatModel: ObservableObject {
             generation = passiveGeneration
         }
         do {
-            let page = try await client.history()
+            let latest = try await client.history()
+            var joined = latest
+            var catchUpFailure: (any Error)?
+            // While the typed stream runs only Voice rows are taken, so nothing older is read for it.
+            if !(refresh == .liveUpdate && isSending) {
+                do {
+                    joined = try await ChatHistoryPagingState.joiningShownRows(
+                        latest,
+                        existingServerIDs: historyPaging.joinIDs(
+                            shown: messages.filter { $0.sessionID != "local" }.map(\.id)
+                        )
+                    ) { before in
+                        guard !Task.isCancelled, self.isSessionValid,
+                              self.historyCoordinator.isCurrentGeneration(generation) else { throw CancellationError() }
+                        return try await client.history(before: before)
+                    }
+                } catch {
+                    // The latest page was read. It is shown beside the rows on screen, never in their place, and is not
+                    // recorded as joined, so the next read still closes the gap.
+                    catchUpFailure = error
+                }
+            }
             let canApply = supersedingGeneration != nil
                 ? historyCoordinator.isCurrentGeneration(generation)
                 : historyCoordinator.canApplyPassiveRefresh(generation: generation)
             guard !Task.isCancelled, isSessionValid, canApply else { return nil }
             // The typed stream owns its optimistic rows until it finishes. Voice can still add new rows.
             let voiceOnly = refresh == .liveUpdate && isSending
+            // A send that began meanwhile leaves the rows read back to the read after its turn.
+            let page = voiceOnly ? latest : joined
             let existingServerIDs = messages.filter { $0.sessionID != "local" }.map(\.id)
-            let canReplace = !voiceOnly && optimisticMessageID == nil
+            let canReplace = !voiceOnly && optimisticMessageID == nil && catchUpFailure == nil
             let overlaps = ChatHistoryPagingState.latestPageOverlaps(
                 incomingIDs: page.messages.map(\.id),
                 incomingNextCursor: page.nextCursor,
-                existingServerIDs: existingServerIDs
+                existingServerIDs: historyPaging.joinIDs(shown: existingServerIDs)
             )
             if canReplace && !overlaps {
                 if supersedingGeneration == nil,
@@ -4344,15 +4960,20 @@ final class JarvisChatModel: ObservableObject {
                     isLoadingOlder = historyCoordinator.isLoadingOlder
                 }
                 apply(page, replacing: true, voiceOnly: false)
-                historyPaging.replaceHistory(nextCursor: page.nextCursor)
+                historyPaging.replaceHistory(nextCursor: page.nextCursor, pageIDs: page.messages.map(\.id))
             } else {
                 apply(page, replacing: false, voiceOnly: voiceOnly)
                 if !voiceOnly {
-                    historyPaging.refreshLatestPage(nextCursor: page.nextCursor)
+                    historyPaging.refreshLatestPage(
+                        nextCursor: page.nextCursor, pageIDs: overlaps ? page.messages.map(\.id) : []
+                    )
                 }
             }
             if !voiceOnly {
                 historyError = nil
+            }
+            if let catchUpFailure, let notice = refresh.failureNotice(message(for: catchUpFailure)) {
+                actionError = notice
             }
             return page
         } catch {
@@ -4371,9 +4992,14 @@ final class JarvisChatModel: ObservableObject {
     }
 
     private func apply(_ page: ChatHistoryPage, replacing: Bool, older: Bool = false, voiceOnly: Bool = false) {
+        defer { hasReadHistory = true }
+        receipts?.observe(page.messages)
+        // Only the latest page; an older one cannot hold anything new.
+        if !older { JarvisBadges.shared.chatHistory(page, account: badgeAccount) }
         let incoming = page.messages
             .filter { $0.channel == .voice || (!voiceOnly && $0.channel == .chat) }
             .map(JarvisChatRow.init)
+        for row in incoming { replyDetail.showed(sessionID: row.sessionID, messageID: row.id) }
         if replacing {
             setMessages(ChatTranscript.merging(incoming, into: [], by: \.order) ?? [])
         } else if let merged = ChatTranscript.merging(incoming, into: messages, by: \.order) {
@@ -4381,6 +5007,11 @@ final class JarvisChatModel: ObservableObject {
         }
         if let confirmed = lifecycle.reconcileHistoryConfirmation(page: page) {
             turnRecovery?.clearRememberedTurn(matching: confirmed, epoch: sessionEpoch)
+        }
+        // Kept apart from the notice, so a reply whose notice Dan dismissed is still recognised here.
+        if let unsettled = turnRecovery?.unsettledReply(epoch: sessionEpoch),
+           page.confirmsReply(toTurn: unsettled.messageId, inSession: unsettled.sessionId) {
+            settleUnsettledReply()
         }
         if let unconfirmedTurnID,
            page.confirmsReply(
@@ -4429,23 +5060,30 @@ final class JarvisChatModel: ObservableObject {
         let live = Dictionary(grouping: toolActivities, by: \.messageId)
         let values = rows.map { row in
             var value = row
+            value.homeQuote = homeQuotes[row.id] ?? row.homeQuote
             value.toolCalls = ChatToolPlacement.reconciled(row.toolCalls, previous: previous[row.id] ?? [], live: (live[row.id] ?? []).filter { $0.source == row.channel.rawValue })
             return value
         }
         placement = ChatToolPlacement(messages: values.map {
             .init(id: $0.id, sessionID: $0.sessionID, channel: $0.channel, role: $0.role,
                   tools: $0.toolCalls, interrupted: $0.interrupted,
-                  sourceTurnID: $0.sourceTurnID, replyToTurnID: $0.replyToTurnID)
+                  sourceTurnID: $0.sourceTurnID, replyToTurnID: $0.replyToTurnID, isLiveSpeech: $0.isLiveSpeech)
         })
         renderedRows = values.map { message in
             RenderedChatRow(message: message, replyTools: placement.replies[message.id] ?? [],
-                            unansweredTools: placement.unanswered[message.id] ?? [])
+                            unansweredTools: placement.unanswered[message.id] ?? [],
+                            saidAloud: placement.saidAloud.contains(message.id))
         }
         if latestChanged { latestHistoryRevision += 1 }
         messages = values
     }
 
     private func message(for error: any Error) -> String {
+        // A Home message refused mid-stream is named by its code, in the words for a reply that never came.
+        if case .serverEvent(_, _)? = error as? JarvisChatClientError,
+           let refusal = (error as? JarvisChatClientError)?.homeFollowUpRefusal {
+            return chatCopy(refusal == .stale ? .homeFollowUpStaleReply : .homeFollowUpUnavailableReply)
+        }
         // A failed turn carries the server's own plain message (what failed, and that an action may have completed); show it instead of the
         // generic turn text. Every error the server sends for a turn is one fixed sentence from the shared table, with or without a code,
         // so the iPhone reads what the web reads.
@@ -4478,8 +5116,14 @@ final class JarvisChatModel: ObservableObject {
             case .draftAlreadySent: chatCopy(.draftSentUnconfirmed)
             // Likewise for an answer about a press that could not be settled: nothing is sent again, the text is kept.
             case .submissionReceived, .submissionConflict: chatCopy(.submissionUnproven)
+            case .homeFollowUpRefused(.stale): chatCopy(.homeFollowUpStale)
+            case .homeFollowUpRefused(.unavailable): chatCopy(.homeFollowUpUnavailable)
+            case .homeFollowUpRefused(.unsupported): chatCopy(.homeFollowUpUnsupported)
+            case .mailSelectionUnavailable: chatCopy(.mailSelectionUnavailable)
             default: chatCopy(.errTurn)
             }
+        } else if error is ConversationUnidentified {
+            chatCopy(.conversationUnidentified)
         } else if let error = error as? JarvisNowFeedClientError,
                   error == .activityUnavailable {
             chatCopy(.errActivityGone)

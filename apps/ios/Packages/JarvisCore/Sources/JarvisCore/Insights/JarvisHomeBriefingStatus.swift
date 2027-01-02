@@ -294,7 +294,6 @@ public final class JarvisHomeBriefingModel {
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var statusEpoch = 0
     @ObservationIgnored private var watchTask: Task<Void, Never>?
-    @ObservationIgnored private var askTask: Task<Void, Never>?
 
     public init(
         client: JarvisHomeBriefingClient? = nil,
@@ -436,7 +435,6 @@ public final class JarvisHomeBriefingModel {
     }
 
     private func adoptCeiling(_ next: JarvisHomeBriefingStatus) {
-        guard !ceilingField.isSaving else { return }
         ceilingField.adopt(.init(value: next.ceiling, revision: next.revision))
     }
 
@@ -501,7 +499,7 @@ public final class JarvisHomeBriefingModel {
         if kind == .queued || kind == .coalesced { startWatch(base: base) }
     }
 
-    private static func seconds(_ duration: Duration) -> TimeInterval {
+    static func seconds(_ duration: Duration) -> TimeInterval {
         Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18
     }
 

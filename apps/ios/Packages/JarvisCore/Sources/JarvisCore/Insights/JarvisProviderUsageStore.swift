@@ -37,7 +37,8 @@ public final class JarvisProviderUsageStore {
 
     public private(set) var azure: [AzureKey: Slot<JarvisAzureUsage>] = [:]
     public private(set) var github = Slot<JarvisUsagePart<JarvisGitHubUsage>>()
-    private var owner: ObjectIdentifier?
+    private weak var owner: JarvisUsageClient?
+    @ObservationIgnored private var waiters: [AzureKey?: [CheckedContinuation<Void, Never>]] = [:]
     /// Counts account changes. A read that finishes under an older count is dropped on every path (value, failure and
     /// cancellation), so a late answer for one account never lands on, or clears the loading state of, another.
     private var ownerGeneration = 0
@@ -49,22 +50,23 @@ public final class JarvisProviderUsageStore {
 
     /// Forgets everything when the signed-in client is not the one the figures were read with.
     public func adopt(_ client: JarvisUsageClient) {
-        let identity = ObjectIdentifier(client)
-        guard owner != identity else { return }
-        owner = identity
+        guard owner !== client else { return }
+        owner = client
         ownerGeneration += 1
+        for readers in waiters.values { for reader in readers { reader.resume() } }
+        waiters = [:]
         azure = [:]
         github = Slot()
     }
 
     /// What may be drawn for this client. Before the page has adopted it, or for another account's figures, nothing.
     public func azureSlot(_ key: AzureKey, for client: JarvisUsageClient?) -> Slot<JarvisAzureUsage> {
-        guard let client, owner == ObjectIdentifier(client) else { return Slot() }
+        guard let client, owner === client else { return Slot() }
         return azure[key] ?? Slot()
     }
 
     public func githubSlot(for client: JarvisUsageClient?) -> Slot<JarvisUsagePart<JarvisGitHubUsage>> {
-        guard let client, owner == ObjectIdentifier(client) else { return Slot() }
+        guard let client, owner === client else { return Slot() }
         return github
     }
 
@@ -87,18 +89,32 @@ public final class JarvisProviderUsageStore {
         _ key: AzureKey, for client: JarvisUsageClient?, now: Date
     ) -> Slot<JarvisAzureUsage> {
         var own = azureSlot(key, for: client)
+        if own.failure == .signInRequired || own.failure == .unavailable { return own }
         if let held = own.value, !held.isCurrent(now: now) {
             own.value = nil
             own.receivedAt = nil
         }
-        guard own.value == nil, own.failure == nil, let client, owner == ObjectIdentifier(client) else { return own }
+        guard own.value == nil, own.failure == nil, let client, owner === client else { return own }
         let neighbours = azure.filter { $0.key.period == key.period && $0.value.value?.isCurrent(now: now) == true }
         return neighbours.values.max { ($0.receivedAt ?? .distantPast) < ($1.receivedAt ?? .distantPast) } ?? own
     }
 
+    // A rapid return can overlap the cancelled tab's last request. Recheck freshness when it finishes,
+    // including the case where cancellation left no value. A nil key represents GitHub.
+    private func finishRead(_ key: AzureKey?, generation: Int) {
+        guard generation == ownerGeneration else { return }
+        for reader in waiters.removeValue(forKey: key) ?? [] { reader.resume() }
+    }
+
     public func loadAzure(_ key: AzureKey, client: JarvisUsageClient, force: Bool, now: Date = Date()) async {
+        guard !Task.isCancelled else { return }
         adopt(client)
         let generation = ownerGeneration
+        let joined = azure[key]?.isLoading == true
+        if joined {
+            await withCheckedContinuation { waiters[key, default: []].append($0) }
+            guard !Task.isCancelled, generation == ownerGeneration else { return }
+        }
         var slot = azure[key] ?? Slot()
         guard !slot.isLoading else { return }
         // A figure for a window the day has moved past is dropped, not kept on screen until the cache lifetime ends.
@@ -110,10 +126,11 @@ public final class JarvisProviderUsageStore {
             if slot.failure == nil { slot.failedAt = nil }
             azure[key] = slot
         }
-        guard Self.needsRead(slot, lifetime: JarvisUsageFreshness.azureLifetime, force: force, now: now)
+        guard Self.needsRead(slot, lifetime: JarvisUsageFreshness.azureLifetime, force: force && !joined, now: now)
         else { return }
         slot.isLoading = true
         azure[key] = slot
+        defer { finishRead(key, generation: generation) }
         let outcome: Result<JarvisAzureUsage, Error>
         do {
             outcome = .success(try await client.azure(period: key.period, groupBy: key.groupBy))
@@ -127,23 +144,33 @@ public final class JarvisProviderUsageStore {
         switch outcome {
         case .success(let fresh):
             current.value = fresh.carryingLastGood(from: azure.values.compactMap(\.value))
-            current.receivedAt = Date()
+            current.receivedAt = clock()
             current.failure = nil
             current.throttledUntil = nil
-            current.failedAt = fresh.hasUnreadPart || fresh.hasStalePart ? Date() : nil
+            current.failedAt = fresh.hasUnreadPart || fresh.hasStalePart ? current.receivedAt : nil
         case .failure(let error) where error is CancellationError:
             break
         case .failure(let error):
+            if JarvisReadFailure.withdrawsValue(error) {
+                current.value = nil
+                current.receivedAt = nil
+            }
             current.failure = JarvisInsightsFailure(error)
-            current.failedAt = Date()
-            current.throttledUntil = JarvisUsageReadPolicy.throttledUntil(after: error, now: Date())
+            current.failedAt = clock()
+            current.throttledUntil = JarvisUsageReadPolicy.throttledUntil(after: error, now: clock())
         }
         azure[key] = current
     }
 
     public func loadGitHub(client: JarvisUsageClient, force: Bool, now: Date = Date()) async {
+        guard !Task.isCancelled else { return }
         adopt(client)
         let generation = ownerGeneration
+        let joined = github.isLoading
+        if joined {
+            await withCheckedContinuation { waiters[nil, default: []].append($0) }
+            guard !Task.isCancelled, generation == ownerGeneration else { return }
+        }
         guard !github.isLoading else { return }
         // A figure for a month that has ended is dropped, never reused or carried. The failure, its cooldown and a
         // provider's wait stay, so a throttled provider is not asked just because the month turned.
@@ -152,9 +179,10 @@ public final class JarvisProviderUsageStore {
             github.receivedAt = nil
             if github.failure == nil { github.failedAt = nil }
         }
-        guard Self.needsRead(github, lifetime: JarvisUsageFreshness.githubLifetime, force: force, now: now)
+        guard Self.needsRead(github, lifetime: JarvisUsageFreshness.githubLifetime, force: force && !joined, now: now)
         else { return }
         github.isLoading = true
+        defer { finishRead(nil, generation: generation) }
         var outcome = await readGitHub(client)
         guard generation == ownerGeneration else { return }
         // The answer may land after midnight UTC on the 1st: what was held for the month that ended is not carried.
@@ -189,6 +217,10 @@ public final class JarvisProviderUsageStore {
         case .failure(let error) where error is CancellationError:
             break
         case .failure(let error):
+            if JarvisReadFailure.withdrawsValue(error) {
+                github.value = nil
+                github.receivedAt = nil
+            }
             github.failure = JarvisInsightsFailure(error)
             github.failedAt = completed
             github.throttledUntil = JarvisUsageReadPolicy.throttledUntil(after: error, now: completed)

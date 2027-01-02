@@ -6,7 +6,6 @@ import SwiftUI
 import UIKit
 
 enum VoiceScreenMetrics {
-    static let voiceControlBottomInset: CGFloat = 24
     static let voiceVerticalSwipeDistance: CGFloat = 32
     static let voicePanelEdgeInset: CGFloat = 14
     static let panelMotion: Animation = .smooth(duration: 0.55)
@@ -49,6 +48,7 @@ struct VoiceScreenView: View {
 
     @State private var showsCameraScreen = false
     @State private var videoExpanded = false
+    @State private var videoFocus = VoiceVideoFocusTarget()
     @State private var previewPosition: VoiceVideoPreviewPosition?
     @State private var previewHidden = false
     @State private var showsLookups = false
@@ -115,7 +115,9 @@ struct VoiceScreenView: View {
                     VoiceFullScreenVideo(
                         session: model.camera?.session,
                         feed: model.liveCameraPreviewFeed,
-                        isPaused: model.isCameraInterrupted
+                        isPaused: model.isCameraInterrupted,
+                        focusTarget: videoFocus,
+                        onFocus: { model.focusVideo(atDevicePoint: $0) }
                     )
                     .transition(.opacity)
                 }
@@ -344,7 +346,8 @@ struct VoiceScreenView: View {
                         area: CGSize(width: size.width, height: max(size.height, previewBottom)),
                         bottomClearance: 0, position: $previewPosition, belowActions: below, targetWidth: target,
                         onExpand: { videoExpanded = true }, onStop: stopVideo,
-                        onSwitch: switchVideo, onHidePreview: hideVideoPreview
+                        onSwitch: switchVideo, onHidePreview: hideVideoPreview,
+                        framing: model.videoFraming, onZoom: { model.setVideoZoom(.step($0)) }
                     )
                     .transition(videoTransition)
                 }
@@ -358,19 +361,18 @@ struct VoiceScreenView: View {
     }
 
     private var videoMode: VoiceVideoMode {
-        if model.showsConnectionRecovery { return .none }
         // A call that ended or failed keeps its message and Start voice again in view, with the preview small.
-        let running: VoiceVideoMode = videoExpanded && !isError ? .expanded : .small
+        let isExpanded = videoExpanded && !isError
         // A Live call shows the video it is sending, unless Dan put it away. Its camera notes are the source notice.
         if model.callModel == .live {
-            guard model.liveCameraPreviewFeed != nil, !model.isLivePreviewHidden else { return .none }
-            return running
+            return .showing(
+                isSharing: model.liveCameraPreviewFeed != nil, isHidden: model.isLivePreviewHidden,
+                isExpanded: isExpanded)
         }
-        if model.isCameraStarting { return .starting }
-        if model.cameraPermissionDenied { return .refused }
-        if model.cameraUnavailable { return .unavailable }
-        if model.isCameraEnabled && !previewHidden { return running }
-        return .none
+        return .showing(
+            isSharing: model.isCameraEnabled, isHidden: previewHidden, isExpanded: isExpanded,
+            isRecovering: model.showsConnectionRecovery, isStarting: model.isCameraStarting,
+            isRefused: model.cameraPermissionDenied, isUnavailable: model.cameraUnavailable)
     }
 
     private var showsFullScreenVideo: Bool { videoMode == .expanded }
@@ -393,7 +395,11 @@ struct VoiceScreenView: View {
             onTorch: { model.toggleTorch() },
             onMinimize: { videoExpanded = false },
             onStop: stopVideo,
-            onHidePreview: hideVideoPreview
+            onHidePreview: hideVideoPreview,
+            framing: model.videoFraming,
+            onZoom: { model.setVideoZoom(.step($0)) },
+            onPinch: { model.pinchVideo(scale: $0, began: $1) },
+            onFocus: { videoFocus.focus(atWindowPoint: $0) }
         )
     }
 
@@ -508,7 +514,9 @@ struct VoiceScreenView: View {
                     )
                 case .none, .small, .expanded:
                     if let photo = photoWindowData {
-                        VoicePhotoWindow(photo: photo, isSent: model.photoIsSent, onClose: { model.closePhoto() })
+                        VoicePhotoWindow(
+                            photo: photo, delivery: model.photoSlot.delivery ?? .sending,
+                            onClose: { model.closePhoto() })
                     }
                 }
             }
@@ -571,13 +579,18 @@ struct VoiceScreenView: View {
     /// prompt. The model spends it with the first start and withholds it after a session change, so Control Center,
     /// Settings, another app, or this screen being built again for a new session never start a call (`VoiceAutomaticStart`).
     private func startOnce(isCovered covered: Bool) async {
-        guard !fixtureMode, model.claimAutomaticStart(isCovered: covered) else { return }
+        guard !fixtureMode else { return model.releaseStartPriority() }
+        guard model.claimAutomaticStart(isCovered: covered) else { return }
         if model.voiceState.canStartSession, !model.skipsAutomaticStart {
             #if targetEnvironment(simulator)
-            if ProcessInfo.processInfo.arguments.contains("--screenshot-voice-activity-fixture") { return }
+            if ProcessInfo.processInfo.arguments.contains("--screenshot-voice-activity-fixture") {
+                return model.releaseStartPriority()
+            }
             #endif
             // The panel shows what Jarvis presents during this session, never what was open before it.
             await startVoice()
+        } else {
+            model.releaseStartPriority()
         }
         if model.startsWithCamera {
             model.startsWithCamera = false
@@ -615,6 +628,20 @@ struct VoiceScreenView: View {
                 actionTitle: LiveVoiceCopy.dismissNotice,
                 actionIdentifier: "voice.live.briefing.dismiss",
                 action: { model.dismissLiveBriefingNotice() }
+            )
+        }
+        if let cameraNotice = model.cameraNotice {
+            // A paused camera brings its ways out with it, as the preview and its Stop can be hidden.
+            let stalled = model.stalledCameraZoom
+            VoiceMessageBox(
+                tone: .caution,
+                text: cameraNotice,
+                actionTitle: stalled == nil ? nil : LiveVoiceCopy.tryAgain,
+                actionIdentifier: "voice.camera.retry",
+                action: stalled.map { zoom in { model.setVideoZoom(.step(zoom)) } },
+                secondActionTitle: stalled == nil ? nil : LiveVoiceCopy.stopVideo,
+                secondActionIdentifier: "voice.camera.stop",
+                secondAction: stalled == nil ? nil : { stopVideo() }
             )
         }
         if (model.liveCameraPreviewFeed != nil && model.isLivePreviewHidden) || previewHidden {
@@ -870,7 +897,8 @@ private struct VoiceMinimizeAction: ViewModifier {
 }
 
 /// A call that ended or failed while minimised: the bar has gone and the composer is back, so this notice says why
-/// and offers Start voice again (which opens the voice screen). It stays until the owner acts or starts a new call.
+/// and offers Start voice again (which opens the voice screen). It stays until the owner acts, closes it or starts a
+/// new call.
 struct VoiceStoppedNotice: View {
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
     let model: VoiceScreenModel
@@ -887,7 +915,10 @@ struct VoiceStoppedNotice: View {
                 action: {
                     model.acknowledgeStop()
                     onOpen()
-                }
+                },
+                dismissLabel: JarvisChatLocalization.string(.dismiss),
+                onDismiss: { model.closeStoppedNotice() },
+                isStacked: true
             )
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("voice.stopped")
@@ -915,7 +946,8 @@ struct LiveUsageNotice: View {
                 actionTitle: LiveVoiceCopy.checkUsage,
                 action: openUsage,
                 dismissLabel: LiveVoiceCopy.dismissUsageCheck,
-                onDismiss: { model.dismissLiveUsageCheck() }
+                onDismiss: { model.dismissLiveUsageCheck() },
+                isStacked: true
             )
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("voice.live.usageNotice")
@@ -943,7 +975,6 @@ struct VoiceMiniBar: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
-    @Environment(\.colorScheme) private var colorScheme
     let model: VoiceScreenModel
     var announcesStatus = false
     let onRestore: () -> Void

@@ -21,4 +21,17 @@ final class VoiceLiveUsageOfferTests: XCTestCase {
         offer.ownerEnded(returnToChat: false)
         XCTAssertFalse(offer.isOffered)
     }
+
+    /// Closing the stopped-call notice closes that call's usage check too, even if the call reports its end again.
+    func testAClosedOfferStaysClosedForItsCallButNotTheNext() {
+        var offer = VoiceLiveUsageOffer()
+        offer.callEnded(isFault: true)
+        offer.dismiss()
+        offer.callEnded(isFault: true)
+        XCTAssertFalse(offer.isOffered)
+
+        offer.withdraw()
+        offer.callEnded(isFault: true)
+        XCTAssertTrue(offer.isOffered)
+    }
 }

@@ -265,6 +265,245 @@ final class JarvisNotesRedesignTests: XCTestCase {
         XCTAssertEqual(sections.first?.tasks.map(\.text), ["Pay rent"])
     }
 
+    private func openTask(
+        _ id: String, line: Int, due: String? = nil, version: String? = nil, done: Bool = false,
+        scope: VaultTaskScope = .personal
+    ) -> VaultTask {
+        VaultTask(id: id, text: id, done: done, dueDate: due, dueTime: nil, dueAt: nil, priority: .normal,
+                  path: "Personal/Tasks.md", line: line, heading: nil, version: version ?? "v-" + id, scope: scope)
+    }
+
+    /// Home's list for a complete read: the server's total is every open task it sent.
+    private func homeList(
+        _ tasks: [VaultTask], scope: VaultTaskScope = .personal, pinned: [String] = [], added: VaultTaskWrite? = nil,
+        total: Int? = nil
+    ) -> JarvisHomeTaskList {
+        JarvisNotesLogic.homeTasks(tasks, scope: scope, total: total ?? tasks.filter { !$0.done }.count,
+                                   today: "2026-12-28", pinned: pinned, added: added)
+    }
+
+    private func homeIDs(_ tasks: [VaultTask], pinned: [String] = []) -> [String] {
+        homeList(tasks, pinned: pinned).tasks.map(\.id)
+    }
+
+    /// The rows on the folded card.
+    private func foldedIDs(_ tasks: [VaultTask], pinned: [String] = []) -> [String] {
+        let list = homeList(tasks, pinned: pinned)
+        return list.tasks.prefix(list.folded).map(\.id)
+    }
+
+    func testHomeShowsOneScopeAtATimeWithItsOwnDueWorkPinsAndPreview() {
+        let tasks = [
+            openTask("p-late", line: 1, due: "2026-12-27"), openTask("w-late", line: 2, due: "2026-12-27", scope: .work),
+            openTask("p-pin", line: 3), openTask("w-pin", line: 4, scope: .work),
+            openTask("p-soon", line: 5, due: "2026-12-30"), openTask("w-soon", line: 6, due: "2026-12-30", scope: .work),
+            openTask("p-none", line: 7), openTask("w-done", line: 8, done: true, scope: .work),
+        ]
+        let pins = [tasks[3].pinKey, tasks[2].pinKey]
+
+        let personal = homeList(tasks, pinned: pins)
+        XCTAssertEqual(personal.tasks.map(\.id), ["p-late", "p-pin", "p-soon", "p-none"])
+        XCTAssertEqual(personal.folded, 3)
+        XCTAssertEqual(personal.unlisted, 0)
+
+        let work = homeList(tasks, scope: .work, pinned: pins)
+        XCTAssertEqual(work.tasks.map(\.id), ["w-late", "w-pin", "w-soon"])
+        XCTAssertEqual(work.folded, 3)
+
+        // Every open task is in exactly one of the two, so both are reachable through the toggle.
+        XCTAssertEqual(Set(personal.tasks.map(\.id) + work.tasks.map(\.id)),
+                       Set(tasks.filter { !$0.done }.map(\.id)))
+    }
+
+    func testHomeCountsWhatTheServerCutAsUnknownScope() {
+        let listed = [openTask("p", line: 1), openTask("w1", line: 2, scope: .work), openTask("w2", line: 3, scope: .work)]
+        // Seven open, three listed: four are of either scope, whichever is on show.
+        for scope in [VaultTaskScope.personal, .work] {
+            XCTAssertEqual(homeList(listed, scope: scope, total: 7).unlisted, 4, "\(scope)")
+        }
+        let onlyWork = Array(listed.dropFirst())
+        let empty = homeList(onlyWork, total: 500)
+        XCTAssertTrue(empty.tasks.isEmpty)
+        XCTAssertEqual(empty.unlisted, 498, "an empty scope of a cut list is not proven empty")
+        XCTAssertEqual(homeList(onlyWork).unlisted, 0, "a complete read can say the scope is empty")
+    }
+
+    func testATaskAddedUnderEitherScopeStaysInViewThere() {
+        for scope in [VaultTaskScope.personal, .work] {
+            let due = (1...3).map { openTask("due\($0)", line: $0, due: "2026-12-28", scope: scope) }
+            let added = openTask("new", line: 4, version: "n1", scope: scope)
+            let write = VaultTaskWrite(
+                scope: scope, id: added.id, path: added.path, line: added.line, done: false, version: added.version)
+            let list = homeList(due + [added], scope: scope, added: write)
+            XCTAssertEqual(list.tasks.prefix(list.folded).map(\.id), ["due1", "due2", "due3", "new"], "\(scope)")
+            let other: VaultTaskScope = scope == .work ? .personal : .work
+            XCTAssertTrue(homeList(due + [added], scope: other, added: write).tasks.isEmpty, "\(scope)")
+        }
+    }
+
+    func testFoldedHomeKeepsEveryDueAndPinnedTaskAndFillsOnlySpareRows() {
+        let due = [openTask("overdue", line: 1, due: "2026-12-27"), openTask("today1", line: 2, due: "2026-12-28"),
+                   openTask("today2", line: 3, due: "2026-12-28")]
+        let other = [openTask("soon", line: 4, due: "2026-12-30"), openTask("undated", line: 5)]
+        let fourth = openTask("pinned", line: 6, version: "v1")
+        var preferences = JarvisNotesPreferences()
+        preferences.apply(.init(.pinTask, id: fourth.pinKey))
+        XCTAssertEqual(foldedIDs(due + other + [fourth], pinned: preferences.pinnedTaskIds),
+                       ["overdue", "today1", "today2", "pinned"])
+
+        // Moved to today it is still one row, now with the due work.
+        let moved = openTask("pinned", line: 6, due: "2026-12-28", version: "v2")
+        preferences.apply(.init(.replaceTask, from: fourth.pinKey, to: moved.pinKey))
+        XCTAssertEqual(foldedIDs(due + other + [moved], pinned: preferences.pinnedTaskIds),
+                       ["overdue", "today1", "today2", "pinned"])
+        XCTAssertEqual(homeIDs(due + other + [moved], pinned: preferences.pinnedTaskIds),
+                       ["overdue", "today1", "today2", "pinned", "soon", "undated"])
+
+        // Without deadlines the pins lead, and upcoming and undated work fills the rest of the three rows.
+        let pins = (1...4).map { openTask("pin\($0)", line: 10 + $0) }
+        XCTAssertEqual(foldedIDs(other + pins, pinned: pins.map(\.pinKey)), ["pin1", "pin2", "pin3", "pin4"])
+        XCTAssertEqual(foldedIDs(other + [pins[0]], pinned: [pins[0].pinKey]), ["pin1", "soon", "undated"])
+        XCTAssertEqual(foldedIDs(other), ["soon", "undated"])
+    }
+
+    func testHomeTasksShowDueWorkThenPinsThenUpcomingAndUndatedOnce() {
+        let overdue = openTask("overdue", line: 1, due: "2026-12-27")
+        let today = openTask("today", line: 2, due: "2026-12-28")
+        let soon = openTask("soon", line: 3, due: "2026-12-30")
+        let later = openTask("later", line: 4, due: "2027-01-02")
+        let undated = openTask("undated", line: 5)
+        let pinnedUndated = openTask("pinned-undated", line: 6)
+        let done = openTask("done", line: 7, done: true)
+        let pinned = [pinnedUndated.pinKey, today.pinKey, "Personal/Tasks.md#gone", later.pinKey, done.pinKey]
+        XCTAssertEqual(
+            homeIDs([undated, later, done, pinnedUndated, soon, today, overdue], pinned: pinned),
+            ["overdue", "today", "pinned-undated", "later", "soon", "undated"])
+    }
+
+    func testHomePreviewKeepsItsLastSpareRowForAnUndatedTask() {
+        let upcoming = ["2026-12-29", "2026-12-30", "2026-12-31"].enumerated().map {
+            openTask("soon\($0.offset + 1)", line: $0.offset + 1, due: $0.element)
+        }
+        let undated = [openTask("undated1", line: 4), openTask("undated2", line: 5)]
+        let today = openTask("today", line: 6, due: "2026-12-28")
+        let overdue = openTask("overdue", line: 7, due: "2026-12-27")
+        XCTAssertEqual(homeIDs(upcoming + undated), ["soon1", "soon2", "undated1", "soon3", "undated2"])
+        XCTAssertEqual(homeIDs(upcoming + undated + [today]), ["today", "soon1", "undated1", "soon2", "soon3", "undated2"])
+        // One row left goes to the nearest dated task, and fewer dated tasks than rows leave room anyway.
+        XCTAssertEqual(Array(homeIDs(upcoming + undated + [today, overdue]).prefix(3)), ["overdue", "today", "soon1"])
+        XCTAssertEqual(homeIDs([upcoming[0]] + undated), ["soon1", "undated1", "undated2"])
+    }
+
+    func testPinningOneOfTwoIdenticalLinesHidesNeither() {
+        let first = openTask("first", line: 1, version: "same")
+        let second = openTask("second", line: 2, version: "same")
+        let sections = JarvisNotesLogic.taskSections(
+            [first, second], today: "2026-12-28", sort: .due, scope: .all, pinned: [first.pinKey])
+        XCTAssertEqual(sections.map(\.kind), [.pinned])
+        XCTAssertEqual(sections.first?.tasks.map(\.id), ["first", "second"])
+        XCTAssertEqual(homeIDs([first, second], pinned: [first.pinKey]), ["first", "second"])
+    }
+
+    func testTaskPinFollowsAnotherDeviceThroughRenameRescheduleUnpinAndCompletion() {
+        let other = openTask("soon", line: 1, due: "2026-12-30")
+        let undated = openTask("call", line: 2, version: "v1")
+        var preferences = JarvisNotesPreferences()
+        preferences.apply(.init(.pinTask, id: undated.pinKey))
+        XCTAssertEqual(homeIDs([other, undated], pinned: preferences.pinnedTaskIds), ["call", "soon"])
+
+        // Another device renames the task and gives it today's date: the pin gets a key this list does not hold.
+        let edited = openTask("call", line: 2, due: "2026-12-28", version: "v2")
+        var changes = JarvisTaskPinChanges()
+        changes.pinsChanged(to: preferences.pinnedTaskIds, at: Date(timeIntervalSince1970: 0))
+        preferences.apply(.init(.replaceTask, from: undated.pinKey, to: edited.pinKey))
+        changes.pinsChanged(to: preferences.pinnedTaskIds, at: Date(timeIntervalSince1970: 60), fromServer: true)
+        XCTAssertEqual(changes.readNeeded(for: [other, undated]), Date(timeIntervalSince1970: 60))
+        XCTAssertEqual(homeIDs([other, edited], pinned: preferences.pinnedTaskIds), ["call", "soon"])
+
+        preferences.apply(.init(.unpinTask, id: edited.pinKey))
+        changes.pinsChanged(to: preferences.pinnedTaskIds, at: Date(timeIntervalSince1970: 120))
+        XCTAssertNil(changes.readNeeded(for: [other]))
+        XCTAssertEqual(preferences.pinnedTaskIds, [])
+        XCTAssertEqual(homeIDs([other, edited], pinned: preferences.pinnedTaskIds), ["call", "soon"])
+        XCTAssertEqual(homeIDs([other, openTask("call", line: 2, due: "2026-12-28", version: "v3", done: true)]), ["soon"])
+    }
+
+    func testAPinAsksForOneReadAfterItArrivedOnlyWhileNoLoadedTaskMatches() {
+        let known = openTask("known", line: 1)
+        var changes = JarvisTaskPinChanges()
+        let first = Date(timeIntervalSince1970: 100), second = Date(timeIntervalSince1970: 200)
+        XCTAssertNil(changes.readNeeded(for: [known]))
+        XCTAssertNil(changes.readNeeded(for: nil))
+        changes.pinsChanged(to: [known.pinKey, "Personal/Tasks.md#gone"], at: first)
+        XCTAssertEqual(changes.readNeeded(for: [known]), first)
+
+        // A later arrival asks for a later read; the pins already here keep their own moment.
+        changes.pinsChanged(to: ["Personal/Tasks.md#new", "Personal/Tasks.md#gone", known.pinKey], at: second)
+        XCTAssertEqual(changes.readNeeded(for: [known]), second)
+        changes.pinsChanged(to: ["Personal/Tasks.md#gone", known.pinKey], at: Date(timeIntervalSince1970: 300))
+        XCTAssertEqual(changes.readNeeded(for: [known]), first)
+        changes.pinsChanged(to: [known.pinKey], at: second)
+        XCTAssertNil(changes.readNeeded(for: [known]))
+    }
+
+    func testAPinRemovedElsewhereAsksForOneReadWhileTheRowsStillHoldItsTask() {
+        let done = openTask("done", line: 1), kept = openTask("kept", line: 2)
+        var changes = JarvisTaskPinChanges()
+        let pinned = Date(timeIntervalSince1970: 100), removed = Date(timeIntervalSince1970: 200)
+        changes.pinsChanged(to: [done.pinKey, kept.pinKey], at: pinned)
+
+        // Unpinned on this phone: the task is still open and nothing needs reading.
+        changes.pinsChanged(to: [done.pinKey], at: removed)
+        XCTAssertNil(changes.readNeeded(for: [done, kept]))
+
+        // Completed on another device: rows that still hold it, or none loaded yet, need a read from after that.
+        changes.pinsChanged(to: [], at: removed, fromServer: true)
+        XCTAssertEqual(changes.readNeeded(for: [done, kept]), removed)
+        XCTAssertEqual(changes.readNeeded(for: nil), removed)
+        XCTAssertNil(changes.readNeeded(for: [kept]))
+
+        // Pinned again, it is no longer a removal.
+        changes.pinsChanged(to: [done.pinKey], at: Date(timeIntervalSince1970: 300), fromServer: true)
+        XCTAssertNil(changes.readNeeded(for: [done, kept]))
+    }
+
+    func testATaskJustAddedOnHomeShowsWithoutExpandingOrReordering() {
+        let due = [openTask("overdue", line: 1, due: "2026-12-27"), openTask("today1", line: 2, due: "2026-12-28"),
+                   openTask("today2", line: 3, due: "2026-12-28")]
+        let soon = ["2026-12-29", "2026-12-30", "2026-12-31"].enumerated().map {
+            openTask("soon\($0.offset + 1)", line: $0.offset + 4, due: $0.element)
+        }
+        let older = openTask("older", line: 7)
+        let added = openTask("new", line: 8, version: "n1")
+        let write = VaultTaskWrite(
+            scope: nil, id: added.id, path: added.path, line: added.line, done: false, version: added.version)
+        func folded(_ tasks: [VaultTask], _ write: VaultTaskWrite?, pinned: [String] = []) -> [String] {
+            let list = homeList(tasks, pinned: pinned, added: write)
+            return list.tasks.prefix(list.folded).map(\.id)
+        }
+
+        let all = due + soon + [older, added]
+        XCTAssertEqual(folded(all, write), ["overdue", "today1", "today2", "new"])
+        XCTAssertEqual(folded(all, nil), ["overdue", "today1", "today2"], "The next visit orders it as usual")
+        XCTAssertEqual(folded(soon + [older, added], write), ["soon1", "soon2", "new"])
+        XCTAssertEqual(folded([older, added], write), ["older", "new"])
+        XCTAssertEqual(folded(all, write, pinned: [older.pinKey]), ["overdue", "today1", "today2", "older", "new"])
+        XCTAssertEqual(folded(all, write, pinned: [added.pinKey]), ["overdue", "today1", "today2", "new"])
+
+        // Another line inserted above moves it and takes over its old id; its note and text still find it.
+        let moved = openTask("new-moved", line: 9, version: "n1")
+        let intruder = openTask("new", line: 8, version: "other")
+        XCTAssertEqual(folded(due + soon + [older, moved], write), ["overdue", "today1", "today2", "new-moved"])
+        XCTAssertEqual(folded(due + soon + [older, intruder, moved], write), ["overdue", "today1", "today2", "new-moved"])
+        XCTAssertEqual(folded(soon + [older, intruder, moved], write), ["soon1", "soon2", "new-moved"])
+        // Gone before the read, it promotes nothing, whatever now has its id.
+        XCTAssertEqual(folded(due + soon + [older, intruder], write), ["overdue", "today1", "today2"])
+        XCTAssertEqual(folded(soon + [older, intruder], write), folded(soon + [older, intruder], nil))
+        let list = homeList(all, added: write)
+        XCTAssertEqual(list.tasks.count, all.count)
+        XCTAssertEqual(list.tasks.map(\.id).filter { $0 == "new" }, ["new"])
+    }
+
     func testSavePolicyNeverWritesAnUnchangedNoteAndNamesAnUntitledOne() throws {
         let withTable = "# Plan\nSome text\n| a | b |\n|---|---|\n| 1 | 2 |\nMore text\n"
         let normalised = JarvisNoteSavePolicy.editorForm(of: withTable)

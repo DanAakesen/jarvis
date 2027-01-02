@@ -47,6 +47,7 @@ final class JarvisForegroundNotificationTests: XCTestCase {
         XCTAssertEqual(presentation("jarvis.approval", preferences: preferences), .none)
         XCTAssertEqual(presentation("jarvis.approval.private", preferences: preferences), .none)
         XCTAssertEqual(presentation("jarvis.proactive", preferences: preferences), .toast)
+        XCTAssertEqual(presentation("jarvis.reminder", preferences: preferences), .toast)
         XCTAssertEqual(presentation("jarvis.proactive", hostAvailable: false, preferences: preferences), .system)
         XCTAssertEqual(presentation("jarvis.reply", preferences: preferences), .none, "an answer to the owner's own message")
         XCTAssertEqual(presentation("jarvis.reply", startedByJarvis: true, preferences: preferences), .toast)

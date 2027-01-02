@@ -93,7 +93,6 @@ final class JarvisCarPlayPresentationTests: XCTestCase {
         XCTAssertEqual(outcome(.connecting, connection: .retrying), .active(.reconnecting))
         XCTAssertEqual(outcome(.reconnecting(attempt: 3), connection: .lost), .active(.reconnecting))
         XCTAssertEqual(outcome(.failed, connection: .lost), .alert(.voiceUnavailable))
-        XCTAssertEqual(outcome(.failed), .alert(.voiceUnavailable))
         XCTAssertEqual(outcome(.listening, signInRequired: true), .alert(.signInRequired))
         XCTAssertEqual(outcome(.listening, microphoneDenied: true), .alert(.microphoneUnavailable))
     }

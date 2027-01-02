@@ -658,13 +658,13 @@ struct JarvisSettingsArea: View {
         signingOut = true
         signOutError = nil
         do {
-            if allDevices {
-                try await client.signOutAllDevices()
-            } else {
-                try await client.signOut()
-            }
-            onSignedOut()
+            let told: @Sendable () async -> Void = { await JarvisComposition.tellServerOfSignOut() }
+            let signedOut = allDevices
+                ? try await client.signOutAllDevices(leaving: told)
+                : try await client.signOut(leaving: told)
+            if signedOut { onSignedOut() } else { await JarvisComposition.resumeAfterUnfinishedSignOut() }
         } catch {
+            await JarvisComposition.resumeAfterUnfinishedSignOut()
             signOutError = copy(.signOutFailed)
             noteFailure(error)
         }

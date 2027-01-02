@@ -23,6 +23,7 @@ struct JarvisTodayGymSheet: View {
     @ObservedObject var model: JarvisTodayModel
     let language: JarvisAppLanguage
     let kind: Kind
+    let onSubmitted: (Bool) async -> Void
 
     @State private var groups: [JarvisMuscleGroup] = []
     @State private var liftName = ""
@@ -35,10 +36,11 @@ struct JarvisTodayGymSheet: View {
     @State private var openedAt: Date
     @State private var status: Status = .idle
 
-    init(model: JarvisTodayModel, language: JarvisAppLanguage, kind: Kind) {
+    init(model: JarvisTodayModel, language: JarvisAppLanguage, kind: Kind, onSubmitted: @escaping (Bool) async -> Void) {
         self.model = model
         self.language = language
         self.kind = kind
+        self.onSubmitted = onSubmitted
         // The model's clock can be hours old (after midnight, before a refresh); the sheet starts from the real now.
         let opened = Date()
         _openedAt = State(initialValue: opened)
@@ -323,9 +325,11 @@ struct JarvisTodayGymSheet: View {
         status = .saving
         switch await model.logTraining(payload) {
         case .saved:
+            await onSubmitted(true)
             status = .saved
             dismiss()
         case .notSent(let rejected):
+            await onSubmitted(false)
             status = .kept(rejected: rejected)
         case .unavailable:
             status = .failed(copy(.saveUnavailable))

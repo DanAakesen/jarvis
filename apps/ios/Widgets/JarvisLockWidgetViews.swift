@@ -108,21 +108,25 @@ struct JarvisLockFactoryWidgetView: View {
         let language = entry.language
         Group {
             if case .content(let data, let stale) = entry.factory {
+                let age = JarvisWidgetPhrase.asOf(
+                    data.generatedAt, scope: data.scope, isStale: stale, now: entry.date, language: language)
+                let lines = JarvisWidgetPhrase.factoryLockLines(data, asOf: age, language: language)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(title(data, language: language))
                         .font(JarvisWidgetType.text(13.5, .semibold))
                         .lineLimit(1)
-                    Text(second(data, stale: stale))
+                    Text(lines.first)
                         .font(JarvisWidgetType.text(12))
                         .lineLimit(1)
                         .minimumScaleFactor(0.8)
-                    if let third = JarvisWidgetPhrase.factoryLockDetail(data) {
-                        // The split of what needs Dan is counts only; a pull request line is redacted when locked.
-                        Text(third)
+                    if let second = lines.second {
+                        // The age and the tests are not private; with nothing for Dan it is a pull request line,
+                        // redacted when locked.
+                        Text(second)
                             .font(JarvisWidgetType.text(12))
                             .lineLimit(1)
-                            .minimumScaleFactor(0.8)
-                            .privacySensitive(data.needsYouTotal == 0)
+                            .minimumScaleFactor(0.7)
+                            .privacySensitive(age == nil && data.needsYouTotal == 0)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -138,13 +142,6 @@ struct JarvisLockFactoryWidgetView: View {
     private func title(_ data: JarvisFactoryWidgetData, language: JarvisAppLanguage) -> String {
         let running = JarvisWidgetCopy.running.text(language: language).lowercased()
         return "\(JarvisWidgetCopy.factory.text(language: language)) \u{00b7} \(data.count(.running)) \(running)"
-    }
-
-    /// "All quiet" only while the figures are current and nothing waits, failed or is stuck.
-    private func second(_ data: JarvisFactoryWidgetData, stale: Bool) -> String {
-        let age = JarvisWidgetPhrase.asOf(data.generatedAt, isStale: stale, now: entry.date, language: entry.language)
-        return JarvisWidgetPhrase.factoryAttention(data, asOf: age, language: entry.language)
-            ?? JarvisWidgetCopy.allQuiet.text(language: entry.language)
     }
 }
 

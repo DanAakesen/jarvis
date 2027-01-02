@@ -64,7 +64,6 @@ struct JarvisHypnogram: View {
 struct JarvisTrainingBars: View {
     let weeks: [JarvisTrainingWeek]
     @Environment(\.jarvisDesign) private var design
-    @Environment(\.jarvisTheme) private var theme
 
     private var scale: Double {
         max(weeks.map { $0.gymMinutes + $0.runMinutes }.max() ?? 0, 1)

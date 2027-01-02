@@ -3,13 +3,12 @@ import JarvisCore
 import SwiftUI
 
 #if DEBUG
-/// Isolated synthetic previews. No fixture request reaches WatchConnectivity or a live Factory.
+/// Isolated synthetic previews. No fixture request reaches WatchConnectivity or a live service.
 @MainActor enum WatchPreview {
     private static var lifts: [[String: JSONValue]] = [
         ["id": .string("00000000-0000-4000-8000-000000000001"), "exerciseName": .string("Bench press"),
          "weightKg": .number(60), "reps": .number(8), "sets": .number(3)]
     ]
-    private static var factoryTasks: [WatchFactoryTask] = []
     private static var created: [UUID: WatchReply] = [:]
     private static var personalTasks = taskFixtures()
     private static var personalSubmissions: [UUID: Data] = [:]
@@ -45,9 +44,6 @@ import SwiftUI
             print("Watch fixture capture receipt could not be written.")
         }
     }
-    static func project() throws -> FactoryProject {
-        try JSONDecoder().decode(FactoryProject.self, from: Data(#"{"id":"7","name":"Fixture project","repo":"example/fixture","default_branch":"main","default_agent":"codex","policy":"deliver_pr"}"#.utf8))
-    }
     static func dashboard() -> WatchDashboardSnapshot {
         let now = Date()
         var value = WatchDashboardSnapshot(now: now)
@@ -65,8 +61,25 @@ import SwiftUI
         value.upcomingTasks = .init(tasks: taskGroups.upcoming)
         value.notes = [.init(path: "Personal/design-review.md", title: "Design review", folder: "Personal",
                              directory: "Personal", updatedAt: ISO8601DateFormatter().string(from: now))]
-        value.nutrition = .init(date: JarvisTodayTaskLists.dayKey(now), carbsGrams: 135, fatGrams: 42, proteinGrams: 86,
-                                carbsGoalGrams: 250, fatGoalGrams: 70, proteinGoalGrams: 130)
+        // One typed statement per series: as one expression the Swift type checker gives up.
+        let samples: Range<Int> = 0..<8
+        let weight: [JarvisWidgetComposition.Point] = samples.map { (index: Int) -> JarvisWidgetComposition.Point in
+            let kilograms: Double = 80.4 - Double(index) * 0.1
+            return JarvisWidgetComposition.Point(day: index * 4, value: kilograms)
+        }
+        let leanMass: [JarvisWidgetComposition.Point] = samples.map { (index: Int) -> JarvisWidgetComposition.Point in
+            let kilograms: Double = 64.2 + Double(index % 3) * 0.2
+            return JarvisWidgetComposition.Point(day: index * 4, value: kilograms)
+        }
+        let bodyFat: [JarvisWidgetComposition.Point] = samples.map { (index: Int) -> JarvisWidgetComposition.Point in
+            let percent: Double = 19.2 - Double(index) * 0.08
+            return JarvisWidgetComposition.Point(day: index * 4, value: percent)
+        }
+        value.composition = JarvisWidgetComposition(
+            generatedAt: now, weight: weight, leanMass: leanMass, bodyFat: bodyFat)
+        let morning = calendar.startOfDay(for: now).addingTimeInterval(9 * 3600)
+        value.dayEvents = [.init(start: morning, end: morning.addingTimeInterval(3_600)),
+                           .init(start: now.addingTimeInterval(1800), end: now.addingTimeInterval(3600))]
         value.brief = .init(text: "Your design review starts soon. Bring your notes.",
                            highlights: ["design review"], generatedAt: now)
         value.homeBriefing = WatchHomeBriefing(
@@ -157,14 +170,11 @@ import SwiftUI
         case .brief: return try encoded(dashboard().brief!)
         case .agenda: return try encoded(WatchAgendaPage(entries: dashboard().agenda ?? [], offset: 0, nextOffset: nil))
         case .bodyFat: return try encoded(dashboard().bodyFat ?? [])
-        case .nutrition: return try encoded(dashboard().nutrition!)
         case .notes: return try encoded(WatchNotesPage(notes: dashboard().notes ?? [], offset: 0, nextOffset: nil))
         case .note:
             return try encoded(WatchNoteDetail(path: request.text ?? request.itemID ?? "Personal/design-review.md",
                                                 content: "# Design review\n\nSynthetic preview notes for the design review.",
                                                 revision: String(repeating: "a", count: 40), offset: 0, nextOffset: nil))
-        case .projects: return try encoded([project()])
-        case .factoryTasks: return try encoded(factoryTasks)
         case .lifts: return try encoded(lifts)
         case .workouts:
             // Invented sessions in the last week, so the Home training card shows minutes in captures.
@@ -183,15 +193,6 @@ import SwiftUI
         case .logWorkout:
             guard request.sessionInput != nil else { throw WatchFailure.invalidRequest }
             return WatchReply(id: request.id)
-        case .createFactoryTask:
-            if let previous = created[request.id] { return previous }
-            guard let value = request.factorySubmission else { throw WatchFailure.invalidRequest }
-            let data = try JSONSerialization.data(withJSONObject: ["id": String(factoryTasks.count + 1),
-                "title": value.title, "state": "Ready", "request": value.request])
-            let task = try JSONDecoder().decode(WatchFactoryTask.self, from: data)
-            factoryTasks.insert(task, at: 0)
-            let result = try encoded(task); created[request.id] = result
-            return result
         case .saveLift:
             if let previous = created[request.id] { return previous }
             guard let data = request.data, let value = try? JSONDecoder().decode(WatchLiftInput.self, from: data), value.isValid else { throw WatchFailure.invalidRequest }

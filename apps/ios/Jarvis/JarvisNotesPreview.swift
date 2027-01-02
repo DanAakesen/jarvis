@@ -3,20 +3,6 @@ import Foundation
 import JarvisCore
 import SwiftUI
 
-#Preview("Noter · Dansk") {
-    @Previewable @State var selectedTab: JarvisNotesTab = .notes
-    NavigationStack {
-        JarvisNotesArea(
-            client: JarvisNotesPreview.makeClient(),
-            language: .en,
-            onRetryConfiguration: {},
-            selectedTab: $selectedTab
-        )
-    }
-    .environmentObject(JarvisNavigationModel())
-    .environment(\.locale, JarvisAppLanguage.en.locale)
-}
-
 #Preview("Notes · English") {
     @Previewable @State var selectedTab: JarvisNotesTab = .notes
     NavigationStack {
@@ -359,6 +345,7 @@ private actor JarvisNotesPreviewTokenStore: TokenStore {
     func read() async throws -> String? { "preview.session_token" }
     func write(_ token: String) async throws {}
     func delete() async throws {}
+    func delete(matching _: String) async throws -> Bool { true }
 }
 
 private actor JarvisNotesPreviewTokenProvider: AccessTokenProvider {

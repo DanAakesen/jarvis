@@ -26,11 +26,23 @@ struct JarvisTodaySection<Value: Equatable>: Equatable {
 struct JarvisTodayTaskData: Equatable {
     let tasks: [VaultTask]
     let today: String
-    var lists: JarvisTodayTaskLists { JarvisTodayTaskLists(tasks: tasks, today: today) }
+    /// Open tasks in the Vault, which can be more than `tasks` when the server cut the list.
+    let total: Int
+
+    init(tasks: [VaultTask], today: String, total: Int? = nil) {
+        self.tasks = tasks
+        self.today = today
+        self.total = total ?? tasks.filter { !$0.done }.count
+    }
+
+    /// The list once a task has been completed here, until the next read.
+    func removing(_ id: String) -> Self {
+        let kept = tasks.filter { $0.id != id }
+        return Self(tasks: kept, today: today, total: total - (tasks.count - kept.count))
+    }
 }
 
 struct JarvisTodayDependencies {
-    var calendar: any JarvisTodayCalendarSource = JarvisUnavailableCalendarSource()
     var steps: any JarvisTodayStepsSource = JarvisUnavailableStepsSource()
     var dailyActivity: any JarvisDailyActivitySource = JarvisUnavailableDailyActivitySource()
     var gym: any JarvisGymLogStore = JarvisUnavailableGymLogStore()
@@ -46,9 +58,7 @@ struct JarvisTodayDependencies {
 
 @MainActor
 final class JarvisTodayModel: ObservableObject {
-    @Published private(set) var calendar = JarvisTodaySection<[JarvisTodayCalendarEntry]>()
     @Published private(set) var taskData = JarvisTodaySection<JarvisTodayTaskData>()
-    @Published private(set) var notes = JarvisTodaySection<[VaultNoteSummary]>()
     @Published private(set) var steps = JarvisTodaySection<JarvisStepsSnapshot>()
     @Published private(set) var dailyActivity = JarvisTodaySection<JarvisDailyActivitySnapshot>()
     @Published private(set) var workouts = JarvisTodaySection<[JarvisGymLogEntry]>()
@@ -85,7 +95,9 @@ final class JarvisTodayModel: ObservableObject {
     var notesClient: JarvisNotesClient? { dependencies.notes }
     var isFixture: Bool { dependencies.fixture != nil }
     private lazy var trainingOutbox: JarvisTrainingOutbox? = dependencies.healthClient.map {
-        JarvisTrainingOutbox(sender: $0, storage: JarvisUserDefaultsTrainingStorage())
+        // Nothing goes out while account access is suspended: a lapsed session, or a sign-out under way.
+        JarvisTrainingOutbox(sender: $0, storage: JarvisUserDefaultsTrainingStorage(),
+                             mayDispatch: { @MainActor in !JarvisComposition.accountAccessSuspended })
     }
 
     @Published private(set) var pinnedNotePaths: [String] = []
@@ -142,14 +154,9 @@ final class JarvisTodayModel: ObservableObject {
         )
     }
 
-    func correlatedNotes(for entry: JarvisTodayCalendarEntry) -> [VaultNoteSummary] {
-        JarvisTodayCorrelation.notes(for: entry, in: notes.value ?? [])
-    }
-
     /// True when a block failed because the phone is offline but still shows what it loaded earlier.
     var isShowingOfflineCopy: Bool {
-        (calendar.failure == .offline && calendar.value != nil)
-            || (taskData.failure == .offline && taskData.value != nil)
+        (taskData.failure == .offline && taskData.value != nil)
             || (steps.failure == .offline && steps.value != nil)
             || (workouts.failure == .offline && workouts.value != nil)
     }
@@ -157,28 +164,84 @@ final class JarvisTodayModel: ObservableObject {
     // MARK: Loading
 
     /// Reads through the repositories: cached cards show at once and only stale ones refresh. `force` (retry)
-    /// refreshes every card.
-    func refresh(force: Bool = false) async {
+    /// refreshes every card; under the opening the briefing only `ensure()`s, because the read sent as the account
+    /// connected is its opening read. `opening` hears what the tasks, steps and their counts answered.
+    func refresh(force: Bool = false, opening: JarvisOpeningReporter? = nil) async {
         now = dependencies.now()
         if let fixture = dependencies.fixture {
             apply(fixture)
+            reportTasks(to: opening, account: nil)
+            reportSteps(to: opening, account: nil)
             await (force ? briefing.reload() : briefing.ensure())
             return
         }
+        // Taken before the reads, so an answer after sign-out or another sign-in records nothing.
+        let account = JarvisOpeningEvidence.account
         async let loadedSleepGoal: Void = loadSleepGoal()
-        async let loadedCalendar: Void = loadCalendar(force: force)
-        async let loadedTasks: Void = loadTasks(force: force)
-        async let loadedSteps: Void = loadSteps()
-        async let loadedWorkouts: Void = loadWorkouts()
-        async let loadedActivity: Void = loadActivity()
+        async let loadedTasks: Void = loadTasks(force: force, reportingTo: opening, account: account)
+        async let loadedSteps: Void = loadSteps(reportingTo: opening, account: account)
+        async let loadedWorkouts: Void = flushAndLoadWorkouts()
         async let loadedSleep: Void = loadSleep()
-        async let loadedEnergy: Void = loadEnergy()
-        async let loadedProgress: Void = loadProgress()
-        async let loadedBriefing: Void = force ? briefing.reload() : briefing.ensure()
-        trainingTargets = try? await dependencies.healthClient?.trainingTargets()
-        _ = await (loadedCalendar, loadedTasks, loadedSteps, loadedWorkouts, loadedActivity, loadedSleep, loadedEnergy,
-                   loadedProgress, loadedBriefing, loadedSleepGoal)
-        lastLoadedAt = dependencies.now()
+        async let loadedEnergy: Void = refreshEnergy()
+        async let loadedBriefing: Void = force && opening == nil ? briefing.reload() : briefing.ensure()
+        let targets = try? await dependencies.healthClient?.trainingTargets()
+        if !Task.isCancelled { trainingTargets = targets }
+        _ = await (loadedTasks, loadedSteps, loadedWorkouts, loadedSleep, loadedEnergy, loadedSleepGoal)
+        // The briefing card says its own freshness, so a slow or failing briefing read does not hold back the time.
+        if !Task.isCancelled { lastLoadedAt = dependencies.now() }
+        await loadedBriefing
+    }
+
+    private func loadTasks(force: Bool, reportingTo opening: JarvisOpeningReporter?, account: String) async {
+        await loadTasks(force: force)
+        if !Task.isCancelled { reportTasks(to: opening, account: account) }
+    }
+
+    private func loadSteps(reportingTo opening: JarvisOpeningReporter?, account: String) async {
+        await loadSteps()
+        if !Task.isCancelled { reportSteps(to: opening, account: account) }
+    }
+
+    /// The tasks tick and due count; a list the server cut short gives no count. A nil `account` records no source.
+    private func reportTasks(to opening: JarvisOpeningReporter?, account: String?) {
+        guard let status = Self.openingStatus(taskData) else { return }
+        if let account, status == .fresh || status == .unavailable {
+            JarvisOpeningEvidence.record(.tasks, connected: status == .fresh, account: account)
+            JarvisOpeningEvidence.record(.vault, connected: status == .fresh, account: account)
+        }
+        var due: Int?
+        if let data = taskData.value, data.total <= data.tasks.count {
+            let groups = JarvisNotesLogic.taskGroups(data.tasks, today: data.today)
+            due = groups.overdue.count + groups.today.count
+        }
+        opening?.step(.tasks, status, count: due)
+    }
+
+    /// The Health tick and today's steps. Zero steps says nothing: HealthKit answers that when reading is refused.
+    private func reportSteps(to opening: JarvisOpeningReporter?, account: String?) {
+        guard let status = Self.openingStatus(steps) else { return }
+        let today = steps.value.map { $0.daily[timeCalendar.startOfDay(for: now)] ?? $0.hourly.reduce(0, +) }
+        if let account {
+            if let today, today > 0, status == .fresh {
+                JarvisOpeningEvidence.record(.health, connected: true, account: account)
+            }
+            if status == .unavailable {
+                JarvisOpeningEvidence.record(.health, connected: false, account: account)
+            }
+        }
+        opening?.step(.health, status, count: today)
+    }
+
+    /// What a block's last read answered; nil while it has not answered yet.
+    private static func openingStatus<Value: Equatable>(
+        _ section: JarvisTodaySection<Value>
+    ) -> JarvisOpeningStepStatus? {
+        guard !section.isLoading else { return nil }
+        return switch section.failure {
+        case nil: section.value == nil ? nil : .fresh
+        case .unavailable?: .unavailable
+        case .offline?, .failed?: .failed
+        }
     }
 
     private func loadSleepGoal() async {
@@ -201,15 +264,17 @@ final class JarvisTodayModel: ObservableObject {
         return try? await JarvisManualWorkoutSource(client: client).saved(since: since)
     }
 
-    func refreshTasks() async {
+    /// Reads the open tasks; the copy at hand is used unless it predates `newerThan` or disagrees with a pin change.
+    /// With `onlyIfRequired` its age does not count.
+    func refreshTasks(newerThan: Date? = nil, onlyIfRequired: Bool = false) async {
         guard !isFixture else { return }
-        await loadTasks(force: false)
+        await loadTasks(force: false, newerThan: newerThan, onlyIfRequired: onlyIfRequired)
     }
 
     func complete(_ task: VaultTask) async throws {
         if isFixture {
             guard let data = taskData.value else { throw JarvisTodayFailure.unavailable }
-            taskData.value = JarvisTodayTaskData(tasks: data.tasks.filter { $0.id != task.id }, today: data.today)
+            taskData.value = data.removing(task.id)
             return
         }
         guard let client = dependencies.notes else { throw JarvisTodayFailure.unavailable }
@@ -222,10 +287,9 @@ final class JarvisTodayModel: ObservableObject {
             await loadTasks(force: true)
             throw error
         }
-        if let data = taskData.value {
-            taskData.value = JarvisTodayTaskData(tasks: data.tasks.filter { $0.id != task.id }, today: data.today)
-        }
+        // Invalidate first, so a read that was already running cannot bring the task or its count back.
         await JarvisAppCache.invalidateAll(.tasks)
+        if let data = taskData.value { taskData.value = data.removing(task.id) }
         await loadTasks(force: true)
     }
 
@@ -245,7 +309,6 @@ final class JarvisTodayModel: ObservableObject {
         guard let outbox = trainingOutbox else { return .unavailable }
         switch await outbox.submit(payload) {
         case .saved:
-            await loadWorkouts()
             return .saved
         case .notSent(let rejected):
             return .notSent(rejected: rejected)
@@ -273,9 +336,7 @@ final class JarvisTodayModel: ObservableObject {
     // MARK: Private
 
     private func apply(_ fixture: JarvisTodayFixture) {
-        calendar = JarvisTodaySection(value: fixture.entries.sorted { $0.start < $1.start }, isLoading: false)
         taskData = JarvisTodaySection(value: fixture.tasks, isLoading: false)
-        notes = JarvisTodaySection(value: fixture.notes, isLoading: false)
         steps = JarvisTodaySection(value: fixture.steps, isLoading: false)
         workouts = JarvisTodaySection(value: fixture.gymEntries, isLoading: false)
         dailyActivity = JarvisTodaySection(value: fixture.dailyActivity, isLoading: false)
@@ -304,86 +365,65 @@ final class JarvisTodayModel: ObservableObject {
         sleep = Self.merged(sleep, result)
     }
 
-    private func loadEnergy() async {
+    private var energyRead = UUID()
+
+    private func loadEnergy(_ read: UUID) async {
         guard let client = dependencies.healthClient else {
             energy = Self.merged(energy, .failure(.unavailable))
             return
         }
         do {
-            switch try await client.fetchTodayNutritionBudget(validator: nil) {
+            let response = try await client.fetchTodayNutritionBudget(validator: nil)
+            guard energyRead == read, !Task.isCancelled else { return }
+            switch response {
             case .modified(let budget, _): energy = Self.merged(energy, .success(budget))
             case .notModified: break
             }
         } catch {
-            energy = Self.merged(energy, Self.result(for: error))
+            if energyRead == read { energy = Self.merged(energy, Self.result(for: error)) }
         }
     }
 
-    private func loadProgress() async {
+    private func loadProgress(_ read: UUID) async {
         guard let client = dependencies.healthClient else {
             progress = Self.merged(progress, .failure(.unavailable))
             return
         }
         do {
-            switch try await client.fetchHealthProgress(period: "day", validator: nil) {
+            let response = try await client.fetchHealthProgress(period: "day", validator: nil)
+            guard energyRead == read, !Task.isCancelled else { return }
+            switch response {
             case .modified(let value, _): progress = Self.merged(progress, .success(value))
             case .notModified: break
             }
         } catch {
-            progress = Self.merged(progress, Self.result(for: error))
+            if energyRead == read { progress = Self.merged(progress, Self.result(for: error)) }
         }
     }
 
-    private func loadCalendar(force: Bool) async {
-        let start = timeCalendar.startOfDay(for: now)
-        let end = timeCalendar.date(byAdding: .day, value: 30, to: start) ?? start
-        let source = dependencies.calendar
-        await load(
-            .calendar, scope: "month-" + String(Int(start.timeIntervalSince1970)), force: force, into: \.calendar,
-            fetch: { _ in .modified(try await source.entries(from: start, to: end), validator: nil) },
-            map: { $0.sorted { $0.start < $1.start } }
-        )
-        guard let client = dependencies.notes else { return }
-        await load(
-            .notes, scope: "home", force: force, into: \.notes,
-            fetch: { try await client.fetchNotes(validator: $0) },
-            map: { (page: VaultNotePage) in page.notes }
-        )
-    }
-
-    private func loadTasks(force: Bool) async {
+    private func loadTasks(force: Bool, newerThan: Date? = nil, onlyIfRequired: Bool = false) async {
         guard let client = dependencies.notes else {
             taskData = Self.merged(taskData, .failure(.unavailable))
             return
         }
-        await load(
-            .tasks, scope: "open", force: force, into: \.taskData,
-            fetch: { try await client.fetchOpenTasks(validator: $0) },
-            map: { (list: VaultTaskList) in
-                JarvisTodayTaskData(tasks: list.items, today: JarvisTodayTaskLists.dayKey(self.dependencies.now()))
-            }
-        )
-    }
-
-    /// Cached value first, then a quiet refresh when it is stale; a failed refresh keeps the value on the card.
-    private func load<Value: Codable & Sendable & Equatable, Output: Equatable>(
-        _ kind: JarvisRepositoryKind,
-        scope: String,
-        force: Bool,
-        into section: ReferenceWritableKeyPath<JarvisTodayModel, JarvisTodaySection<Output>>,
-        fetch: @escaping JarvisRepository<Value>.Fetch,
-        map: (Value) -> Output
-    ) async {
-        let repository = await JarvisAppCache.repository(kind, scope: scope, fetch: fetch)
-        for await update in repository.updates(force: force) {
+        let repository: JarvisRepository<VaultTaskList> = await JarvisAppCache.repository(.tasks, scope: "open") {
+            try await client.fetchOpenTasks(validator: $0)
+        }
+        // Pins loaded on this phone also decide whether the cached tasks are new enough.
+        await JarvisSharedNotes.shared.prepare()
+        let requirement = JarvisSharedNotes.shared.taskRequirement(since: newerThan)
+        for await update in repository.updates(force: force, newerThan: requirement, onlyIfRequired: onlyIfRequired) {
             if Task.isCancelled { return }
             switch update {
             case .cached(let value, _), .fresh(let value):
-                self[keyPath: section] = Self.merged(self[keyPath: section], .success(map(value)))
+                let data = JarvisTodayTaskData(tasks: value.items, today: JarvisTodayTaskLists.dayKey(dependencies.now()),
+                                               total: value.total)
+                taskData = Self.merged(taskData, .success(data))
             case .refreshing:
                 break
             case .failed(let error, _):
-                self[keyPath: section] = Self.merged(self[keyPath: section], Self.result(for: error))
+                if JarvisReadFailure.withdrawsValue(error) { taskData.value = nil }
+                taskData = Self.merged(taskData, Self.result(for: error))
             }
         }
     }
@@ -398,8 +438,10 @@ final class JarvisTodayModel: ObservableObject {
     func refreshEnergy() async {
         guard !isFixture else { return }
         now = dependencies.now()
-        async let loadedEnergy: Void = loadEnergy()
-        async let loadedProgress: Void = loadProgress()
+        let read = UUID()
+        energyRead = read
+        async let loadedEnergy: Void = loadEnergy(read)
+        async let loadedProgress: Void = loadProgress(read)
         _ = await (loadedEnergy, loadedProgress)
     }
 
@@ -423,12 +465,17 @@ final class JarvisTodayModel: ObservableObject {
 
     private func loadSteps() async {
         let now = self.now
-        let result = await fetch { try await self.dependencies.steps.steps(now: now, days: 30) }
+        let result = await fetch { try await self.dependencies.steps.steps(now: now, days: 1) }
         steps = Self.merged(steps, result)
     }
 
+    /// Home's refresh sends what is waiting, then reads. Every other workout read only reads.
+    private func flushAndLoadWorkouts() async {
+        await trainingOutbox?.flush(readsCount: false)
+        await loadWorkouts()
+    }
+
     private func loadWorkouts() async {
-        await trainingOutbox?.flush()
         let today = timeCalendar.startOfDay(for: now)
         let since = timeCalendar.date(byAdding: .day, value: -29, to: today) ?? today
         let result = await fetch { try await self.dependencies.gym.entries(since: since) }
@@ -438,7 +485,9 @@ final class JarvisTodayModel: ObservableObject {
     /// One read's outcome, or nil when it was cancelled: a cancelled read is not an answer and changes nothing.
     private func fetch<Value>(_ operation: () async throws -> Value) async -> Result<Value, JarvisTodayFailure>? {
         do {
-            return .success(try await operation())
+            let value = try await operation()
+            try Task.checkCancellation()
+            return .success(value)
         } catch {
             return Self.result(for: error)
         }

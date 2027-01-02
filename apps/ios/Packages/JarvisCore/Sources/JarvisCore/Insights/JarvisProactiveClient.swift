@@ -374,8 +374,6 @@ public struct JarvisProactiveSchedule: Codable, Equatable, Sendable {
         Self.isValidBriefingOrder(morning: briefingTimes.morning, evening: briefingTimes.evening)
             && Self.isValidDigestList(digestTimes)
     }
-
-    private enum CodingKeys: String, CodingKey { case briefingTimes, digestTimes }
 }
 
 /// What the stream counted today against the owner's X post allowance; `received` is nil when it could not be read.
@@ -1662,6 +1660,13 @@ public final class JarvisProactiveClient: Sendable {
             throw JarvisInsightsError.invalidResponse
         }
         return status
+    }
+
+    /// For an action of several requests; see `JarvisClient.forCurrentSignIn`.
+    public nonisolated(nonsending) func forCurrentSignIn<Value: Sendable>(
+        _ action: nonisolated(nonsending) () async throws -> Value
+    ) async throws -> Value? {
+        try await client.forCurrentSignIn(action)
     }
 
     public func settings() async throws -> JarvisProactiveConfig {

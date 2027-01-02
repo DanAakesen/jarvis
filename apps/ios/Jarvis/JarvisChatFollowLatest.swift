@@ -26,12 +26,14 @@ private final class JarvisChatFollowWork {
     var alignment: Task<Void, Never>?
     var prepend: Task<Void, Never>?
     var focus: Task<Void, Never>?
+    var restore: Task<Void, Never>?
     var exceedsRoom: Bool?
 
     func cancel() {
         alignment?.cancel()
         prepend?.cancel()
         focus?.cancel()
+        restore?.cancel()
     }
 }
 
@@ -112,6 +114,10 @@ struct JarvisChatFollowLatest: ViewModifier {
     /// `.safeAreaBar(edge: .top)` applies its resting top content inset and does not swallow
     /// touches on top-of-transcript controls such as "Load earlier messages" (#91).
     let header: AnyView
+    let rows: ChatRowPositions
+    /// Where the reader left a kept conversation; the transcript opens there instead of at the latest message.
+    var returnsTo: ChatReadingPlace?
+    var onReadingPlaceChange: (ChatReadingPlace?) -> Void = { _ in }
     @Environment(\.scenePhase) private var scenePhase
     // The state and the measured viewport live in a reference SwiftUI does not observe, so a scroll frame never
     // re-evaluates the transcript; `shown` changes only when something drawn changes (#2858).
@@ -121,6 +127,9 @@ struct JarvisChatFollowLatest: ViewModifier {
     @State private var position = ScrollPosition()
     @State private var selection = ChatSelectionReporter()
     @State private var selectionReleases = 0
+    @State private var hasAppeared = false
+    /// Hidden for the few frames a return takes to reach the earlier place, so the latest message never flashes by.
+    @State private var isReturning = false
 
     func body(content: Content) -> some View {
         content
@@ -132,7 +141,9 @@ struct JarvisChatFollowLatest: ViewModifier {
                     if let changed = change.changed { shown.wrappedValue = changed }
                     if !selected { releases.wrappedValue += 1 }
                 }
+                returnToReadingPlace()
             }
+            .opacity(isReturning || (!hasAppeared && returnsTo != nil) ? 0 : 1)
             .onChange(of: selectionReleases) { _, _ in
                 follow.alignmentRetries = 0
                 scheduleFollowBottom(materialize: false)
@@ -149,11 +160,13 @@ struct JarvisChatFollowLatest: ViewModifier {
                     follow.alignmentRetries = 0
                     scheduleFollowBottom(materialize: false)
                 }
+                if phase == .idle { recordReadingPlace() }
             }
             .onScrollGeometryChange(for: ChatFollowState.Viewport.self) { .init($0) } action: { old, new in
                 let frame = follow.viewportChanged(from: old, to: new, followsCarPlayVoice: followsCarPlayVoice)
                 if let changed = frame.changed { shown = changed }
                 if frame.align { scheduleFollowBottom(materialize: false) }
+                if !follow.state.isFollowing { recordReadingPlace() }
             }
             // Chat's header draws its own soft backdrop, which follows the stage; the system's edge effect would
             // blur its own fixed band over the transcript as well (#2858).
@@ -172,6 +185,7 @@ struct JarvisChatFollowLatest: ViewModifier {
             .onChange(of: shown.isFollowing) { _, follows in
                 readingHistory = !follows
                 if follows, let exceeds = work.exceedsRoom { overflows = exceeds }
+                if follows { recordReadingPlace() }
             }
             .onChange(of: shown.showsJumpToLatest) { _, away in awayFromLatest = away }
             .onChange(of: followsCarPlayVoice, initial: true) { _, active in
@@ -224,15 +238,6 @@ struct JarvisChatFollowLatest: ViewModifier {
                 update { $0.keyboardOpened() }
                 scheduleFollowBottom(materialize: false)
             }
-            .onChange(of: isEnabled) { _, enabled in
-                work.cancel()
-                follow.alignmentRetries = 0
-                let action = update {
-                    $0.enabledChanged(
-                        isEnabled: enabled, isSceneActive: scenePhase == .active, followsCarPlayVoice: followsCarPlayVoice)
-                }
-                if action == .followLatest { scheduleFollowBottom(materialize: true) }
-            }
             .onChange(of: focusRequest, initial: true) { _, request in
                 handleFocusRequest(request)
             }
@@ -240,12 +245,12 @@ struct JarvisChatFollowLatest: ViewModifier {
                 guard let anchor else { return }
                 work.cancel()
                 update { $0.olderMessagesPrepended() }
-                scrollToPrependAnchor(anchor.messageID)
+                scrollToRow(anchor.messageID)
                 work.prepend = Task { @MainActor in
                     await Task.yield()
                     let state = follow.state
                     guard !Task.isCancelled, state.isEnabled, state.isSceneActive, !state.shouldFollow else { return }
-                    scrollToPrependAnchor(anchor.messageID)
+                    scrollToRow(anchor.messageID)
                 }
             }
             .onDisappear {
@@ -282,6 +287,7 @@ struct JarvisChatFollowLatest: ViewModifier {
         if request != nil && isEnabled && !followsCarPlayVoice {
             work.alignment?.cancel()
             work.prepend?.cancel()
+            work.restore?.cancel()
         }
         let target = request.map { ChatFollowState.FocusTarget(revision: $0.revision, messageID: $0.messageID) }
         let action = update {
@@ -323,7 +329,45 @@ struct JarvisChatFollowLatest: ViewModifier {
         }
     }
 
-    private func scrollToPrependAnchor(_ messageID: String) {
+    /// Nothing is recorded while returning, or the rows laid out on the way would replace the place being restored.
+    private func recordReadingPlace() {
+        guard hasAppeared, !isReturning, isEnabled else { return }
+        if follow.state.isFollowing {
+            onReadingPlaceChange(nil)
+        } else if let place = rows.readingPlace {
+            onReadingPlaceChange(place)
+        }
+    }
+
+    private func returnToReadingPlace() {
+        guard !hasAppeared else { return }
+        hasAppeared = true
+        guard let place = returnsTo, isEnabled, focusRequest == nil, !followsCarPlayVoice else { return }
+        isReturning = true
+        update { $0.readingPlaceRestored() }
+        work.restore = Task { @MainActor in
+            // Always shown again, also when something else cancels the return.
+            defer { isReturning = false }
+            // Two passes so LazyVStack measures the rows around the target, then close the remaining distance.
+            for _ in 0..<2 {
+                await Task.yield()
+                guard !Task.isCancelled else { return }
+                scrollToRow(place.messageID)
+            }
+            for _ in 0..<3 {
+                try? await Task.sleep(for: .milliseconds(16))
+                guard !Task.isCancelled, let top = rows.top(of: place.messageID),
+                      let viewport = follow.latestViewport else { return }
+                let distance = place.correction(currentTop: top)
+                if abs(distance) <= ChatFollowState.followAlignmentTolerance { return }
+                var transaction = Transaction(animation: nil)
+                transaction.disablesAnimations = true
+                withTransaction(transaction) { position.scrollTo(y: CGFloat(viewport.offset + distance)) }
+            }
+        }
+    }
+
+    private func scrollToRow(_ messageID: String) {
         var transaction = Transaction(animation: nil)
         transaction.disablesAnimations = true
         withTransaction(transaction) {

@@ -340,6 +340,14 @@ final class VoiceCaptionTests: XCTestCase {
         ])
     }
 
+    func testLiveCaptionsKeepWhatWasShownAndStartNewEntriesOnAReturnedSession() {
+        var live = LiveCaptions()
+        live.receive(said(.dan, "Book a table", 40_000, 41_000, id: "1"))
+        live.startSession()
+        XCTAssertTrue(live.receive(said(.dan, " for two", 200, 600, id: "1")), "a new session counts events again")
+        XCTAssertEqual(lines(live), ["Dan: Book a table", "Dan: for two"])
+    }
+
     func testLiveCaptionsShowATypedTurnOnceAndItsSpokenReplyAfterIt() {
         var live = LiveCaptions()
         live.receive(said(.jarvis, "Morning.", 0, 500))

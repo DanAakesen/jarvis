@@ -15,7 +15,6 @@ private enum JarvisSearchMetrics {
     static let debounce: Duration = .milliseconds(300)
     static let titleSize: CGFloat = 14.5
     static let detailSize: CGFloat = 12
-    static let noteSize: CGFloat = 12.5
     static let bodySize: CGFloat = 14
     static let headerClearance: CGFloat = 8
     static let recentsKey = "jarvis.search.recents"
@@ -172,17 +171,14 @@ struct JarvisSearchResultsOverlay: View {
                     .onTapGesture { shell.dismissSearch() }
                     .accessibilityHidden(true)
                 VStack(spacing: theme.spacing.small) {
-                    Group {
-                        // Each part is its own type (#2454): as one type the overlay came close to the size that
-                        // overflowed the phone's main-thread stack on other pages.
-                        if let opened {
-                            openedResult(opened).jarvisTypeBoundary()
-                        } else {
-                            ViewThatFits(in: .vertical) {
-                                results.jarvisTypeBoundary()
-                                ScrollView { results.jarvisTypeBoundary() }.scrollIndicators(.hidden)
-                            }
-                        }
+                    // Each part is its own type (#2454): as one type the overlay came close to the size that
+                    // overflowed the phone's main-thread stack on other pages.
+                    let panel: AnyView = opened.map { openedResult($0).jarvisTypeBoundary() }
+                        ?? results.jarvisTypeBoundary()
+                    // With large text, the keyboard or a call the space can run short: then the panel scrolls.
+                    ViewThatFits(in: .vertical) {
+                        panel
+                        ScrollView { panel }.scrollIndicators(.hidden)
                     }
                     .frame(maxWidth: .infinity, alignment: .bottom)
                     .background {
@@ -195,23 +191,30 @@ struct JarvisSearchResultsOverlay: View {
                     }
                     .opacity(shouldShowPanel ? 1 : 0)
                     .accessibilityIdentifier("search.results")
-                    if opened == nil { kindBar.jarvisTypeBoundary() }
-                    JarvisSearchBar(text: $shell.query) { shell.dismissSearch() }
-                        .gesture(DragGesture(minimumDistance: 12).onEnded { value in
-                            if value.translation.height > 40 { shell.dismissSearch() }
-                        })
+                    // The minimised call stands between the results and the field (#2994).
+                    if shell.callDockHeight > 0 {
+                        Color.clear.frame(height: shell.callDockHeight).allowsHitTesting(false)
+                    }
+                    VStack(spacing: theme.spacing.small) {
+                        if opened == nil { kindBar.jarvisTypeBoundary() }
+                        JarvisSearchBar(text: $shell.query) { shell.dismissSearch() }
+                            .gesture(DragGesture(minimumDistance: 12).onEnded { value in
+                                if value.translation.height > 40 { shell.dismissSearch() }
+                            })
+                    }
+                    .jarvisScreenPanel()
                 }
                 .padding(.horizontal, theme.spacing.medium)
                 .padding(.top, proxy.safeAreaInsets.top + JarvisSearchMetrics.headerClearance)
                 .padding(.bottom, bottomInset + theme.spacing.small)
             }
         }
-        .accessibilityAddTraits(.isModal)
         .accessibilityAction(.escape) { shell.dismissSearch() }
         .onChange(of: shell.query, initial: true) { _, value in
             opened = nil
             model.update(query: value)
         }
+        .onDisappear { model.update(query: "") }
     }
 
     private var shouldShowPanel: Bool { opened != nil || !query.isEmpty || !model.recents.isEmpty }

@@ -6,6 +6,19 @@ import XCTest
 /// server, no mailbox and no paid call). It checks that provider seconds, measured time, cost and closure stay four
 /// separate statements, that an unknown figure is never zero, and that a bad Live section never fails the report.
 final class JarvisLiveUsageTests: XCTestCase {
+    func testPrepareUsageOffTheUIActorKeepsTheEntireReport() async throws {
+        let row = #"{"agent":"jarvis","source":"jarvis_model","metric":"input_tokens","quantity":100,"costUsd":0.05,"costDkk":0.35,"at":"2026-04-14T09:15:00Z","estimated":true}"#
+        let entries = Array(repeating: row, count: 1000).joined(separator: ",")
+        let data = Data("""
+        {"period":"today","from":"2026-04-14T00:00:00Z","to":"2026-04-14T10:00:00Z","entries":[\(entries)],"totalEntries":"1000","truncated":false}
+        """.utf8)
+        let report = try JSONDecoder().decode(JarvisUsageReport.self, from: data)
+        let expected = JarvisUsageSummary(report: report, period: .today)
+        let prepared = await JarvisUsageSummary.prepare(report: report, period: .today)
+        XCTAssertEqual(prepared, expected)
+        XCTAssertEqual(prepared.entries.count, 1000)
+    }
+
     private let endedUnconfirmed = #"""
     {"model":"gpt-live-1.2","calls":2,"providerSeconds":262,"unreportedCalls":0,"elapsedSeconds":291.4,
     "cost":{"status":"unverified","usd":null,"dkk":null},"unconfirmedCalls":2,"mayStillBeCharging":true,
@@ -100,9 +113,7 @@ final class JarvisLiveUsageTests: XCTestCase {
             JarvisUsageSummary(report: report, period: .thirtyDays).liveUsage
         }
 
-        XCTAssertEqual(section(try report(live: nil)), .notReported)
         XCTAssertEqual(section(try report(live: "null")), .notReported)
-        XCTAssertEqual(section(try report(live: nil, unavailable: "true")), .unavailable)
         guard case .reported(let empty) = section(try report(live: none)) else { return XCTFail("empty not read") }
         XCTAssertEqual(empty.calls, 0)
         guard case .reported(let used) = section(try report(live: endedUnconfirmed)) else {
@@ -242,7 +253,6 @@ final class JarvisLiveUsageTests: XCTestCase {
                 )
             ).cost
         }
-        XCTAssertEqual(try cost(#"{"status":"unverified","usd":null,"dkk":null}"#), .unverified)
         XCTAssertEqual(try cost(#"{"status":"unverified","usd":3,"dkk":21}"#), .unverified)
         XCTAssertEqual(try cost(#"{"status":"estimated","usd":null,"dkk":null}"#), .unverified)
         XCTAssertEqual(

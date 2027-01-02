@@ -1204,3 +1204,7 @@ Decided by Dan for all platforms (#2343, and the iPhone side of #2335), first bu
 - **A minimised voice call replaces the composer** on Home and in Chat (#2335). The bar shows the state, the timer, the caption line, Mute and End; the composer is hidden for the call and comes back when it ends. No typing during a call and no keyboard button on the bar (Dan, 10 Dec). This replaces "a bar above the composer" and "the composer still works while voice is on" in `ScreenPhoneChatExtras`.
 
 Changed in this skill: `Composer` (a working preview of the lights), `bundle.css` (the lights, the ring, the live icons, the voice bar in the composer's place), the composer markup in every card that shows it, the state line of the voice cards, both motion files, and the cards' READMEs. Pictures not redrawn are marked in `index.md`.
+
+## Apple Watch: session first (#2949, 2026-12-29)
+
+Dan: "It start directly in the session... scrolling a bit reveals the session messages. So simply and easy with a keyboard left and mic right. I like that. But also som how want to be able access more of Jarvis." and "Taking the orb should start the liv voice mode." `ScreenWatchApp` is now the session, live voice and the Today and Health pages; `ScreenWatchFaces` is the Modular Ultra face, the Smart Stack and the iPhone briefing widget. Home, Start a chat, Factory, food and the pages list are gone from the Watch.

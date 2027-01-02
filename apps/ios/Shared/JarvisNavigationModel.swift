@@ -23,6 +23,7 @@ final class JarvisNavigationModel: ObservableObject {
     var isSidebarOpen: Bool { state.isSidebarOpen }
     var currentDestination: JarvisDestination { state.currentDestination }
     var requestedFactoryTaskID: String? { state.requestedFactoryTaskID }
+    var requestedFactoryFocus: FactoryWorkFocus? { state.requestedFactoryFocus }
 
     /// What the page offset and the drawer render from: the live swipe if there is one, else the committed state.
     var revealProgress: Double { dragProgress ?? (state.isSidebarOpen ? 1 : 0) }
@@ -85,6 +86,14 @@ final class JarvisNavigationModel: ObservableObject {
 
     func consumeFactoryTaskRequest(_ id: String) {
         write { $0.consumeFactoryTaskRequest(id) }
+    }
+
+    func requestFactoryFocus(_ focus: FactoryWorkFocus) {
+        write { $0.requestFactoryFocus(focus) }
+    }
+
+    func consumeFactoryFocus(_ focus: FactoryWorkFocus) {
+        write { $0.consumeFactoryFocus(focus) }
     }
 
     func reset() {

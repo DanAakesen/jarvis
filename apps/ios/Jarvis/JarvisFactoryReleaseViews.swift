@@ -16,6 +16,8 @@ struct FactoryReleasesView: View {
     let searchText: String
     @Binding var tab: FactoryReleaseTab
     @Binding var expandedReleaseID: String?
+    var history = FactoryHistoryState.listed(behind: false)
+    var onRetryHistory: () -> Void = {}
     let onOpenTask: (String) -> Void
     @Environment(\.openURL) private var openURL
     @Environment(\.jarvisDesign) private var design
@@ -279,20 +281,36 @@ struct FactoryReleasesView: View {
 
     @ViewBuilder
     private var commitsList: some View {
-        if commits.isEmpty {
-            JarvisEmptyState(title: copy.text(query.isEmpty ? .noCommits : .noSearchResults))
-        } else {
-            JarvisGroupHeading(title: copy.text(.commits), count: commits.count)
-            JarvisPanel(isFlush: true) {
-                ForEach(Array(commits.enumerated()), id: \.element.id) { index, commit in
-                    if index > 0 { JarvisDivider() }
-                    commitLine(commit)
-                        .padding(.horizontal, theme.spacing.medium)
-                        .padding(.vertical, JarvisFactoryLayout.rowVertical)
-                }
+        switch history {
+        case .loading:
+            JarvisLoadingPlaceholder(shape: .rows(3), label: copy.text(.commits))
+                .accessibilityIdentifier("factory.history.loading")
+        case .unavailable:
+            JarvisFailureNotice(
+                title: "History did not load", message: "Releases are shown; their commits are not.",
+                actionTitle: copy.text(.retry), action: onRetryHistory)
+        case .listed(let behind):
+            if behind {
+                FactoryQuietLine(text: "Newer commits did not load.")
+                JarvisLabelledButton(
+                    title: copy.text(.retry), identifier: "factory.history.retry", isCompact: true,
+                    action: onRetryHistory)
             }
-            if releaseView.graph?.truncated == true {
-                FactoryQuietLine(text: copy.text(.historyTruncated))
+            if commits.isEmpty {
+                JarvisEmptyState(title: copy.text(query.isEmpty ? .noCommits : .noSearchResults))
+            } else {
+                JarvisGroupHeading(title: copy.text(.commits), count: commits.count)
+                JarvisPanel(isFlush: true) {
+                    ForEach(Array(commits.enumerated()), id: \.element.id) { index, commit in
+                        if index > 0 { JarvisDivider() }
+                        commitLine(commit)
+                            .padding(.horizontal, theme.spacing.medium)
+                            .padding(.vertical, JarvisFactoryLayout.rowVertical)
+                    }
+                }
+                if releaseView.graph?.truncated == true {
+                    FactoryQuietLine(text: copy.text(.historyTruncated))
+                }
             }
         }
     }

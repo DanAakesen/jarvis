@@ -52,9 +52,12 @@ public struct ChatMessage: Codable, Equatable, Sendable {
     public let replyToTurnId: String?
     /// The running turn's first message, on the message a Steer stored.
     public let sourceTurnId: String?
+    /// The stream sent this saved reply without its blocks and native results; History has them under the same id.
+    public let detailOmitted: Bool
 
     private enum CodingKeys: String, CodingKey {
         case id, sessionId, role, text, model, at, blocks, nativeResults, submissionId, sourceTurnId, replyToTurnId
+        case detailOmitted
     }
 
     public init(from decoder: Decoder) throws {
@@ -68,6 +71,7 @@ public struct ChatMessage: Codable, Equatable, Sendable {
         submissionId = try? container.decodeIfPresent(ChatSubmissionID.self, forKey: .submissionId)
         sourceTurnId = try? container.decodeIfPresent(String.self, forKey: .sourceTurnId)
         replyToTurnId = try? container.decodeIfPresent(String.self, forKey: .replyToTurnId)
+        detailOmitted = (try? container.decodeIfPresent(Bool.self, forKey: .detailOmitted)) ?? false
         blocks = ChatBlock.decodeLossy(from: container, forKey: .blocks)
         nativeResults = ChatNativeResult.decodeLossy(
             from: container, forKey: .nativeResults, role: role, blocks: blocks
@@ -292,10 +296,12 @@ public struct ChatHistoryMessage: Codable, Equatable, Sendable {
     public let submissionKind: ChatStoredSubmissionKind?
     public let sourceTurnId: String?
     public let submissionDispatch: ChatStoredSubmissionDispatch?
+    /// A stored transcript of something Jarvis said in a Live call. Presentation only: it proves nothing was heard.
+    public let liveSpeech: Bool
 
     private enum CodingKeys: String, CodingKey {
         case id, sessionId, channel, language, role, text, model, replyToTurnId, interrupted, voiceMinutes, at, toolCalls, attachments, blocks, nativeResults
-        case submissionId, submissionKind, sourceTurnId, submissionDispatch
+        case submissionId, submissionKind, sourceTurnId, submissionDispatch, liveSpeech
     }
 
     public init(from decoder: Decoder) throws {
@@ -323,6 +329,7 @@ public struct ChatHistoryMessage: Codable, Equatable, Sendable {
         sourceTurnId = try? container.decodeIfPresent(String.self, forKey: .sourceTurnId)
         submissionDispatch = (try? container.decodeIfPresent(String.self, forKey: .submissionDispatch))
             .flatMap(ChatStoredSubmissionDispatch.init(rawValue:))
+        liveSpeech = (try? container.decodeIfPresent(Bool.self, forKey: .liveSpeech)) ?? false
     }
 }
 
@@ -465,6 +472,17 @@ public struct DraftAlreadySent: Equatable, Sendable {
     }
 }
 
+/// Why a turn carrying a Home message was refused: `stale_briefing` (409), `briefing_unavailable` (503), or a server
+/// that does not take the reference from this device yet (`invalid_briefing_request`, 400).
+public enum ChatHomeFollowUpRefusal: String, Equatable, Sendable {
+    case stale = "stale_briefing"
+    case unavailable = "briefing_unavailable"
+    case unsupported = "invalid_briefing_request"
+
+    /// Sending the same reference again cannot succeed. An unreadable moment passes, so Retry keeps it.
+    public var blocksResend: Bool { self != .unavailable }
+}
+
 public enum JarvisChatClientError: Error, Equatable, Sendable {
     case draftAlreadySent(DraftAlreadySent)
     /// A Steer the server refused because the reply is still unwinding an acknowledged stop (HTTP 409, code
@@ -475,6 +493,9 @@ public enum JarvisChatClientError: Error, Equatable, Sendable {
     /// The server holds this press's id for different words or files (HTTP 409, code `submission_conflict`). It says
     /// nothing about what was stored, so the request stays with its owner.
     case submissionConflict(ChatSubmissionID)
+    /// The server would not bind the selected email to this turn (HTTP 409, code `mail_selection_unavailable`).
+    /// Nothing was stored; the words and their selection stay with the owner.
+    case mailSelectionUnavailable
     case invalidTextLength
     case tooManyAttachments
     case invalidAttachmentIDs
@@ -486,10 +507,21 @@ public enum JarvisChatClientError: Error, Equatable, Sendable {
     case reattachTimedOut
     case streamEnded
     case serverEvent(code: String?, message: String?)
+    /// A turn that continued a Home message was refused before it started, so nothing was stored or sent.
+    case homeFollowUpRefused(ChatHomeFollowUpRefusal)
 
     public var serverFailure: ChatTurnFailure? {
         guard case let .serverEvent(code, message) = self else { return nil }
         return ChatTurnFailure(code: code, message: message?.isEmpty == false ? message : nil)
+    }
+
+    /// A refused Home message, from the answer before the turn or an `error` event in its stream.
+    public var homeFollowUpRefusal: ChatHomeFollowUpRefusal? {
+        switch self {
+        case .homeFollowUpRefused(let refusal): refusal
+        case .serverEvent(let code, _): code.flatMap(ChatHomeFollowUpRefusal.init(rawValue:))
+        default: nil
+        }
     }
 
     public var draftRefusal: DraftAlreadySent? {

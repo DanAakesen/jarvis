@@ -17,13 +17,17 @@ public struct JarvisHomeBriefingWidgetData: Codable, Equatable, Sendable {
         public let headline: String
         public let highlights: [String]
         public let expiresAt: Date
+        /// True once Dan has marked this revision seen: no surface draws it, and a page already opened on it still can.
+        public let seen: Bool?
 
-        public init(id: String, revision: String, headline: String, highlights: [String], expiresAt: Date) {
+        public init(id: String, revision: String, headline: String, highlights: [String], expiresAt: Date,
+                    seen: Bool? = nil) {
             self.id = id
             self.revision = revision
             self.headline = headline
             self.highlights = highlights
             self.expiresAt = expiresAt
+            self.seen = seen
         }
 
         public var ref: JarvisHomeBriefingRef { JarvisHomeBriefingRef(id: id, revision: revision) }
@@ -36,22 +40,36 @@ public struct JarvisHomeBriefingWidgetData: Codable, Equatable, Sendable {
     /// The server's own time for the briefing, kept so an older answer never replaces a newer one.
     public var serverGeneratedAt: Date?
     public var entries: [Entry]
+    /// Names the sign-in this copy was read for; a seen receipt carries it back. Absent in older copies.
+    public var account: String?
 
-    public init(generatedAt: Date, state: State, serverGeneratedAt: Date? = nil, entries: [Entry] = []) {
+    public init(generatedAt: Date, state: State, serverGeneratedAt: Date? = nil, entries: [Entry] = [],
+                account: String? = nil) {
         self.generatedAt = generatedAt
         self.state = state
         self.serverGeneratedAt = serverGeneratedAt
         self.entries = entries
+        self.account = account
     }
 
     public var isEmpty: Bool { entries.isEmpty }
 
-    /// The messages still true at `date`, in server order.
+    /// The messages still true at `date` that Dan has not marked seen, in server order: what a widget or the Watch draws.
     public func live(at date: Date) -> [Entry] {
+        unexpired(at: date).filter { $0.seen != true }
+    }
+
+    /// Every message still true at `date`, seen ones too.
+    public func unexpired(at date: Date) -> [Entry] {
         entries.filter { $0.expiresAt > date }
     }
 
-    /// The data as the widget draws it at `date`: expired messages are gone and the next one is first.
+    /// Messages are still true and Dan has seen them all.
+    public func isCaughtUp(at date: Date) -> Bool {
+        !unexpired(at: date).isEmpty && live(at: date).isEmpty
+    }
+
+    /// The data as the widget draws it at `date`: expired and seen messages are gone and the next one is first.
     public func relative(to date: Date) -> JarvisHomeBriefingWidgetData {
         var copy = self
         copy.entries = live(at: date)
@@ -62,9 +80,10 @@ public struct JarvisHomeBriefingWidgetData: Codable, Equatable, Sendable {
         date.timeIntervalSince(generatedAt) >= JarvisWidgetPolicy.staleAfter(.briefing)
     }
 
-    /// The view state for one moment. `.empty` ("No briefing") is only a confirmed empty: the server answered empty on a
-    /// read that succeeded and is not overdue. A failed, unconfirmed, overdue or locally expired snapshot is stale
-    /// content with nothing to draw, which the widget shows as "Open Jarvis": the briefing may have changed.
+    /// The view state for one moment. `.empty` ("No briefing") is only a confirmed empty: the server answered empty, or
+    /// Dan has seen every message, on a read that succeeded and is not overdue. A failed, unconfirmed, overdue or locally
+    /// expired snapshot is stale content with nothing to draw, which the widget shows as "Open Jarvis": the briefing may
+    /// have changed.
     public static func resolve(
         _ section: JarvisWidgetSnapshot.Section<JarvisHomeBriefingWidgetData>,
         now: Date
@@ -79,7 +98,7 @@ public struct JarvisHomeBriefingWidgetData: Codable, Equatable, Sendable {
         let current = value.relative(to: now)
         let behind = section.status == .error || section.status == .offline
         let overdue = value.isStale(at: now)
-        let confirmedEmpty = section.status == .ok && value.state == .empty && !overdue
+        let confirmedEmpty = section.status == .ok && (value.state == .empty || value.isCaughtUp(at: now)) && !overdue
         if current.entries.isEmpty && confirmedEmpty { return .empty }
         let unconfirmed = current.entries.isEmpty && value.state != .empty
         return .content(current, isStale: behind || overdue || unconfirmed)

@@ -145,6 +145,10 @@ final class SampleHandler: RPBroadcastSampleHandler {
             return
         }
         try? marker.write(to: url(VoiceScreenShareContract.activeFileName, in: containerURL), options: .atomic)
+        // A broadcast can start in Control Center while Messages or Contacts is already on screen.
+        // Keep its ownership and heartbeat intact, but publish no private frames, even before the app polls.
+        let review = ScreenShareHandoff.PrivateReview(container: containerURL)
+        guard !review.active else { return }
         let image = CIImage(cvPixelBuffer: pixelBuffer)
         let scale = min(
             1,
@@ -160,7 +164,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
                     VoiceScreenShareContract.jpegQuality
             ]
         ),
-              jpeg.count <= VoiceScreenShareContract.maximumFrameBytes else {
+              jpeg.count <= VoiceScreenShareContract.maximumFrameBytes, !review.active else {
             return
         }
         try? jpeg.write(

@@ -12,6 +12,7 @@ public enum ConfirmationActionKind: String, Codable, Sendable {
     case createRepository = "create_repository"
     case computerUse = "computer_use"
     case spendMoney = "spend_money"
+    case modelDeployment = "model_deployment"
     case other
 }
 
@@ -20,11 +21,14 @@ public struct PendingConfirmation: Codable, Equatable, Sendable {
     public let actionKind: ConfirmationActionKind
     public let summary: String
     public let expiresAt: String
+    public private(set) var canChange: Bool? = nil
 }
 
 public struct PendingConfirmations: Codable, Equatable, Sendable {
     public let confirmations: [PendingConfirmation]
     public let updatedAt: String
+    public private(set) var questions: [JarvisNotificationQuestion]? = nil
+    public private(set) var notificationActions: Bool? = nil
 }
 
 public enum JarvisApprovalsClientError: Error, Equatable, Sendable {
@@ -35,7 +39,7 @@ public enum JarvisApprovalsClientError: Error, Equatable, Sendable {
 
 /// The confirmation subset of the existing Now routes, not a general Now-feed client.
 public final class JarvisApprovalsClient: Sendable {
-    private let client: JarvisClient
+    let client: JarvisClient
 
     public init(client: JarvisClient) { self.client = client }
 
@@ -83,10 +87,41 @@ public final class JarvisApprovalsClient: Sendable {
         }
     }
 
+    public func answerReminder(_ action: JarvisReminderAction,
+                               beforeSend: (@Sendable () async throws -> Void)? = nil) async throws -> JarvisReminderOutcome {
+        let response = try await client.performAuthenticatedRequest(
+            method: .post,
+            path: ["now", "reminders", action.id],
+            body: try JSONEncoder().encode(["decision": action.decision.rawValue]),
+            idempotent: false,
+            additionalSuccessStatuses: [404, 409, 502, 503, 504], beforeSend: beforeSend
+        )
+        return try JarvisReminderOutcome(response: response, decision: action.decision)
+    }
+
+    /// A failed first Now read leaves support unknown. Register the actual choices anyway. Only an old server's
+    /// explicit refusal with every kind enabled can safely use the original registration without a mask.
+    public func registerNotificationChoices(_ token: String, showActions: Bool, timeZone: String,
+                                            enabled: Set<JarvisPushKind>, supported: Bool?) async throws -> Bool {
+        if supported != false {
+            do {
+                try await registerDeviceToken(token, showActions: showActions, timeZone: timeZone,
+                                              reminderActions: true, notificationKinds: enabled)
+                return true
+            } catch JarvisClientError.httpStatus(400) where supported == nil && enabled == Set(JarvisPushKind.allCases) {
+                try Task.checkCancellation()
+            }
+        }
+        try await registerDeviceToken(token, showActions: showActions, timeZone: timeZone, reminderActions: true)
+        return false
+    }
+
     public func registerDeviceToken(
         _ token: String,
         showActions: Bool,
-        timeZone: String
+        timeZone: String,
+        reminderActions: Bool = false,
+        notificationKinds: Set<JarvisPushKind>? = nil
     ) async throws {
         guard Self.validDeviceToken(token) else { throw JarvisApprovalsClientError.invalidResponse }
         let response = try await client.performAuthenticatedRequest(
@@ -95,7 +130,9 @@ public final class JarvisApprovalsClient: Sendable {
             body: try JSONEncoder().encode(DeviceTokenRegistration(
                 deviceToken: token.lowercased(),
                 showActions: showActions,
-                timeZone: timeZone
+                timeZone: timeZone,
+                reminderActions: reminderActions ? true : nil,
+                notificationKinds: notificationKinds.map { enabled in JarvisPushKind.allCases.filter { enabled.contains($0) } }
             )),
             idempotent: true
         )
@@ -113,8 +150,8 @@ public final class JarvisApprovalsClient: Sendable {
         guard response.statusCode == 204 else { throw JarvisApprovalsClientError.invalidResponse }
     }
 
-    private static func validID(_ value: String) -> Bool {
-        value.range(of: #"^[A-Za-z0-9_-]{43}$"#, options: .regularExpression) != nil
+    static func validID(_ value: String) -> Bool {
+        value.utf8.count == 43 && value.range(of: #"^[A-Za-z0-9_-]{43}$"#, options: .regularExpression) != nil
     }
 
     private static func validTime(_ value: String) -> Bool {
@@ -137,6 +174,8 @@ private struct DeviceTokenRegistration: Encodable {
     let deviceToken: String
     let showActions: Bool
     let timeZone: String
+    let reminderActions: Bool?
+    let notificationKinds: [JarvisPushKind]?
 }
 
 private struct DeviceTokenRemoval: Encodable {

@@ -1,20 +1,15 @@
 # Apple Watch: the app
 
-Jarvis on the wrist. Every function the Watch app has today is kept; the order is changed so that the next thing and Talk come first.
+Approved design (#2949) from Dan's words: "It start directly in the session... scrolling a bit reveals the session messages. So simply and easy with a keyboard left and mic right. I like that. But also som how want to be able access more of Jarvis." And: "Taking the orb should start the liv voice mode."
 
-- **Home.** Asked for by Dan, 2026-12-09: "I need home screen where i can scrol throught the important stuff. And a top level button or toggle for starting a chat. For home i need som up next or today … for what i need to know now. then scroll to see, training data, pinned notes upcoming tasks etc." So Home is one scroll. First on screen: **Now** (the next event, how long until it, and what is late or waiting for an answer). Then the rest of today, tasks (ticked in place), training this week with steps and sleep, pinned notes, what Software Factory needs, and the pages.
-- **The chat button.** Top left on Home, always there while Home scrolls. It opens "Start a chat": Talk (a voice session), Dictate (say one thing and Jarvis files it or does it), Write, and the last chat to continue.
-- **Voice.** The orb, the state, Mute and End. (Drawn here as a still of the orb; on the Watch it is the live filament orb in its small form.) While Jarvis speaks the orb shrinks and the words take the screen. The Watch sends the sound through the iPhone, as today.
-- **Chat.** The same conversation as the phone. Dictate (the main button), Talk, or write.
-- **Pages.** There is no separate menu: the pages (Agenda, Tasks, Notes, Health, Factory, Chat) are the last part of Home. Health holds Training, Log lift, Lifts, Nutrition, Body fat and the summary.
-- **Notes.** Pinned notes are on Home. A note opens to read; Add puts a line in by voice; the pin button unpins it.
-- **Training.** The week against target, today's session, and the last sessions with time, pulse and energy.
-- **Tasks.** Today and Upcoming. The circle finishes a task. Tapping the row opens it in the list: due, priority (Low, Medium, High), list (Personal, Work), delete. No separate edit screen.
-- **Agenda.** Today; the crown turns to the next days.
-- **Log lift.** Pick the lift, turn the crown for the weight, set the reps, save. It shows the standing record. Only records are logged.
-- **Software Factory.** What waits for an answer first, with Approve and No, then what is running with its stage rail. New task (Codex or Copilot) stays, under the list.
-- The screen is always black with the accent of the chosen theme.
+- **Session (root).** A big live filament orb; tap it to start live voice. Menu button top left (neutral toolbar glass with a white grid, never an accent fill), keyboard bottom left (write), mic bottom right (dictate into a draft; nothing sends by itself). No Talk button; the system time sits top right. Turning The crown reveals the conversation: the Home briefing as one card swiped sideways, then the latest messages, with a small Jarvis mark bottom centre that also starts voice. Scrolled text moves up behind Menu and the time to the top of the screen, fading only at that edge; nothing covers it below them. The card and the message page have an eye; only pressing it marks that message seen.
+- **Draft.** A solid button beside Send (opaque row surface, never see-through), one to three lines; the whole box opens the draft's editor, where the field holds the words, with mic, Done and Delete. Done saves without sending; Delete drops only the unsent draft and brings back keyboard, mark and mic; the X or swiping away keeps the original. Only Send sends. The draft cannot be edited while a message is in flight.
+- **Bottom row.** Anchored to the screen's bottom edge, not the safe area: keyboard and mic 40 pt, 13 pt from the sides and 11 pt up; the 46 pt mark centred, 8 pt up. A draft or dictation sits in the same place. When scrolled, text fades out through the bottom edge with no band, and the newest message ends just above the row.
+- **Menu.** Three rows with one live line each: Today, Health, Notes. Notes is a closed book, as on iPhone and Windows, never a page that reads like Calendar. Back returns to the session.
+- **Today.** Next event (opens the read-only agenda), today's and late tasks with a circle to complete, Add task by voice or text, and Upcoming for later and undated tasks.
+- **Health.** Weight, body fat and lean mass with 30-day lines; steps against today's goal, gym and run; Log lift; Log muscles.
+- **Notes.** Read only.
+- **Live voice.** Listening and Thinking (also Connecting and Reconnecting): orb, Dan's words live underneath, red End bottom left, mute bottom right, state word between. Speaking: small orb, Jarvis's words with the crown, smaller buttons. Muted: mute filled with the accent. Wrist down: dimmed still orb, words hidden. iPhone lost: broken orb, "iPhone out of reach", Try again, X back. No menu while live.
+- **Double tap** starts voice from the session and ends it in voice. It never sends.
 
-Decided by Dan, 2026-12-09: Approve on the Watch is kept. Guesses, not from Dan: the order of the sections on Home; the button in the top left corner as the place for chat; what Now says; removing the menu; adding to a note by voice; opening a task inside the list; the crown for the weight.
-
-All content is made up.
+All content in the preview is made up.

@@ -1,5 +1,19 @@
 import Foundation
 
+/// Set only when a summary covers some of the listed projects, so a part is never read as all of them.
+public struct JarvisProjectScope: Codable, Equatable, Sendable {
+    public let covered: Int
+    public let total: Int
+
+    public init(covered: Int, total: Int) {
+        self.covered = covered
+        self.total = total
+    }
+
+    /// "3 of 5 projects".
+    public var text: String { "\(covered) of \(total) projects" }
+}
+
 /// What the Delivery widgets show (#2688): the four counts of the GitHub-backed delivery overview and the few items
 /// that most need a look, as display text only. The backend decides every tone, step and priority; the widget never
 /// combines sources itself.
@@ -19,12 +33,18 @@ public struct JarvisDeliveryWidgetData: Codable, Equatable, Sendable {
         /// "Checks": the step the work is at.
         public var stepName: String?
 
+        /// The project the issue belongs to. Absent in snapshots written before it was stored.
+        public var projectId: String?
+
         public init(
             id: Int, title: String, tone: FactoryOverviewTone, line: String, area: String? = nil,
-            priority: FactoryOverviewPriority? = nil, stepsDone: Int = 0, stepCount: Int = 0, stepName: String? = nil
+            priority: FactoryOverviewPriority? = nil, stepsDone: Int = 0, stepCount: Int = 0, stepName: String? = nil,
+            projectId: String? = nil
         ) {
             self.id = id
-            self.title = String(title.prefix(Self.maxTitle))
+            self.title = title.count > Self.maxTitle
+                ? title.prefix(Self.maxTitle - 1).trimmingCharacters(in: .whitespaces) + "\u{2026}" : title
+            self.projectId = projectId
             self.tone = tone
             self.line = String(line.prefix(Self.maxLine))
             self.area = area
@@ -39,8 +59,18 @@ public struct JarvisDeliveryWidgetData: Codable, Equatable, Sendable {
         static let maxLine = 120
     }
 
+    public struct ProjectCounts: Codable, Equatable, Sendable {
+        public var id: String
+        public var decisions: Int
+        public var tests: Int
+    }
+
     public static let maxItems = 3
 
+    /// What each project holds for Dan, from its full counts. Absent in snapshots written before it was stored.
+    public var projects: [ProjectCounts]?
+    /// Present when more projects are listed than were read.
+    public var scope: JarvisProjectScope?
     /// When the backend built the overview, not when the phone asked: a backend that stopped rechecking shows as stale.
     public var generatedAt: Date
     /// The backend could not recheck GitHub on its last attempt.
@@ -62,8 +92,11 @@ public struct JarvisDeliveryWidgetData: Codable, Equatable, Sendable {
 
     public init(
         generatedAt: Date, isStale: Bool = false, needsDan: Int, working: Int, queued: Int, done: Int, items: [Item],
-        tests: Int = 0, testIssues: [String]? = nil, failingTests: [String]? = nil, heldIssues: [String]? = nil
+        tests: Int = 0, testIssues: [String]? = nil, failingTests: [String]? = nil, heldIssues: [String]? = nil,
+        projects: [ProjectCounts]? = nil, scope: JarvisProjectScope? = nil
     ) {
+        self.projects = projects
+        self.scope = scope
         self.generatedAt = generatedAt
         self.isStale = isStale
         self.needsDan = max(needsDan, 0)
@@ -94,8 +127,9 @@ public struct JarvisDeliveryWidgetData: Codable, Equatable, Sendable {
 
 public extension JarvisWidgetBuilder {
     /// Merges the overviews of up to a few projects into the widget's counts and its top items. The generation time is
-    /// the oldest of them, so one project that stopped rechecking cannot hide behind a fresh one.
-    static func delivery(now: Date, overviews: [FactoryOverview]) -> JarvisDeliveryWidgetData {
+    /// the oldest of them, so one project that stopped rechecking cannot hide behind a fresh one. `listed` is how many
+    /// projects exist, when not all were read.
+    static func delivery(now: Date, overviews: [FactoryOverview], listed: Int? = nil) -> JarvisDeliveryWidgetData {
         func toneRank(_ tone: FactoryOverviewTone) -> Int { FactoryOverviewTone.allCases.firstIndex(of: tone) ?? 0 }
         // Same order as the backend: an item with no priority sits between normal and low.
         func priorityRank(_ priority: FactoryOverviewPriority?) -> Int {
@@ -106,15 +140,17 @@ public extension JarvisWidgetBuilder {
             case .low: 3
             }
         }
-        let ranked = overviews.flatMap(\.items).enumerated().sorted { lhs, rhs in
-            let left = (toneRank(lhs.element.tone), priorityRank(lhs.element.priority), lhs.offset)
-            let right = (toneRank(rhs.element.tone), priorityRank(rhs.element.priority), rhs.offset)
-            return left < right
-        }
-        let open = ranked.map(\.element).filter { $0.tone != .done }
-        let items = open.prefix(JarvisDeliveryWidgetData.maxItems).map { item in
+        let ranked = overviews.flatMap { overview in overview.items.map { (project: overview.project.id, item: $0) } }
+            .enumerated().sorted { lhs, rhs in
+                let left = (toneRank(lhs.element.item.tone), priorityRank(lhs.element.item.priority), lhs.offset)
+                let right = (toneRank(rhs.element.item.tone), priorityRank(rhs.element.item.priority), rhs.offset)
+                return left < right
+            }
+        let open = ranked.map(\.element).filter { $0.item.tone != .done }
+        let items = open.prefix(JarvisDeliveryWidgetData.maxItems).map { entry in
             // A test is not at a step Dan has to read past, so it carries none. Failed checks lead its line, so
             // truncation cannot hide them.
+            let item = entry.item
             let isTest = item.tone == .test
             let line = item.action ?? item.headline
             return JarvisDeliveryWidgetData.Item(
@@ -126,7 +162,8 @@ public extension JarvisWidgetBuilder {
                 priority: item.priority,
                 stepsDone: isTest ? 0 : item.completedSteps,
                 stepCount: isTest ? 0 : item.steps.count,
-                stepName: isTest ? nil : item.activeStep.map { FactoryOverviewCopy.step($0.id) }
+                stepName: isTest ? nil : item.activeStep.map { FactoryOverviewCopy.step($0.id) },
+                projectId: entry.project
             )
         }
         let generated = overviews.compactMap { FactoryOverviewTime.date($0.generatedAt) }.min() ?? now
@@ -148,19 +185,27 @@ public extension JarvisWidgetBuilder {
             failingTests: testKeys(where: \.hasFailedChecks),
             heldIssues: overviews.flatMap { overview in
                 overview.issuesNotOfferedForTest.map { "\(overview.project.id)#\($0)" }
-            }
+            },
+            projects: overviews.map {
+                .init(id: $0.project.id, decisions: $0.counts.needsDan, tests: $0.counts.tests ?? 0)
+            },
+            scope: listed.flatMap { $0 > overviews.count ? .init(covered: overviews.count, total: $0) : nil }
         )
     }
 }
 
 /// The ISO timestamps of the overview, with or without fractional seconds.
 public enum FactoryOverviewTime {
+    // Making a formatter costs far more than a parse, and a timeline parses one time per row.
+    nonisolated(unsafe) private static let plain = ISO8601DateFormatter()
+    nonisolated(unsafe) private static let fractional: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions.insert(.withFractionalSeconds)
+        return formatter
+    }()
+
     public static func date(_ value: String) -> Date? {
-        let plain = ISO8601DateFormatter()
-        if let date = plain.date(from: value) { return date }
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions.insert(.withFractionalSeconds)
-        return fractional.date(from: value)
+        plain.date(from: value) ?? fractional.date(from: value)
     }
 }
 
@@ -181,7 +226,19 @@ public extension JarvisWidgetPhrase {
         _ data: JarvisDeliveryWidgetData, isStale: Bool, now: Date, language: JarvisAppLanguage,
         calendar: Calendar = .current
     ) -> String? {
-        asOf(data.generatedAt, isStale: isStale || data.isStale, now: now, language: language, calendar: calendar)
+        asOf(
+            data.generatedAt, scope: data.scope, isStale: isStale || data.isStale, now: now, language: language,
+            calendar: calendar)
+    }
+
+    /// What follows a count: the scope of a limited read and the time of an old one, so neither reads as all clear.
+    static func asOf(
+        _ checkedAt: Date, scope: JarvisProjectScope?, isStale: Bool, now: Date, language: JarvisAppLanguage,
+        calendar: Calendar = .current
+    ) -> String? {
+        let age = asOf(checkedAt, isStale: isStale, now: now, language: language, calendar: calendar)
+        guard let scope else { return age }
+        return [scope.text, age].compactMap { $0 }.joined(separator: " \u{00b7} ")
     }
 
     /// "Checks 4/7 · High · Windows": where the work is, how urgent and in which area.
@@ -193,10 +250,10 @@ public extension JarvisWidgetPhrase {
         return parts.joined(separator: " \u{00b7} ")
     }
 
-    /// The backend's needs-Dan bucket reads as decisions, because "Needs you" is the total that includes tests.
+    /// The backend's needs-Dan bucket, with its tests counted apart, is "Needs you".
     static func label(_ tone: FactoryOverviewTone, language: JarvisAppLanguage) -> String {
         let copy: JarvisWidgetCopy = switch tone {
-        case .needsDan: .decisionsTitle
+        case .needsDan: .needsYou
         case .test: .awaitingTest
         case .working: .working
         case .queued: .queued

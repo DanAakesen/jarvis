@@ -2,19 +2,6 @@ import Foundation
 import JarvisCore
 import SwiftUI
 
-#Preview("Sundhed · Dansk") {
-    NavigationStack {
-        JarvisHealthArea(
-            client: JarvisHealthPreview.makeClient(),
-            language: .en,
-            observeRefreshEvents: false,
-            now: JarvisHealthPreview.now
-        )
-    }
-    .environmentObject(JarvisNavigationModel())
-    .environment(\.locale, JarvisAppLanguage.en.locale)
-}
-
 #Preview("Health · English") {
     NavigationStack {
         JarvisHealthArea(
@@ -325,13 +312,6 @@ enum JarvisHealthPreview {
                     "statusCode": 200,
                     "body": {
                       "source": "daily.health.metrics",
-                      "items": [{
-                        "metric_date": "2026-10-31",
-                        "metric_name": "body_mass",
-                        "avg_value": 72.4,
-                        "value": 72.4,
-                        "unit": "kg"
-                      }],
                       "status": "available",
                       "freshness": null,
                       "coverage": {"returned": 1, "hasMore": false, "next": null}
@@ -352,13 +332,6 @@ enum JarvisHealthPreview {
                     "statusCode": 200,
                     "body": {
                       "source": "daily.health.metrics",
-                      "items": [{
-                        "metric_date": "2026-10-31",
-                        "metric_name": "body_fat_percentage",
-                        "avg_value": 18.5,
-                        "value": 18.5,
-                        "unit": "%"
-                      }],
                       "status": "available",
                       "freshness": null,
                       "coverage": {"returned": 1, "hasMore": false, "next": null}
@@ -418,6 +391,7 @@ private actor JarvisHealthPreviewTokenStore: TokenStore {
     func read() async throws -> String? { "preview.session_token" }
     func write(_ token: String) async throws {}
     func delete() async throws {}
+    func delete(matching _: String) async throws -> Bool { true }
 }
 
 private struct JarvisHealthPreviewTokenProvider: AccessTokenProvider {

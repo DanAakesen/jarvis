@@ -39,17 +39,26 @@ final class JarvisAppDelegate: NSObject, UIApplicationDelegate {
         Task { await JarvisGroceryCoordinator.shared.didRegisterForRemoteNotifications(deviceToken: deviceToken) }
     }
 
-    /// The silent hint that the linked grocery list has queued changes; it carries no list data.
+    /// The silent hint that the linked grocery list has queued changes, and a Chat reply's alert, which also wakes the
+    /// app so its unread count is confirmed from History. Neither opens anything.
     func application(
         _ application: UIApplication,
         didReceiveRemoteNotification userInfo: [AnyHashable: Any],
         fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void
     ) {
-        guard userInfo["groceries"] as? Bool == true else {
+        if userInfo["groceries"] as? Bool == true {
+            Task { completionHandler(await JarvisGroceryCoordinator.shared.wake()) }
+            return
+        }
+        guard let reply = JarvisReplyNotificationTarget.alert(userInfo) else {
             completionHandler(.noData)
             return
         }
-        Task { completionHandler(await JarvisGroceryCoordinator.shared.wake()) }
+        Task {
+            let before = JarvisBadges.shared.figures.counts.chat
+            await JarvisBadges.shared.replyArrived(reply)
+            completionHandler(JarvisBadges.shared.figures.counts.chat == before ? .noData : .newData)
+        }
     }
 }
 
@@ -112,7 +121,18 @@ final class JarvisTaskActivityBackgroundRefresh {
                 requestTimeout: .seconds(5),
                 retryPolicy: RetryPolicy(maximumRetries: 0)
             )
-            try await JarvisFactoryLiveActivityController.refreshExisting(client: client)
+            // Beside the Live Activities, so neither a slow badge read nor a failed activity holds the other back.
+            async let badges: Void = JarvisBadges.shared.refreshInBackground(client: client)
+            async let widgets: Void = JarvisWidgetSnapshotPublisher.shared.refreshReleasesInBackground(client: client)
+            do {
+                try await JarvisFactoryLiveActivityController.refreshExisting(client: client)
+            } catch {
+                await badges
+                await widgets
+                throw error
+            }
+            await badges
+            await widgets
         }
     }
 }

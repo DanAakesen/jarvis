@@ -76,6 +76,292 @@ final class LivePeerSessionTests: XCTestCase {
         XCTAssertEqual(rig.broker.sent.first?.epoch, 7)
     }
 
+    // MARK: Being heard
+
+    func testDanIsHeardOnlyOnceTheTransportIsUpAndHisMicrophoneGoesOut() async {
+        let rig = await Rig.live()
+        XCTAssertFalse(rig.session.canSendAudio, "ready and an applied answer are not a working microphone")
+        rig.media.report { $0.connection(up: true) }
+        XCTAssertFalse(rig.session.canSendAudio)
+        rig.media.report { $0.read(FakeMedia.sentAudio(3)) }
+        XCTAssertTrue(rig.session.canSendAudio)
+        XCTAssertEqual(rig.events.last, .sendReadinessChanged)
+
+        rig.media.report { $0.connection(up: false) }
+        XCTAssertFalse(rig.session.canSendAudio)
+        XCTAssertTrue(rig.session.sendReadiness.isDisconnected)
+        rig.media.report { $0.connection(up: true) }
+        rig.media.report { $0.read(FakeMedia.sentAudio(3)) }
+        XCTAssertFalse(rig.session.canSendAudio, "audio must be seen going out again")
+        rig.media.report { $0.read(FakeMedia.sentAudio(4)) }
+        XCTAssertTrue(rig.session.canSendAudio)
+
+        rig.session.setAudioInterrupted(true)
+        rig.media.report { $0.awaitAudio() }
+        rig.session.setAudioInterrupted(false)
+        XCTAssertFalse(rig.session.canSendAudio, "the voice unit restarted and its audio is not seen yet")
+        rig.media.report { $0.read(FakeMedia.sentAudio(4)) }
+        rig.media.report { $0.read(FakeMedia.sentAudio(6)) }
+        XCTAssertTrue(rig.session.canSendAudio)
+    }
+
+    func testAMutedCallNeedsOnlyTheTransportAndUnmutingNeedsTheMicrophone() async {
+        let rig = await Rig.live()
+        rig.session.setMuted(true)
+        rig.media.report { $0.connection(up: true) }
+        XCTAssertTrue(rig.session.canSendAudio)
+        rig.session.setMuted(false)
+        XCTAssertFalse(rig.session.canSendAudio)
+        rig.media.report { $0.read(FakeMedia.sentAudio(1)) }
+        XCTAssertFalse(rig.session.canSendAudio, "the first reading after unmuting only sets the mark")
+        rig.media.report { $0.read(FakeMedia.sentAudio(2)) }
+        XCTAssertTrue(rig.session.canSendAudio)
+    }
+
+    func testSilenceSentWhileTheMicrophoneWasHeldDoesNotProveItAfterwards() async {
+        let rig = await Rig.live()
+        rig.media.report { $0.connection(up: true) }
+        rig.media.report { $0.read(FakeMedia.sentAudio(3)) }
+        for hold in [rig.session.setMuted, rig.session.setMapsSpeaking] {
+            hold(true)
+            rig.media.report { $0.read(FakeMedia.sentAudio(500)) }
+            XCTAssertTrue(rig.session.canSendAudio)
+            hold(false)
+            XCTAssertFalse(rig.session.canSendAudio)
+            rig.media.report { $0.read(FakeMedia.sentAudio(500)) }
+            XCTAssertFalse(rig.session.canSendAudio, "nothing has gone out since")
+            rig.media.report { $0.read(FakeMedia.sentAudio(501)) }
+            XCTAssertTrue(rig.session.canSendAudio)
+        }
+        rig.session.setMuted(true)
+        rig.session.setMuted(false)
+        await rig.audioDeadline.expire()
+        XCTAssertEqual(rig.session.phase, .ended, "an unmute that never gets out is not waited for for ever")
+    }
+
+    func testAnInterruptionThatOutlivesItsCallDoesNotHoldTheNextOne() async {
+        let rig = await Rig.live()
+        rig.system.report(true)
+        XCTAssertTrue(rig.session.isInterrupted)
+        let first = rig.media
+        rig.session.hangUp()
+        rig.system.report(false)
+
+        rig.broker.replies = [Rig.ready(epoch: 2)]
+        await rig.session.start()
+        XCTAssertEqual(rig.session.phase, .live)
+        XCTAssertFalse(rig.session.isInterrupted)
+        XCTAssertTrue(rig.media.isMicrophoneEnabled)
+        rig.media.report { $0.connection(up: true) }
+        rig.media.report { $0.read(FakeMedia.sentAudio(1)) }
+        XCTAssertTrue(rig.session.canSendAudio)
+
+        first.interruptionFollower?(true)
+        XCTAssertFalse(rig.session.isInterrupted, "a late word from the ended call's media counts for nothing")
+        XCTAssertTrue(rig.session.canSendAudio)
+    }
+
+    func testALetGoWhileTheCallIsStillBeingMadeIsNotMissed() async {
+        let rig = Rig()
+        rig.system.report(true)
+        rig.holdsOffers = true
+        rig.broker.replies = [Rig.ready()]
+        let starting = rig.session.begin()
+        await rig.settle { rig.medias.last?.isOfferPending == true }
+        XCTAssertTrue(rig.session.isInterrupted)
+        rig.system.report(false)
+        rig.media.releaseOffer()
+        await starting.value
+        XCTAssertEqual(rig.session.phase, .live)
+        XCTAssertFalse(rig.session.isInterrupted)
+        XCTAssertTrue(rig.media.isMicrophoneEnabled)
+    }
+
+    func testAStartWhileTheSystemHoldsTheAudioStaysHeldUntilItLetsGo() async {
+        let rig = Rig()
+        rig.system.report(true)
+        rig.broker.replies = [Rig.ready()]
+        await rig.session.start()
+        XCTAssertTrue(rig.session.isInterrupted)
+        XCTAssertFalse(rig.media.isMicrophoneEnabled)
+        rig.media.report { $0.connection(up: true) }
+        rig.media.report { $0.read(FakeMedia.sentAudio(3)) }
+        XCTAssertFalse(rig.session.canSendAudio)
+        await rig.audioDeadline.expire()
+        XCTAssertEqual(rig.session.phase, .live)
+
+        rig.system.report(false)
+        XCTAssertTrue(rig.media.isMicrophoneEnabled)
+        XCTAssertFalse(rig.session.canSendAudio)
+        rig.media.report { $0.read(FakeMedia.sentAudio(4)) }
+        rig.media.report { $0.read(FakeMedia.sentAudio(5)) }
+        XCTAssertTrue(rig.session.canSendAudio)
+    }
+
+    func testEndDuringStartupAndAReplacedMediaSayNothing() async {
+        let rig = Rig()
+        rig.holdsOffers = true
+        let starting = rig.session.begin()
+        await rig.settle { rig.medias.last?.isOfferPending == true }
+        let first = rig.media
+        rig.session.hangUp()
+        first.releaseOffer()
+        await starting.value
+        first.report { $0.connection(up: true) }
+        first.report { $0.read(FakeMedia.sentAudio(1)) }
+        XCTAssertFalse(rig.session.canSendAudio)
+
+        rig.holdsOffers = false
+        rig.broker.replies = [Rig.ready(epoch: 2)]
+        await rig.session.start()
+        XCTAssertEqual(rig.session.phase, .live)
+        XCTAssertFalse(rig.session.canSendAudio, "a new media starts unproven")
+        let told = rig.events.count
+        first.report { $0.awaitAudio() }
+        first.report { $0.read(FakeMedia.sentAudio(9)) }
+        XCTAssertEqual(rig.events.count, told)
+        XCTAssertFalse(rig.session.canSendAudio)
+    }
+
+    func testACallThatNeverSendsIsEndedAsLostSoStartVoiceReturnsToIt() async {
+        let rig = await Rig.live()
+        rig.media.report { $0.connection(up: true) }
+        rig.media.report { $0.read([LiveStatsRecord(type: "media-source", kind: "audio", numbers: ["totalSamplesDuration": 9])]) }
+        XCTAssertFalse(rig.session.canSendAudio, "capture alone is not being heard")
+        await rig.audioDeadline.expire()
+        XCTAssertEqual(rig.session.phase, .ended)
+        XCTAssertEqual(rig.events.last, .ended(LiveEnd(reason: .transportLost, reconnectable: true), handoff: nil))
+        XCTAssertEqual(rig.session.resumableConversationID, "js-1")
+        XCTAssertTrue(rig.media.isClosed)
+    }
+
+    func testTheWaitEndsOnceDanCanBeHeardAndHoldsForAnInterruptionOrADroppedConnection() async {
+        let rig = await Rig.live()
+        rig.media.report { $0.connection(up: true) }
+        rig.media.report { $0.read(FakeMedia.sentAudio(1)) }
+        await rig.audioDeadline.expire()
+        XCTAssertEqual(rig.session.phase, .live)
+
+        rig.media.report { $0.connection(up: false) }
+        await rig.audioDeadline.expire()
+        XCTAssertEqual(rig.session.phase, .live, "the peer connection recovers or fails on its own")
+        rig.session.setAudioInterrupted(true)
+        rig.media.report { $0.connection(up: true) }
+        await rig.audioDeadline.expire()
+        XCTAssertEqual(rig.session.phase, .live, "the system holds the microphone")
+
+        rig.session.setAudioInterrupted(false)
+        await rig.audioDeadline.expire()
+        XCTAssertEqual(rig.session.phase, .ended, "a voice unit that never restarts is not waited for for ever")
+
+        let muted = await Rig.live()
+        muted.session.setMuted(true)
+        muted.media.report { $0.connection(up: true) }
+        await muted.audioDeadline.expire()
+        XCTAssertEqual(muted.session.phase, .live)
+        XCTAssertTrue(muted.session.canSendAudio)
+    }
+
+    // MARK: Returning after a drop
+
+    private func handoffs(_ rig: Rig) -> [LiveTypedHandoffOffer] {
+        rig.events.compactMap { event in
+            switch event {
+            case let .typedHandoff(offer): offer
+            case let .ended(_, offer): offer
+            default: nil
+            }
+        }
+    }
+
+    func testAReturnAsksForTheSameConversationKeepsMuteAndSettlesWhatTheEarlierGrantRan() async {
+        let rig = await Rig.live()
+        rig.workStarted("d1", callId: "c1")
+        rig.lookupStarted()
+        rig.session.setMuted(true)
+        rig.session.transportLost()
+        XCTAssertEqual(rig.session.resumableConversationID, "js-1")
+
+        rig.broker.replies = [Rig.ready(grantId: "grant-2")]
+        await rig.session.start()
+
+        XCTAssertEqual(rig.broker.resumes, [nil, "js-1"])
+        XCTAssertEqual(rig.session.phase, .live)
+        XCTAssertTrue(rig.session.isMuted)
+        XCTAssertFalse(rig.media.microphoneCalls.contains(true))
+        XCTAssertTrue(rig.session.retainedWork.isEmpty, "the earlier grant's runs ended with its channel")
+        XCTAssertTrue(rig.events.contains { if case let .workFinished(work, outcome) = $0 { work.callId == "c1" && outcome == .sessionEnded } else { false } })
+        XCTAssertEqual(rig.session.outcomeUnknownLookups.map(\.callId), ["typed_m-7"])
+        rig.workStarted("d2", callId: "c2")
+        XCTAssertTrue(rig.session.work.isEmpty, "a frame of the earlier grant is not this call's")
+    }
+
+    func testAReturnThatDoesNotGetThroughKeepsTheConversationForTheNextStart() async {
+        let rig = await Rig.live()
+        rig.session.setDraft("keep these words")
+        rig.session.transportLost()
+
+        for outcome: LiveConnectOutcome in [.fallback(.transportLost), .denied("busy")] {
+            rig.broker.replies = [outcome]
+            await rig.session.start()
+            XCTAssertEqual(rig.session.phase, .ended)
+            XCTAssertEqual(rig.session.resumableConversationID, "js-1")
+        }
+        XCTAssertEqual(rig.broker.resumes, [nil, "js-1", "js-1"])
+        XCTAssertEqual(rig.broker.drops, 1, "a refused return lets the channel go without End, so the host keeps it")
+        XCTAssertTrue(handoffs(rig).isEmpty)
+        XCTAssertFalse(rig.events.contains { if case .fellBack = $0 { true } else { false } })
+        XCTAssertEqual(rig.session.draft, "keep these words")
+
+        rig.session.abandonResumption()
+        XCTAssertEqual(handoffs(rig).map(\.conversationID), ["js-1"])
+    }
+
+    func testAReturnTheHostCannotGrantOffersTheWordsOnceAndTheNextStartStillAsksToReturnUntilDansEnd() async throws {
+        let rig = await Rig.live()
+        rig.session.setDraft("keep these words")
+        rig.session.transportLost()
+        rig.broker.replies = [.denied(.conversationUnavailable)]
+        await rig.session.start()
+
+        XCTAssertEqual(rig.session.phase, .ended)
+        XCTAssertNil(rig.session.resumableConversationID)
+        XCTAssertEqual(rig.session.continuableConversationID, "js-1")
+        XCTAssertEqual(handoffs(rig).map(\.conversationID), ["js-1"])
+        XCTAssertEqual(rig.broker.offers.count, 2, "nothing starts by itself")
+        rig.session.confirmTypedHandoff(try XCTUnwrap(handoffs(rig).first).id)
+
+        // This broker cannot check for other calls, so another start must not be a new call.
+        rig.broker.replies = [.denied(.conversationUnavailable)]
+        await rig.session.start()
+        XCTAssertEqual(rig.broker.resumes, [nil, "js-1", "js-1"])
+
+        rig.session.abandonResumption()
+        rig.broker.replies = [Rig.ready(session: "js-2", grantId: "grant-2")]
+        await rig.session.start()
+        XCTAssertEqual(rig.broker.resumes, [nil, "js-1", "js-1", nil])
+        XCTAssertEqual(handoffs(rig).count, 1)
+    }
+
+    func testDansEndWhileAReturnIsPendingEndsItAndALateReadyIsHungUp() async {
+        let rig = await Rig.live()
+        rig.session.setDraft("words")
+        rig.session.transportLost()
+        rig.broker.holdsReplies = true
+        let back = Task { await rig.session.start() }
+        await rig.settle { rig.broker.waitingCount == 1 }
+
+        rig.session.hangUp()
+        XCTAssertNil(rig.session.resumableConversationID)
+        XCTAssertEqual(handoffs(rig).count, 1)
+
+        rig.broker.reply(Rig.ready(grantId: "grant-2"))
+        await back.value
+        XCTAssertEqual(rig.broker.sent.map(\.control), [.hangup])
+        XCTAssertEqual(rig.broker.sent.first?.grantId, "grant-2")
+        XCTAssertEqual(rig.session.phase, .ended)
+    }
+
     // MARK: Identity
 
     func testControlsCarryTheIdentityTheBrokerGaveAndAreNumberedApart() async {
@@ -991,6 +1277,24 @@ final class LivePeerSessionTests: XCTestCase {
         XCTAssertEqual(view.state, LiveVideoState())
     }
 
+    func testACameraOrScreenStoppedByLeavingOrLockingSaysSoAndALateReleaseKeepsTheReason() {
+        var state = LiveVideoState()
+        state.requested(.camera)
+        state.asked(.camera)
+        state.blocked(.camera, .leftApp)
+        state.apply(.releaseShare(.camera))
+        state.sending(nil)
+        XCTAssertEqual(state.camera, .problem(.leftApp))
+
+        state.requested(.screen)
+        state.asked(.screen)
+        state.sending(.screen)
+        state.blocked(.screen, .phoneLocked)
+        state.apply(.releaseShare(.screen))
+        XCTAssertEqual(state.screen, .problem(.phoneLocked))
+        XCTAssertNil(state.busySource)
+    }
+
     // MARK: Disconnect, late events and the draft
 
     func testTheDraftIsOfferedOnceAtTheActualEndAndLeavesOnlyOnConfirmation() async throws {
@@ -1495,17 +1799,6 @@ final class LivePeerSessionTests: XCTestCase {
         XCTAssertTrue(rig.session.outcomeUnknownLookups.isEmpty)
         XCTAssertTrue(rig.events.contains(.workFinished(lookup, outcome: "answered")), "its own finish still says how it ended")
         XCTAssertTrue(rig.session.retainedWork.isEmpty, "and puts nothing back")
-    }
-
-    func testAListFromANewGrantSettlesOnlyTheWorkKeptUnderThatGrant() async {
-        let rig = await Rig.live()
-        rig.lookupStarted()
-        rig.receive("session.ended", #""reason":"peer_lost","reconnectable":true"#)
-        rig.broker.replies = [Rig.ready(epoch: 2, grantId: "grant-2")]
-        await rig.session.start()
-        XCTAssertEqual(rig.session.retainedWork, [lookup], "grant-2's list says nothing about a lookup kept under grant-1")
-        XCTAssertFalse(rig.events.contains(.lookupOutcomeUnknown(lookup)))
-        XCTAssertTrue(rig.session.outcomeUnknownLookups.isEmpty)
     }
 
     // MARK: A lookup whose finish never came

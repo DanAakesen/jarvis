@@ -574,7 +574,6 @@ final class JarvisDeploymentOptionsTests: XCTestCase {
 private actor DeploymentOptionsFakeTransport: HTTPTransport {
     enum Stub: Sendable {
         case response(HTTPResponse)
-        case failure(HTTPTransportFailure)
     }
 
     private var stubs: [Stub]
@@ -590,8 +589,6 @@ private actor DeploymentOptionsFakeTransport: HTTPTransport {
         switch stubs.removeFirst() {
         case .response(let response):
             return response
-        case .failure(let failure):
-            throw failure
         }
     }
 

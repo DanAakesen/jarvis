@@ -4,14 +4,14 @@ import WidgetKit
 
 /// Small pure helpers the calendar and task widgets share: what to list, what is late, and the short lines.
 enum JarvisWidgetAgenda {
-    /// "3 need you" while something waits on the user, otherwise nothing. Once the count is not current it shows even
-    /// at zero.
+    /// "2 need you" while a decision waits. Once the count is not current it shows at zero too, unless tests are what
+    /// waits.
     static func needsYou(_ entry: JarvisWidgetEntry) -> String? {
         guard case .content(let data, _) = entry.home,
-              data.needsYouTotal > 0 || decisionsAsOf(entry) != nil else {
+              data.approvals > 0 || (data.tests ?? 0) == 0 && decisionsAsOf(entry) != nil else {
             return nil
         }
-        return JarvisWidgetPhrase.needsYou(data.needsYouTotal, language: entry.language)
+        return JarvisWidgetPhrase.needsYou(data.approvals, language: entry.language)
     }
 
     /// Red while a decision waits, blue while only tests do, else the view's own colour.
@@ -20,31 +20,38 @@ enum JarvisWidgetAgenda {
         return JarvisWidgetNeedsYou.colour(decisions: data.approvals, tests: data.tests ?? 0)
     }
 
-    /// "As of 12:00" once the decision count is not current.
+    /// "As of 12:00" once the decision count is not current, and its scope when it covers only some projects.
     static func decisionsAsOf(_ entry: JarvisWidgetEntry) -> String? {
         guard case .content(let data, let stale) = entry.home else { return nil }
-        return JarvisWidgetPhrase.asOf(data.generatedAt, isStale: stale, now: entry.date, language: entry.language)
+        return JarvisWidgetPhrase.asOf(
+            data.generatedAt, scope: data.scope, isStale: stale, now: entry.date, language: entry.language)
     }
 
-    /// The count and, when it is not current, its age, as one line.
-    static func decisionLine(_ entry: JarvisWidgetEntry) -> String? {
+    /// The figure a header leads with: decisions, else tests, else zero once the count is not current.
+    static func headerLine(_ entry: JarvisWidgetEntry) -> String? {
         guard case .content(let data, _) = entry.home else { return nil }
-        return JarvisWidgetPhrase.decisionLine(
-            data.approvals, tests: data.tests ?? 0, asOf: decisionsAsOf(entry), language: entry.language
-        )
+        return JarvisWidgetPhrase.lead(
+            decisions: data.approvals, tests: data.tests ?? 0, language: entry.language
+        ) ?? needsYou(entry)
     }
 
-    /// The total, what it is made of and, when not current, its age, as one coloured line.
-    static func needsLine(_ entry: JarvisWidgetEntry) -> Text? {
-        guard case .content(let data, _) = entry.home, let total = needsYou(entry) else { return nil }
-        var line = Text(verbatim: total).foregroundStyle(needsYouColour(entry) ?? JarvisWidgetTone.ink)
-        if data.needsYouTotal > 0 {
-            let parts = JarvisWidgetNeedsYou.breakdown(decisions: data.approvals, tests: data.tests ?? 0)
-            line = Text("\(line) \u{00b7} \(parts)")
+    /// What needs Dan, then what waits for a test and the age, as one line. `leadOnly` leaves the tests out beside
+    /// decisions where space is tight.
+    static func needsLine(_ entry: JarvisWidgetEntry, leadOnly: Bool = false) -> Text? {
+        guard case .content(let data, _) = entry.home else { return nil }
+        let tests = data.tests ?? 0
+        var parts: [Text] = []
+        if let decisions = needsYou(entry) {
+            parts.append(Text(verbatim: decisions).foregroundStyle(
+                data.approvals > 0 ? JarvisWidgetTone.factory(.decision) : JarvisWidgetTone.ink))
         }
-        if let age = decisionsAsOf(entry) {
-            line = Text("\(line) \u{00b7} \(Text(verbatim: age))")
+        if tests > 0, !(leadOnly && data.approvals > 0) {
+            parts.append(Text(verbatim: FactoryAwaitingTest.tests(tests))
+                .foregroundStyle(JarvisWidgetTone.factory(.test)))
         }
+        guard var line = parts.first else { return nil }
+        for part in parts.dropFirst() { line = Text("\(line) \u{00b7} \(part)") }
+        if let age = decisionsAsOf(entry) { line = Text("\(line) \u{00b7} \(Text(verbatim: age))") }
         return line
     }
 

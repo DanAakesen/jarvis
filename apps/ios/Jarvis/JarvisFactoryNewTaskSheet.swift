@@ -99,7 +99,7 @@ final class FactoryNewTaskModel: ObservableObject {
         _ value: FactoryProjectPolicy,
         client: JarvisFactoryClient,
         projects: [FactoryProject],
-        onUpdated: (FactoryProject) -> Void
+        onUpdated: @MainActor (FactoryProject) async -> Void
     ) async {
         guard !savingPolicy, value != policy else { return }
         policy = value
@@ -109,7 +109,7 @@ final class FactoryNewTaskModel: ObservableObject {
     func savePolicy(
         client: JarvisFactoryClient,
         projects: [FactoryProject],
-        onUpdated: (FactoryProject) -> Void
+        onUpdated: @MainActor (FactoryProject) async -> Void
     ) async {
         let value = policy
         let id = projectID
@@ -125,11 +125,14 @@ final class FactoryNewTaskModel: ObservableObject {
         do {
             let updatedProject = try await client.updatePolicy(projectId: id, policy: value)
             savedPolicies[id] = value
-            onUpdated(updatedProject)
+            await onUpdated(updatedProject)
         } catch {
             policySaveFailed = true
         }
     }
+
+    /// A create that could not be sent is said, never dropped silently.
+    func reportCreateFailure() { createFailed = true }
 
     /// One task per tap. The same draft keeps its submission id, so a retry after a failure cannot create twice.
     func create(client: JarvisFactoryClient, language: JarvisAppLanguage, onCreated: () -> Void) async {
@@ -188,7 +191,7 @@ struct FactoryNewTaskCard: View {
     let client: JarvisFactoryClient
     let projects: [FactoryProject]
     let copy: JarvisFactoryCopy
-    let onPolicyUpdated: (FactoryProject) -> Void
+    let onPolicyUpdated: @MainActor (FactoryProject) async -> Void
     let onClose: () -> Void
     @FocusState private var focus: Field?
     @Environment(\.jarvisDesign) private var design
@@ -382,7 +385,7 @@ struct FactoryNewTaskCard: View {
     }
 }
 
-/// The bar that replaces the tabs while the New task card is open: Dictate, Cancel and the one main action.
+/// The bar that replaces the tabs while the New task card is open: Cancel and the one main action.
 struct FactoryNewTaskBar: View {
     @ObservedObject var draft: FactoryNewTaskModel
     let copy: JarvisFactoryCopy
@@ -408,15 +411,6 @@ struct FactoryNewTaskBar: View {
 
     private var bar: some View {
         JarvisFloatingBar(isHug: true, showsSearch: false) {
-            JarvisIconButton(
-                title: "Dictate",
-                systemImage: "mic",
-                identifier: "factory.newTask.dictate",
-                isDisabled: true,
-                hint: "Dictation is not available in the Factory yet.",
-                showsBackground: false
-            ) {}
-            JarvisFloatingBarSeparator()
             JarvisFloatingBarButton(
                 title: copy.text(.cancel),
                 systemImage: nil,
@@ -428,7 +422,7 @@ struct FactoryNewTaskBar: View {
                 title: copy.text(.createTask),
                 identifier: "factory.newTask.create",
                 isBusy: draft.creating,
-                isDisabled: !draft.canCreate,
+                isDisabled: !draft.canCreate || !projects.contains(where: { $0.id == draft.projectID }),
                 isEmphasised: true,
                 action: onCreate
             )

@@ -6,6 +6,7 @@ import UIKit
 struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.jarvisBackgroundPaused) private var backgroundPaused
+    @Environment(\.jarvisOpening) private var opening
     @AppStorage("jarvis.appTheme") private var storedTheme = "system"
     @EnvironmentObject private var navigation: JarvisNavigationModel
     @StateObject private var sessionDependencies: SessionDependencies
@@ -13,6 +14,8 @@ struct ContentView: View {
     @StateObject private var healthSyncModel = JarvisHealthSyncModel()
     @Namespace private var carryOver
     @State private var chatHandoff: JarvisChatHandoff?
+    /// A `mailto:` link waiting for Mail to open it as a new message.
+    @State private var mailLink: JarvisMailLink?
     /// Chat turn recovery is owned above ContentView by the gate model so sign-out and 401 expiry invalidate it
     /// synchronously even when off Chat or while `signOutGeneration` replaces the shell.
     private let injectedChatTurnRecovery: JarvisChatTurnRecoveryStore?
@@ -21,6 +24,7 @@ struct ContentView: View {
     @State private var dictateCapture = JarvisDictateCapture()
     @StateObject private var captureDictation = ChatDictation()
     @State private var dictateRequested = false
+    @State private var mailRefresh: Task<Void, Never>?
     @State private var openSwipeRow: JarvisOpenSwipeRow?
     @State private var openingProactiveItemID: String?
     @State private var alertRequest: UUID?
@@ -38,9 +42,13 @@ struct ContentView: View {
     @StateObject private var keyboard = JarvisKeyboardObserver()
     private var workspaceRuntime: WorkspaceRuntime { sessionDependencies.workspaceRuntime }
     private var todayModel: JarvisTodayModel { sessionDependencies.todayModel }
+
+    /// Chat was refused a Home message, so Home reads the briefing again instead of offering it until it ages out.
+    private var rereadHomeBriefing: @MainActor (JarvisHomeBriefingRef?) -> Void {
+        { [briefing = todayModel.briefing] ref in Task { await briefing.reloadAfterRefusal(of: ref) } }
+    }
     private var chatClient: JarvisClient? { sessionDependencies.chatClient }
     private var startupError: String? { sessionDependencies.startupError }
-    private let onColdStartData: (@MainActor () -> Void)?
     private let fixtureMode: Bool
     private let navigationFixtureMode: Bool
     private var settingsClient: JarvisSettingsClient? { sessionDependencies.settingsClient }
@@ -58,6 +66,7 @@ struct ContentView: View {
     @State private var pendingSettingsPage: JarvisSettingsPageID?
     @State private var healthClient: JarvisHealthClient?
     @State private var usageClient: JarvisUsageClient?
+    @State private var usageProviders = JarvisProviderUsageStore()
     @State private var statusClient: JarvisStatusClient?
     @State private var proactiveClient: JarvisProactiveClient?
     /// Proactive settings live above the Proactive page so asynchronous saves and late edits survive
@@ -99,13 +108,11 @@ struct ContentView: View {
 #endif
     }
 
-    /// `onColdStartData` is passed only on a cold start: Home then loads fresh data once and reports when it has
-    /// settled, so the opening screen can end. It is never called by a timer.
     @MainActor
     init(
         client: JarvisClient? = nil, sessionEpoch: Int = 0,
+        pageDrafts: JarvisPageDraftRecovery<JarvisTaskDraft>? = nil,
         chatTurnRecovery: JarvisChatTurnRecoveryStore? = nil,
-        onColdStartData: (@MainActor () -> Void)? = nil,
         openedURL: JarvisOpenedURL? = nil,
         openedNotification: JarvisOpenedNotification? = nil
     ) {
@@ -118,7 +125,6 @@ struct ContentView: View {
         )
         self.openedURL = openedURL
         self.openedNotification = openedNotification
-        self.onColdStartData = onColdStartData
         _appliedSessionEpoch = State(initialValue: sessionEpoch)
         let arguments = ContentView.launchArguments
 #if targetEnvironment(simulator)
@@ -167,6 +173,7 @@ struct ContentView: View {
         _sessionDependencies = StateObject(
             wrappedValue: SessionDependencies.make(
                 injectedClient: client,
+                pageDrafts: pageDrafts,
                 fixtureMode: fixtureMode,
                 calendarChangeFixture: calendarChangeFixture,
                 emptyActivity: activityScreenshotState == "empty",
@@ -212,16 +219,34 @@ struct ContentView: View {
         .environment(\.jarvisOpenSwipeRow, $openSwipeRow)
         .environment(\.jarvisOwnerControls, ownerControls)
         .environment(\.jarvisOpenLiveUsage, { openLiveUsage() })
+        // `mailto:` links open Jarvis's own compose; every other link keeps the system's handling.
+        .environment(\.openURL, OpenURLAction { url in
+            guard let link = JarvisMailLink(url) else { return .systemAction }
+            mailLink = link
+            navigate(to: .mail)
+            return .handled
+        })
+        // Applied outside the `mailto:` handler, so the proof's links go straight to the system.
+        .jarvisMessagesProof(openedURL: openedURL, session: sessionEpoch)
+        .jarvisMessageDraft(runtime: workspaceRuntime)
         .preferredColorScheme(themeColorScheme)
         .task(id: scenePhase == .active) {
             guard scenePhase == .active, !fixtureMode, let settingsClient else { return }
             while !Task.isCancelled {
+                await JarvisStartPriority.live.clear()
+                if Task.isCancelled { return }
                 try? await JarvisNativeAppearance.shared.sync(settingsClient)
                 await JarvisNativeAppearance.shared.syncBackdropPicture(settingsClient)
                 do { try await Task.sleep(for: .seconds(30)) } catch { return }
             }
         }
         .task { await JarvisAppCache.bindIfNeeded() }
+        // Fixtures never warm up, so their opening does not wait for a Calendar read.
+        .task { if fixtureMode { opening?.step(.calendar, .unavailable) } }
+        .task(id: warmsUp ? sessionEpoch : nil) {
+            guard warmsUp, sessionDependencies.warmedEpoch != sessionEpoch else { return }
+            await warmUp()
+        }
         .task {
             voiceModel.beforeVoiceRead = { [weak controls = ownerControls] in try await controls?.finishVoiceSave() }
         }
@@ -236,6 +261,8 @@ struct ContentView: View {
                 return
             }
             while !Task.isCancelled {
+                await JarvisStartPriority.live.clear()
+                if Task.isCancelled { return }
                 await JarvisSharedNotes.shared.refresh(notesClient)
                 do { try await Task.sleep(for: .seconds(30)) } catch { return }
             }
@@ -244,13 +271,15 @@ struct ContentView: View {
             guard scenePhase == .active, !fixtureMode, let notesClient else { return }
             while !Task.isCancelled {
                 await JarvisAppCache.bindIfNeeded()
-                await JarvisNoteDraftResender(transport: notesClient).resendAll()
+                await JarvisSharedNotes.shared.resendDrafts(notesClient)
                 do { try await Task.sleep(for: .seconds(30)) } catch { return }
             }
         }
         .task(id: scenePhase == .active ? navigation.currentDestination : nil) {
             guard scenePhase == .active, !fixtureMode, let healthClient,
                   [.today, .chat, .voice, .health].contains(navigation.currentDestination) else { return }
+            await JarvisStartPriority.live.clear()
+            if Task.isCancelled { return }
             if await healthSyncModel.syncTodaysActiveEnergy(client: healthClient) {
                 healthEnergyRevision += 1
                 if navigation.currentDestination == .today { await todayModel.refreshEnergy() }
@@ -259,27 +288,34 @@ struct ContentView: View {
         .onDisappear { workspaceRuntime.resetSession() }
         .onChange(of: navigation.currentDestination, initial: true) { _, destination in
             JarvisApprovalNotificationCoordinator.shared.isChatOpen = destination == .chat
+            if destination != .today { opening?.routeAway() }
         }
         .task(id: scenePhase == .active) {
             guard scenePhase == .active,
                   !fixtureMode, let settingsClient else { return }
             let location = JarvisDeviceLocation.shared
+            let account = JarvisOpeningEvidence.account
+            await JarvisStartPriority.live.clear()
+            if Task.isCancelled { return }
             if let proactiveClient, let proactiveSettings = try? await proactiveClient.settings(), !Task.isCancelled {
                 location.setLocationSourceEnabled(
                     proactiveSettings.sources.first(where: { $0.id == .location })?.enabled ?? false
                 )
+                JarvisOpeningEvidence.record(.location, connected: location.isSharingLocation, account: account)
             }
             location.activate(using: settingsClient, proactive: proactiveClient)
             _ = await location.sync(using: settingsClient, force: true)
             while !Task.isCancelled {
+                await JarvisStartPriority.live.clear()
+                if Task.isCancelled { return }
                 _ = await location.sync(using: settingsClient)
                 do { try await Task.sleep(for: .seconds(300)) } catch { return }
             }
         }
-        .task {
-            guard let onColdStartData else { return }
-            if !fixtureMode { await todayModel.refresh(force: true) }
-            await onColdStartData()
+        .modifier(JarvisWriteReceiptRefresh(receipts: sessionDependencies.receipts, refresh: refreshShownPage))
+        .onReceive(NotificationCenter.default.publisher(for: .jarvisReminderAnswered)) { _ in
+            guard warmsUp else { return }
+            Task { await todayModel.refreshTasks(newerThan: Date()) }
         }
         .onReceive(navigation.navigationRequested) { request in
             prepareNavigation(to: request.to, from: request.from)
@@ -297,8 +333,20 @@ struct ContentView: View {
             guard let destination = JarvisWidgetLink.destination(for: opened.url) else { return }
             // Existing installed Notes widgets now present Upcoming; keep their URL compatible.
             if destination == .notes { notesSelectedTab = .tasks }
-            // The Dictate widget and control open Home already listening.
-            if JarvisWidgetLink.startsDictate(opened.url) { dictateRequested = true }
+            // A Factory widget link names the group or item it advertised. One that names none opens every project,
+            // never whichever was open last.
+            if let focus = JarvisWidgetLink.factoryFocus(for: opened.url) {
+                navigation.requestFactoryFocus(focus)
+            } else if JarvisWidgetLink.opensReleases(opened.url) {
+                sessionDependencies.factory.openReleases(JarvisWidgetLink.releasesProject(for: opened.url))
+            } else if destination == .softwareFactory {
+                sessionDependencies.factory.context.showProjects()
+            }
+            // The Dictate widget and control open Home already listening, so nothing may stay over it.
+            if JarvisWidgetLink.startsDictate(opened.url) {
+                dictateRequested = true
+                opening?.routeAway()
+            }
             navigate(to: destination)
             // The Home briefing widget opens the message it showed in the Home card, which says so when it changed.
             if JarvisWidgetLink.isBriefingLink(opened.url) {
@@ -328,6 +376,11 @@ struct ContentView: View {
             // A call is a mode of Chat. The same dock stays available for minimising to other pages.
             let showsNavigation = !keyboard.isVisible
             let navigationTop = size.height - safeAreaInsets.bottom - JarvisShellMetrics.navHeight
+            let callRows = JarvisCallDockOwnership(
+                destination: navigation.currentDestination, isSearchPresented: shell.isSearchPresented,
+                isMinimized: voiceModel.isMinimized,
+                hasNotice: voiceModel.stoppedWhileMinimized || voiceModel.liveUsageCheckOffered
+            )
             return ZStack(alignment: .trailing) {
                 // The stack hosts only nested pushes (Factory task detail, note editor). The visible root screen
                 // is chosen directly from the root-owned destination, so a root-level destination can never fail
@@ -357,6 +410,9 @@ struct ContentView: View {
                                 turnRecovery: chatTurnRecovery,
                                 sessionEpoch: sessionEpoch,
                                 handoff: $chatHandoff,
+                                mailName: { sessionDependencies.mailStore?.shownName(of: $0) },
+                                onHomeFollowUpRefused: rereadHomeBriefing,
+                                page: sessionDependencies.chatPage,
                                 onNavigate: { navigate(to: $0) }
                             )
                             .id(sessionEpoch)
@@ -376,8 +432,11 @@ struct ContentView: View {
                 // ScreenPhoneNoteOpen draw, while lists scroll on under the dock's fade. A safe-area inset on the
                 // stack does not reach pushed pages, so each page applies the clearance itself. The stack stops at the
                 // home indicator, where the fade is densest, so the pages see no system bottom inset of their own.
+                // A minimised call or its notice stacks above those docks, and pages keep their lists clear of it.
                 .padding(.bottom, showsNavigation ? safeAreaInsets.bottom : 0)
                 .environment(\.jarvisDockClearance, showsNavigation ? JarvisShellMetrics.navHeight : 0)
+                // While search covers the page, only the search field and its filter are stacked above.
+                .jarvisDockHidden(shell.isSearchPresented)
                 .environment(\.jarvisCarryOver, carryOver)
                 .task(id: sessionEpoch) {
                     if appliedSessionEpoch != sessionEpoch {
@@ -389,7 +448,16 @@ struct ContentView: View {
                         workspaceRuntime.resetSession()
                         proactiveSettingsModel.resetSession()
                         ownerControls.resetSession()
+                        usageProviders = JarvisProviderUsageStore()
+                        if notesSelectedTab != .tasks || sessionDependencies.pages(for: sessionEpoch).notes.tasks.draft == nil {
+                            notesSelectedTab = .notes
+                        }
+                        proactiveSelectedTab = .log
+                        requestedHealthTab = nil
                         pendingNotePath = nil
+                        mailLink = nil
+                        sessionDependencies.mailStore?.reset()
+                        sessionDependencies.releaseContent(otherThan: sessionEpoch)
                         await voiceModel.resetForNewSession()
                         guard !Task.isCancelled else { return }
                         appliedSessionEpoch = sessionEpoch
@@ -398,6 +466,11 @@ struct ContentView: View {
                     }
                     guard !Task.isCancelled else { return }
                     workspaceRuntime.mapVoice = voiceModel
+                    let page = sessionDependencies.chatPage
+                    let epoch = sessionEpoch
+                    workspaceRuntime.onMessageDraftReceipt = { [weak page] in
+                        Task { await page?.existingModel(epoch: epoch)?.returnedFromCall() }
+                    }
 #if DEBUG && targetEnvironment(simulator)
                     if ContentView.launchArguments.contains("--screenshot-voice-panel") {
                         loadVoicePanelFixture()
@@ -440,54 +513,26 @@ struct ContentView: View {
                 .frame(width: size.width, height: size.height)
                 .background { JarvisScreenBackground() }
                 .accessibilityElement(children: .contain)
-                .accessibilityHidden(navigation.isSidebarOpen || shell.isSearchPresented)
+                .accessibilityHidden(navigation.isSidebarOpen || shell.isSearchPresented || shell.isEditingNavigation)
                 .jarvisComposerCovered(navigation.isSidebarOpen || shell.isSearchPresented
                     || workspaceSheet.wrappedValue != nil)
 
-                // Home and Chat show the minimised call in their composer's place; other pages above the navigation.
-                if ![.chat, .today].contains(navigation.currentDestination) && voiceModel.isMinimized {
-                    VoiceMiniBar(model: voiceModel) {
+                JarvisShellSearchLayer(
+                    shell: shell, model: voiceModel, callRows: callRows,
+                    safeAreaBottom: safeAreaInsets.bottom, isKeyboardVisible: keyboard.isVisible,
+                    isCallHidden: navigation.isSidebarOpen || shell.isEditingNavigation,
+                    notesClient: notesClient,
+                    onOpen: { navigate(to: $0) },
+                    onAsk: { text in
+                        chatHandoff = JarvisChatHandoff(text: text)
+                        navigate(to: .chat)
+                    },
+                    onRestore: {
                         voiceModel.restore()
                         navigate(to: .voice)
-                    }
-                    .jarvisPadding(.horizontal, .large)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-                    .padding(.bottom, safeAreaInsets.bottom + VoiceScreenMetrics.voiceControlBottomInset
-                        + (showsNavigation ? JarvisShellMetrics.navHeight : 0))
-                    .accessibilityHidden(navigation.isSidebarOpen)
-                }
-                // A call that stopped while minimised leaves its notice in the bar's place, and a Live call that
-                // ended on a fault leaves its usage check beside it.
-                if ![.chat, .today, .voice].contains(navigation.currentDestination)
-                    && (voiceModel.stoppedWhileMinimized || voiceModel.liveUsageCheckOffered) {
-                    VStack(spacing: JarvisChatScreenMetrics.chatComposerSpacing) {
-                        VoiceStoppedNotice(model: voiceModel, announces: true) { navigate(to: .voice) }
-                        LiveUsageNotice(model: voiceModel)
-                    }
-                    .jarvisPadding(.horizontal, .large)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-                    .padding(.bottom, safeAreaInsets.bottom + VoiceScreenMetrics.voiceControlBottomInset
-                        + (showsNavigation ? JarvisShellMetrics.navHeight : 0))
-                    .accessibilityHidden(navigation.isSidebarOpen)
-                }
-
-                if shell.isSearchPresented {
-                    JarvisSearchResultsOverlay(
-                        shell: shell,
-                        bottomInset: keyboard.isVisible ? 0 : safeAreaInsets.bottom + JarvisShellMetrics.navHeight,
-                        notesClient: notesClient,
-                        onOpen: { destination in
-                            shell.dismissSearch()
-                            navigate(to: destination)
-                        },
-                        onAsk: { text in
-                            shell.dismissSearch()
-                            chatHandoff = JarvisChatHandoff(text: text)
-                            navigate(to: .chat)
-                        }
-                    )
-                    .transition(.opacity)
-                }
+                    },
+                    onOpenVoice: { navigate(to: .voice) }
+                )
 
                 if navigation.isSidebarOpen {
                     JarvisMoreSheet(
@@ -499,7 +544,13 @@ struct ContentView: View {
                         onNavigate: { destination in navigate(to: destination) },
                         onClose: { navigation.closeSidebar() }
                     )
+                    .accessibilityHidden(shell.isEditingNavigation)
                     .transition(.opacity)
+                }
+
+                // While the bar is arranged, a tap above it only finishes: the page, a call or More never gets it.
+                if showsNavigation && shell.isEditingNavigation {
+                    JarvisNavigationEditCatcher { shell.isEditingNavigation = false }
                 }
 
                 if showsNavigation {
@@ -588,7 +639,7 @@ struct ContentView: View {
     @ViewBuilder
     private func destinationContent(_ destination: JarvisDestination) -> some View {
         if destination == .workspaces {
-            WorkspacesView(runtime: workspaceRuntime)
+            WorkspacesView(runtime: workspaceRuntime, memory: sessionDependencies.pages(for: sessionEpoch).workspaces)
         } else if destination == .today {
             JarvisTodayScreen(
                 model: todayModel,
@@ -610,22 +661,40 @@ struct ContentView: View {
                 captureDictation: captureDictation,
                 startCapture: $dictateRequested,
                 onOpenChat: { navigate(to: .chat) },
+                onOpenTasks: {
+                    notesSelectedTab = .tasks
+                    navigate(to: .notes)
+                },
                 onQuickAction: openQuickAction,
                 factoryClient: factoryClient,
                 delivery: sessionDependencies.delivery,
-                onOpenFactory: { navigate(to: .softwareFactory) },
+                onOpenFactory: { focus in
+                    if let focus {
+                        navigation.requestFactoryFocus(focus)
+                    } else {
+                        // Home's way in without a kind of work starts at every project.
+                        sessionDependencies.factory.context.showProjects()
+                    }
+                    navigate(to: .softwareFactory)
+                },
                 onOpenHealth: {
                     requestedHealthTab = $0
                     navigate(to: .health)
-                }
+                },
+                memory: sessionDependencies.pages(for: sessionEpoch).today
             )
         } else if destination == .calendar {
             JarvisCalendarPage(
-                source: chatClient.map(JarvisBackendCalendarSource.init(client:)), language: language,
+                model: sessionDependencies.calendarModel(epoch: sessionEpoch, language: language), language: language,
                 openRequest: $calendarOpenRequest,
                 quickAction: $quickAction
-            ) {
-                await todayModel.refresh(force: true)
+            )
+        } else if destination == .mail, let mailStore = sessionDependencies.mailStore {
+            JarvisMailArea(store: mailStore, language: language, pendingLink: $mailLink) { request in
+                // A confirmation that arrives after Dan left Mail never pulls him into Chat.
+                guard navigation.currentDestination == .mail else { return }
+                chatTurnRecovery.askAboutMail(request, epoch: sessionEpoch)
+                navigate(to: .chat)
             }
         } else if destination == .chat {
             JarvisChatScreen(
@@ -642,6 +711,9 @@ struct ContentView: View {
                 turnRecovery: chatTurnRecovery,
                 sessionEpoch: sessionEpoch,
                 handoff: $chatHandoff,
+                mailName: { sessionDependencies.mailStore?.shownName(of: $0) },
+                onHomeFollowUpRefused: rereadHomeBriefing,
+                page: sessionDependencies.chatPage,
                 onNavigate: { navigate(to: $0) }
             )
         } else if destination == .notes {
@@ -651,7 +723,8 @@ struct ContentView: View {
                 onRetryConfiguration: { notesClient = Self.makeNotesClient(fixtureMode: fixtureMode) },
                 selectedTab: $notesSelectedTab,
                 quickAction: $quickAction,
-                openNotePath: $pendingNotePath
+                openNotePath: $pendingNotePath,
+                memory: sessionDependencies.pages(for: sessionEpoch).notes
             )
         } else if destination == .health {
             JarvisHealthArea(
@@ -670,24 +743,28 @@ struct ContentView: View {
                     navigate(to: .chat)
                 },
                 quickAction: $quickAction,
-                requestedTab: $requestedHealthTab
+                requestedTab: $requestedHealthTab,
+                memory: sessionDependencies.pages(for: sessionEpoch).health
             )
         } else if destination == .usage {
             JarvisUsageArea(
                 client: usageClient,
+                providers: usageProviders,
                 proactiveClient: proactiveClient,
                 language: language,
                 onRetryConfiguration: { remakeInsightsClients() },
                 onOpenProactiveSettings: { openProactiveSettings() },
                 fixedNow: navigationFixtureMode ? JarvisInsightsFixtureTransport.now : nil,
-                opensLiveCheck: usageOpensLiveCheck
+                opensLiveCheck: usageOpensLiveCheck,
+                memory: sessionDependencies.pages(for: sessionEpoch).usage
             )
         } else if destination == .status {
             JarvisStatusArea(
                 client: statusClient,
                 language: language,
                 onRetryConfiguration: { remakeInsightsClients() },
-                fixedNow: navigationFixtureMode ? JarvisInsightsFixtureTransport.now : nil
+                fixedNow: navigationFixtureMode ? JarvisInsightsFixtureTransport.now : nil,
+                memory: sessionDependencies.pages(for: sessionEpoch).status
             )
         } else if destination == .proactive {
             JarvisProactiveArea(
@@ -713,7 +790,8 @@ struct ContentView: View {
                 },
                 selectedTab: $proactiveSelectedTab,
                 liveUpdates: !navigationFixtureMode,
-                fixedNow: navigationFixtureMode ? JarvisInsightsFixtureTransport.now : nil
+                fixedNow: navigationFixtureMode ? JarvisInsightsFixtureTransport.now : nil,
+                memory: sessionDependencies.pages(for: sessionEpoch).proactive
             )
         } else if destination == .softwareFactory {
             JarvisFactoryArea(
@@ -726,7 +804,8 @@ struct ContentView: View {
                     )
                 },
                 previewState: factoryScreenshot?.state,
-                liveUpdatesEnabled: !factoryFixtureMode
+                liveUpdatesEnabled: !factoryFixtureMode,
+                store: sessionDependencies.factory
             )
         } else if destination == .settings {
             JarvisSettingsArea(
@@ -736,11 +815,148 @@ struct ContentView: View {
                 initialPage: $pendingSettingsPage,
                 onOpenProactiveSettings: { openProactiveSettings() },
                 onSignedOut: {
+                    // A sign-in stored since the revoke was answered is not the one signed out.
+                    guard !JarvisComposition.holdsSignIn else { return }
                     NotificationCenter.default.post(name: .jarvisSessionRevoked, object: nil)
                 }
             )
         } else {
             JarvisPlaceholderView(destination: destination, language: language)
+        }
+    }
+
+    /// A page already on screen shows a confirmed change at once; any other page reads when Dan opens it.
+    private func refreshShownPage(after area: ConfirmedWriteLedger.Area) {
+        switch area {
+        case .calendar:
+            // The page on screen reloads for this; a page elsewhere loads anyway when it opens.
+            sessionDependencies.keptCalendarModel?.refreshStamp += 1
+        case .mail:
+            guard navigation.currentDestination == .mail, scenePhase == .active, !backgroundPaused,
+                  !JarvisComposition.accountAccessSuspended, let mail = sessionDependencies.mailStore else { return }
+            mailRefresh?.cancel()
+            // Changes that arrive together are read once. A later one cancels only the wait, never a read under way.
+            mailRefresh = Task {
+                do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+                Task { await mail.activate() }
+            }
+        }
+    }
+
+    /// Signed in, unlocked, in front and with this session's state reset.
+    private var warmsUp: Bool {
+        !fixtureMode && scenePhase == .active && !backgroundPaused && appliedSessionEpoch == sessionEpoch
+    }
+
+    /// Reads the pages Dan opens next, behind the page on screen, so they open on their content. Reads only: nothing is
+    /// marked, sent or downloaded, and a page opened meanwhile reuses the same reads. The Factory starts first and on
+    /// its own; Chat, Calendar and Mail run beside each other, so a slow service never holds back the others, and the
+    /// rest follow one at a time. Leaving the foreground or locking cancels them all. The opening ticks from the
+    /// Calendar read, and each answer says which sources the next opening shows. A Live call goes first: no further
+    /// read begins while Voice has one under way.
+    private func warmUp() async {
+        guard !JarvisComposition.accountAccessSuspended else { return }
+        await JarvisStartPriority.liveCall.clear()
+        guard !Task.isCancelled else { return }
+        async let factoryRead: Void = warmUpFactory()
+        // The launch page draws and starts its own reads first; under the opening there is nothing to draw over.
+        if opening == nil {
+            do { try await Task.sleep(for: .seconds(1)) } catch { return }
+        }
+        await JarvisStartPriority.liveCall.clear()
+        guard !Task.isCancelled, !JarvisComposition.accountAccessSuspended else { return }
+        await JarvisAppCache.bindIfNeeded()
+        let epoch = sessionEpoch
+        let chat = sessionDependencies.chatPage.model(epoch: epoch) {
+            JarvisChatModel(
+                client: chatClient, fixtureMode: fixtureMode, startupError: startupError,
+                turnRecovery: chatTurnRecovery, sessionEpoch: epoch, onHomeFollowUpRefused: rereadHomeBriefing
+            )
+        }
+        let calendar = sessionDependencies.calendarModel(epoch: epoch, language: language)
+        let mail = sessionDependencies.mailStore
+        // Taken before the reads, so an answer after sign-out or another sign-in records nothing.
+        let account = JarvisOpeningEvidence.account
+        async let chatRead: Void = warmUpChat(chat, account: account)
+        async let calendarRead: Void = warmUpCalendar(calendar, account: account)
+        async let mailRead: Void = warmUpMail(mail, account: account)
+        // Once Chat is ready a slow mailbox or calendar need not hold up the remaining serial reads.
+        // Their opening evidence, cancellation and ownership stay with those models.
+        await chatRead
+        guard !Task.isCancelled, !JarvisComposition.accountAccessSuspended else { return }
+        await warmUpRest()
+        _ = await (calendarRead, mailRead, factoryRead)
+        guard !Task.isCancelled else { return }
+        sessionDependencies.warmedEpoch = epoch
+    }
+
+    private func warmUpFactory() async {
+        await sessionDependencies.factory.prepareForDisplay(client: factoryClient)
+    }
+
+    /// The other everyday pages, one read at a time so they never compete with the first ones. Notes reads again on
+    /// every visit, so only a missing copy is fetched; Settings and Proactive only when no longer fresh.
+    private func warmUpRest() async {
+        if let notesClient {
+            await prefetch(.notes, scope: "graph", onlyIfMissing: true) { _ in
+                .modified(try await notesClient.graph(), validator: nil)
+            }
+            await prefetch(.notes, scope: "tree", onlyIfMissing: true) {
+                try await notesClient.fetchFolderTree(validator: $0)
+            }
+        }
+        if let settingsClient {
+            await prefetch(.settings) { try await settingsClient.fetchSettings(validator: $0) }
+        }
+        if let proactiveClient {
+            await prefetch(.proactive, scope: "status") { try await proactiveClient.fetchStatus(validator: $0) }
+            await prefetch(.proactive, scope: "items") { try await proactiveClient.fetchItems(validator: $0) }
+        }
+    }
+
+    /// Fills the cache entry a page reads, under the same key and type. The page itself shows any failure.
+    private func prefetch<Value: Codable & Sendable & Equatable>(
+        _ kind: JarvisRepositoryKind, scope: String = "", onlyIfMissing: Bool = false,
+        fetch: @escaping JarvisRepository<Value>.Fetch
+    ) async {
+        guard !Task.isCancelled, !JarvisComposition.accountAccessSuspended else { return }
+        await JarvisStartPriority.liveCall.clear()
+        guard !Task.isCancelled, !JarvisComposition.accountAccessSuspended else { return }
+        let repository = await JarvisAppCache.repository(kind, scope: scope, fetch: fetch)
+        if onlyIfMissing, await repository.cachedValue() != nil { return }
+        _ = await repository.resolve()
+    }
+
+    private func warmUpChat(_ chat: JarvisChatModel, account: String) async {
+        await chat.prepareForDisplay()
+        if chat.hasReadHistory { JarvisOpeningEvidence.record(.chats, connected: true, account: account) }
+    }
+
+    private func warmUpCalendar(_ calendar: JarvisCalendarModel, account: String) async {
+        guard calendar.source != nil else {
+            opening?.step(.calendar, .unavailable)
+            return
+        }
+        await calendar.prepareForDisplay {
+            if calendar.openingStatus == .disabled {
+                JarvisOpeningEvidence.record(.calendar, connected: false, account: account)
+            } else if calendar.state == .loaded {
+                JarvisOpeningEvidence.record(.calendar, connected: true, account: account)
+            }
+            guard let status = calendar.openingStatus else { return }
+            // Count only when the open view holds today and all of it.
+            let count = calendar.window.contains(Date()) && !calendar.truncated
+                ? calendar.entries(on: Date()).count : nil
+            opening?.step(.calendar, status, count: count)
+        }
+    }
+
+    private func warmUpMail(_ mail: JarvisMailStore?, account: String) async {
+        guard let mail else { return }
+        JarvisBadges.shared.watch(mail: mail)
+        await mail.prepareForDisplay()
+        if let connected = mail.openingConnection {
+            JarvisOpeningEvidence.record(.mail, connected: connected, account: account)
         }
     }
 
@@ -783,6 +999,7 @@ struct ContentView: View {
 
     private func openNotification(_ notification: JarvisNotificationTarget) {
         alertRequest = nil
+        sessionDependencies.chatPage.existingModel(epoch: sessionEpoch)?.discardPreparedHistory()
         switch notification {
         case .proactive(let itemID):
             openProactiveNotification(itemID: itemID)
@@ -942,6 +1159,7 @@ struct ContentView: View {
     }
 
     private func openLiveUsage() {
+        shell.dismissSearch()
         usageOpensLiveCheck = true
         voiceModel.dismissLiveUsageCheck()
         // Back from Usage must not land on the Voice screen, where opening it again would start another call.
@@ -974,10 +1192,8 @@ struct ContentView: View {
             openingProactiveItemID = nil
         }
         if previous == .notes && destination != .notes {
-            notesSelectedTab = .notes
             pendingNotePath = nil
         }
-        if previous == .proactive && destination != .proactive { proactiveSelectedTab = .log }
         if previous == .usage && destination != .usage { usageOpensLiveCheck = false }
         if previous == .health && destination != .health { requestedHealthTab = nil }
         if destination == .voice {
@@ -990,6 +1206,7 @@ struct ContentView: View {
         } else if previous == .voice {
             // Minimising keeps the Voice carousel in the session, not in the destination's sheet.
             if voiceModel.isSessionActive { voiceModel.minimize() }
+            voiceModel.releaseStartPriority()
         }
         if navigationFixtureMode {
             switch destination {
@@ -1148,7 +1365,6 @@ struct ContentView: View {
                     synced: JarvisSyncedWorkoutSource(client: health)
                 )
             }
-            if let notes { dependencies.calendar = notes.calendarSource }
         }
         return dependencies
     }
@@ -1196,35 +1412,123 @@ struct ContentView: View {
 
     @MainActor
     private final class SessionDependencies: ObservableObject {
+        @MainActor final class Pages {
+            let today = JarvisTodayScreen.Memory()
+            let proactive = JarvisProactiveArea.Memory()
+            let notes = JarvisNotesPageMemory()
+            let health = JarvisHealthPageMemory()
+            let workspaces = WorkspacesView.Memory()
+            let usage = JarvisUsageArea.Memory()
+            let status = JarvisStatusArea.Memory()
+        }
+
+        private var keptPages: (epoch: Int, pages: Pages)?
+        private let pageDrafts: JarvisPageDraftRecovery<JarvisTaskDraft>?
+        private var accessChanges: AnyCancellable?
+
+        func pages(for epoch: Int) -> Pages {
+            if let keptPages, keptPages.epoch == epoch { return keptPages.pages }
+            let pages = Pages()
+            guard !JarvisComposition.accountAccessSuspended, (keptPages?.epoch ?? epoch) <= epoch else { return pages }
+            if let drafts = pageDrafts?.take(for: epoch) {
+                pages.today.composer = ComposerDraft(text: drafts.home)
+                if let task = drafts.task {
+                    pages.notes.tasks.restoreDraft(
+                        task, createUnconfirmed: drafts.createUnconfirmed, adding: drafts.adding
+                    )
+                }
+            }
+            keptPages = (epoch, pages)
+            return pages
+        }
+
+        private func suspendPages() {
+            guard let keptPages else { return }
+            let tasks = keptPages.pages.notes.tasks
+            pageDrafts?.suspend(
+                epoch: keptPages.epoch, home: keptPages.pages.today.composer.text,
+                task: tasks.draft, createUnconfirmed: tasks.createUnconfirmed, adding: tasks.add.attempt
+            )
+            self.keptPages = nil
+        }
+
         let chatClient: JarvisClient?
         let startupError: String?
         let settingsClient: JarvisSettingsClient?
         let workspaceRuntime: WorkspaceRuntime
         let todayModel: JarvisTodayModel
+        /// Lives above the Mail page, so its folder, open draft and sends survive visits elsewhere.
+        let mailStore: JarvisMailStore?
+        /// Chat's conversation and reading place, kept while Dan is elsewhere.
+        let chatPage = JarvisChatPageState()
+        /// Confirmed Calendar and Mail writes from Chat and Voice.
+        let receipts: JarvisWriteReceipts
+        /// Calendar's model, kept so a return shows the same view and events at once.
+        private var calendar: (epoch: Int, language: JarvisAppLanguage, model: JarvisCalendarModel)?
+        /// The session whose next pages have been read ahead.
+        var warmedEpoch: Int?
         /// Home observes this itself; forwarding its changes would redraw every page.
         let delivery = FactoryDeliveryHomeModel()
+        /// Observed by the Factory page alone, and kept so a return finds the same project and rows.
+        let factory = JarvisFactoryStore()
         private var workspaceRuntimeChange: AnyCancellable?
-        private var todayModelChange: AnyCancellable?
 
         init(
             chatClient: JarvisClient?,
+            pageDrafts: JarvisPageDraftRecovery<JarvisTaskDraft>?,
             startupError: String?,
             settingsClient: JarvisSettingsClient?,
             workspaceRuntime: WorkspaceRuntime,
             todayModel: JarvisTodayModel
         ) {
             self.chatClient = chatClient
+            self.pageDrafts = pageDrafts
             self.startupError = startupError
             self.settingsClient = settingsClient
             self.workspaceRuntime = workspaceRuntime
             self.todayModel = todayModel
+            self.mailStore = chatClient.map {
+                JarvisMailStore(backend: JarvisMailBackend(client: $0),
+                                snapshots: JarvisMailCacheSnapshots(cache: JarvisAppCache.shared),
+                                drafts: JarvisMailDraftFiles())
+            }
+            receipts = JarvisWriteReceipts(mailStore: mailStore)
+            chatPage.receipts = receipts
             let publisher = objectWillChange
+            accessChanges = NotificationCenter.default.publisher(for: .jarvisAccountAccessChanged)
+                .sink { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        if JarvisComposition.accountAccessSuspended { self?.suspendPages() }
+                    }
+                }
             workspaceRuntimeChange = workspaceRuntime.objectWillChange.sink { _ in publisher.send() }
-            todayModelChange = todayModel.objectWillChange.sink { _ in publisher.send() }
+            workspaceRuntime.onToolActivity = { [weak receipts = self.receipts] tool in receipts?.observe(tool) }
+        }
+
+        func calendarModel(epoch: Int, language: JarvisAppLanguage) -> JarvisCalendarModel {
+            if let calendar, calendar.epoch == epoch, calendar.language == language { return calendar.model }
+            let model = JarvisCalendarModel(
+                source: chatClient.map(JarvisBackendCalendarSource.init(client:)), language: language,
+                calendar: JarvisHealthSyncWindow.calendar, onChanged: { await JarvisAppCache.invalidateAll(.calendar) }
+            )
+            calendar = (epoch, language, model)
+            return model
+        }
+
+        /// Calendar's model if one was made this session.
+        var keptCalendarModel: JarvisCalendarModel? { calendar?.model }
+
+        /// Drops what an earlier session kept.
+        func releaseContent(otherThan epoch: Int) {
+            if keptPages?.epoch != epoch { keptPages = nil }
+            receipts.reset()
+            if chatPage.existingModel(epoch: epoch) == nil { chatPage.reset() }
+            if calendar?.epoch != epoch { calendar = nil }
         }
 
         static func make(
             injectedClient: JarvisClient?,
+            pageDrafts: JarvisPageDraftRecovery<JarvisTaskDraft>?,
             fixtureMode: Bool,
             calendarChangeFixture: Bool,
             emptyActivity: Bool,
@@ -1273,6 +1577,7 @@ struct ContentView: View {
             )
             return SessionDependencies(
                 chatClient: resolvedClient,
+                pageDrafts: pageDrafts,
                 startupError: resolvedStartupError,
                 settingsClient: resolvedSettingsClient,
                 workspaceRuntime: workspaceRuntime,
@@ -1351,6 +1656,125 @@ private struct JarvisWindowInsetsReader: UIViewRepresentable {
                                           bottom: insets.bottom, trailing: insets.right))
             }
         }
+    }
+}
+
+/// The minimised call above the navigation on pages without a composer, or the notice left when it stopped there.
+private struct JarvisShellCallDock: View {
+    let model: VoiceScreenModel
+    let callRows: JarvisCallDockOwnership
+    let onRestore: () -> Void
+    let onOpenVoice: () -> Void
+
+    var body: some View {
+        VStack(spacing: JarvisChatScreenMetrics.chatComposerSpacing) {
+            if callRows.showsBar {
+                VoiceMiniBar(model: model, onRestore: onRestore)
+            }
+            // A call that stopped while minimised leaves its notice in the bar's place, and a Live call that ended on
+            // a fault leaves its usage check beside it.
+            if callRows.showsNotice {
+                VoiceStoppedNotice(model: model, announces: !callRows.isTakenOver, onOpen: onOpenVoice)
+                LiveUsageNotice(model: model)
+            }
+        }
+        .jarvisPadding(.horizontal, .large)
+    }
+}
+
+/// The minimised call and the stopped-call notice, stacked above whatever the page keeps at its bottom (#2994). It
+/// measures where the shell ends, tells pages where the dock begins and lets other notices rise above it.
+private struct JarvisShellCallDockPlacement: View {
+    let shell: JarvisShellModel
+    let model: VoiceScreenModel
+    let callRows: JarvisCallDockOwnership
+    let safeAreaBottom: CGFloat
+    let isKeyboardVisible: Bool
+    let onRestore: () -> Void
+    let onOpenVoice: () -> Void
+    @Environment(\.jarvisTheme) private var theme
+    @State private var height: CGFloat = 0
+    @State private var shellBottom: CGFloat = 0
+
+    var body: some View {
+        let isShown = callRows.showsBar || callRows.showsNotice
+        let layout = JarvisCallDockLayout(
+            height: isShown ? Double(height) : 0, shellBottom: Double(shellBottom),
+            safeAreaBottom: Double(safeAreaBottom), navigationHeight: Double(JarvisShellMetrics.navHeight),
+            isKeyboardVisible: isKeyboardVisible, panelTops: shell.dockEdges.values.map { Double($0) },
+            gap: Double(theme.spacing.small)
+        )
+        // Pages under search keep the room they had, so nothing moves behind it.
+        let pageDockTop = shell.isSearchPresented ? shell.callDockTop : layout.top.map { CGFloat($0) }
+        ZStack {
+            Color.clear.allowsHitTesting(false)
+            if isShown {
+                JarvisShellCallDock(model: model, callRows: callRows, onRestore: onRestore, onOpenVoice: onOpenVoice)
+                    .onGeometryChange(for: CGFloat.self, of: { $0.size.height }, action: { height = $0 })
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                    .padding(.bottom, CGFloat(layout.bottomPadding))
+            }
+        }
+        .onGeometryChange(for: CGFloat.self, of: { $0.frame(in: .global).maxY }, action: { shellBottom = $0 })
+        .onChange(of: pageDockTop, initial: true) { _, top in shell.callDockTop = top }
+        .onChange(of: layout, initial: true) { _, layout in
+            shell.callDockHeight = layout.top == nil ? 0 : height
+            JarvisBottomStack.shared.height = CGFloat(layout.stackHeight)
+        }
+        .onDisappear { JarvisBottomStack.shared.height = 0 }
+    }
+}
+
+/// Global Search and, above it, the minimised call or its notice. While search is open they are one modal layer, so
+/// VoiceOver reaches the call while the page is covered.
+private struct JarvisShellSearchLayer: View {
+    let shell: JarvisShellModel
+    let model: VoiceScreenModel
+    let callRows: JarvisCallDockOwnership
+    let safeAreaBottom: CGFloat
+    let isKeyboardVisible: Bool
+    let isCallHidden: Bool
+    let notesClient: JarvisNotesClient?
+    let onOpen: (JarvisDestination) -> Void
+    let onAsk: (String) -> Void
+    let onRestore: () -> Void
+    let onOpenVoice: () -> Void
+
+    var body: some View {
+        ZStack {
+            if shell.isSearchPresented {
+                JarvisSearchResultsOverlay(
+                    shell: shell,
+                    bottomInset: isKeyboardVisible ? 0 : safeAreaBottom + JarvisShellMetrics.navHeight,
+                    notesClient: notesClient,
+                    onOpen: { destination in
+                        shell.dismissSearch()
+                        onOpen(destination)
+                    },
+                    onAsk: { text in
+                        shell.dismissSearch()
+                        onAsk(text)
+                    }
+                )
+                .transition(.opacity)
+            }
+            // Above the search too, so the call stays in reach between the results and the field.
+            JarvisShellCallDockPlacement(
+                shell: shell, model: model, callRows: callRows, safeAreaBottom: safeAreaBottom,
+                isKeyboardVisible: isKeyboardVisible,
+                onRestore: {
+                    shell.dismissSearch()
+                    onRestore()
+                },
+                onOpenVoice: {
+                    shell.dismissSearch()
+                    onOpenVoice()
+                }
+            )
+            .accessibilityHidden(isCallHidden)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityAddTraits(shell.isSearchPresented ? .isModal : [])
     }
 }
 

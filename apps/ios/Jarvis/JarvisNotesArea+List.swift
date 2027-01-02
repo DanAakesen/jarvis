@@ -38,18 +38,19 @@ extension JarvisNotesArea {
     }
 
     /// The folders and notes of the open level. Manual sort keeps the owner's folder order; otherwise by name.
-    private var browseLevel: (folders: [JarvisNoteFolderTarget], notes: [VaultNoteSummary]) {
-        var level = JarvisNotesGrouping.level(selectedFolder, notes: listNotes, directories: tree?.directories ?? [])
+    private func browseLevel(_ notes: [VaultNoteSummary]) -> (folders: [JarvisNoteFolderTarget], notes: [VaultNoteSummary]) {
+        var level = JarvisNotesGrouping.level(selectedFolder, notes: notes, directories: tree?.directories ?? [])
         if noteSort == .manual {
-            let order = childFolders.map(\.path)
-            level.folders.sort { (order.firstIndex(of: $0.path) ?? Int.max) < (order.firstIndex(of: $1.path) ?? Int.max) }
+            let order = Dictionary(childFolders.enumerated().map { ($0.element.path, $0.offset) }, uniquingKeysWith: { first, _ in first })
+            level.folders.sort { (order[$0.path] ?? Int.max) < (order[$1.path] ?? Int.max) }
         }
         return level
     }
 
     /// The pinned notes in the owner's pin order, drawn as tiles at the top of the list.
-    private var pinnedTiles: [JarvisPinnedTileItem] {
-        let known = Dictionary(listNotes.map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
+    private func pinnedTiles(_ notes: [VaultNoteSummary]) -> [JarvisPinnedTileItem] {
+        guard !pinnedPaths.isEmpty else { return [] }
+        let known = Dictionary(notes.map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
         return pinnedPaths.map { path in
             let title = (known[path] ?? pinnedSummaries[path])?.title ?? ""
             return JarvisPinnedTileItem(path: path, title: title.isEmpty ? JarvisNoteTitle.fileTitle(path: path) : title)
@@ -60,9 +61,9 @@ extension JarvisNotesArea {
 
     var notesListPage: some View {
         let notes = listNotes
-        let level = browseLevel
+        let level = browseLevel(notes)
         let atRoot = selectedFolder.isEmpty
-        let tiles = atRoot ? pinnedTiles : []
+        let tiles = atRoot ? pinnedTiles(notes) : []
         let tiled = Set(tiles.map(\.path))
         // At the top the pinned notes are tiles, so their rows are not repeated below them.
         let groups = JarvisNotesGrouping.groups(
@@ -74,7 +75,7 @@ extension JarvisNotesArea {
             LazyVStack(alignment: .leading, spacing: theme.spacing.medium) {
                 // Each section is its own type (#2454): as one type the list exceeded the main-thread stack guard.
                 if !atRoot { folderTrail.jarvisTypeBoundary() }
-                if !noteDrafts.isEmpty { draftsSection.jarvisTypeBoundary() }
+                if !noteDrafts.isEmpty { draftsSection(notes).jarvisTypeBoundary() }
                 if loadError != nil, !notes.isEmpty { listProblem.jarvisTypeBoundary() }
                 if isLoading {
                     loadingRows.jarvisTypeBoundary()
@@ -94,6 +95,7 @@ extension JarvisNotesArea {
                     : CGFloat(NoteSpace.s6)
             )
         }
+        .jarvisRememberScroll(memory.scroll, key: selectedFolder, ready: graph != nil || directoryNotes[selectedFolder] != nil)
         .refreshable { await loadSelectedTab(force: true) }
         .task(id: "\(selectedFolder)|\(graph == nil && failedReads.contains(.graph))") { await loadFallbackDirectories() }
         .accessibilityIdentifier("notes.scroll")
@@ -197,10 +199,10 @@ extension JarvisNotesArea {
     /// One line saying how many changes are waiting, and the drafts that have no row in the list: notes that exist only
     /// as a draft so far, and edits of a note the list does not show (deleted elsewhere). A note that is in the list
     /// carries its own mark.
-    private var draftsSection: some View {
+    private func draftsSection(_ notes: [VaultNoteSummary]) -> some View {
         VStack(alignment: .leading, spacing: theme.spacing.medium) {
             JarvisStatusBanner(systemImage: "clock.arrow.circlepath", title: copy.changesWaiting(noteDrafts.count))
-            let listed = Set(listNotes.map(\.path))
+            let listed = Set(notes.map(\.path))
             let listLoaded = graph != nil || !directoryNotes.isEmpty
             let fresh = noteDrafts.filter { $0.isNew || (!listed.contains($0.key) && (listLoaded || $0.needsOwner)) }
             if !fresh.isEmpty {
@@ -410,7 +412,8 @@ extension JarvisNotesArea {
             .padding(.horizontal, theme.spacing.large)
             .padding(
                 .bottom,
-                showsNotesFloatingActions
+                // A shown call dock already stands above the floating buttons.
+                showsNotesFloatingActions && shell?.callDockTop == nil
                     ? theme.size.touchTarget + theme.spacing.small + CGFloat(NoteSpace.s2)
                     : CGFloat(NoteSpace.s2)
             )

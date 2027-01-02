@@ -1,18 +1,18 @@
 import Foundation
 
-/// When the Watch app goes back to the glance on its own. The wrist drops, the Watch dims, and when the person
-/// looks again after `idleInterval` of not looking, Jarvis shows the glance instead of whatever page was left open,
-/// unless something is still going on there. It only decides at the moment of waking: it keeps no timer and holds
-/// nothing awake, so the system's own return to the clock is never fought.
+/// When the Watch app goes back to Home on its own. The wrist drops, the Watch dims, and when the person looks again
+/// after `idleInterval` of not looking, Jarvis shows Home instead of whatever page was left open, unless something is
+/// still going on there. It only decides at the moment of waking: it keeps no timer and holds nothing awake, so the
+/// system's own return to the clock is never fought.
 ///
 /// A destination that something else chose (a complication or notification link, a reply opened from a
 /// notification) always wins: `receivedDestination()` cancels the return, whichever of the link and the wake comes
 /// first. Pure and Foundation-only; the Watch app feeds it the scene's attention and what is going on.
 public struct WatchGlanceReturn: Equatable, Sendable {
-    /// How long Jarvis must have been out of sight before the next wake returns to the glance.
+    /// How long Jarvis must have been out of sight before the next wake returns to Home.
     public static let idleInterval: TimeInterval = 120
 
-    /// What is going on in the app that a return to the glance would cut off. Any one of them keeps the page.
+    /// What is going on in the app that a return to Home would cut off. Any one of them keeps the page.
     public struct Blockers: OptionSet, Equatable, Sendable {
         public let rawValue: Int
         public init(rawValue: Int) { self.rawValue = rawValue }
@@ -43,9 +43,9 @@ public struct WatchGlanceReturn: Equatable, Sendable {
         case returnToGlance
     }
 
-    /// A link to the glance at its top (the Jarvis orb complication) can arrive at any moment, so it answers to the
-    /// same blockers as the wake: a page with work in progress stays as it is and the person finds it again. From Home
-    /// itself there is no page to cut off, so the glance scrolls to its top whatever is going on.
+    /// A link to Home at its top can arrive at any moment, so it answers to the same blockers as the wake: a page with
+    /// work in progress stays as it is and the person finds it again. From Home itself there is no page to cut off, so
+    /// Home scrolls to its top whatever is going on.
     public static func glanceLink(blockers: Blockers, isOnHome: Bool) -> Decision {
         isOnHome || blockers.isEmpty ? .returnToGlance : .stay
     }

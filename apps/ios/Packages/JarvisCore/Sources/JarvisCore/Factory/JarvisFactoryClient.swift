@@ -14,7 +14,7 @@ public struct FactoryBoardUpdate: Codable, Equatable, Sendable {
 }
 
 public final class JarvisFactoryClient: Sendable {
-    private let client: JarvisClient
+    let client: JarvisClient
 
     public init(client: JarvisClient) {
         self.client = client
@@ -36,12 +36,15 @@ public final class JarvisFactoryClient: Sendable {
         }
     }
 
+    /// Board and overview reads take over 20 s at the 95th percentile, longer on a weak network.
+    public static let readTimeout: Duration = .seconds(60)
+
     public func fetchBoard(projectId: String, validator: String?) async throws -> JarvisFetchResult<FactoryBoard> {
         guard isValidFactoryID(projectId) else { throw JarvisFactoryClientError.invalidRequest }
         return try await client.conditionalGet(
             path: ["factory", "board"],
             queryItems: [URLQueryItem(name: "project", value: projectId)],
-            validator: validator
+            validator: validator, timeout: Self.readTimeout, limitToConfiguredTimeout: false
         ) { try Self.parseBoard($0, projectId: projectId) }
     }
 
@@ -49,13 +52,27 @@ public final class JarvisFactoryClient: Sendable {
     /// still spares the body when nothing changed.
     public func fetchOverview(projectId: String, validator: String?) async throws -> JarvisFetchResult<FactoryOverview> {
         guard isValidFactoryID(projectId) else { throw JarvisFactoryClientError.invalidRequest }
-        return try await client.conditionalGet(
+        let result = try await client.conditionalGet(
             path: ["factory", "overview"],
-            // `include=tests` adds which of Needs Dan waits for a test; older servers ignore it.
-            queryItems: [URLQueryItem(name: "project", value: projectId), URLQueryItem(name: "include", value: "tests")],
-            validator: validator
+            // `include=tests` adds which of Needs Dan waits for a test and `verdicts=1` the test revision, verdict
+            // and breakdowns (#2946); older servers ignore both.
+            queryItems: [
+                URLQueryItem(name: "project", value: projectId), URLQueryItem(name: "include", value: "tests"),
+                URLQueryItem(name: "verdicts", value: "1"),
+            ],
+            // Asks for every device a test must be tried on (#2970); older servers ignore it.
+            headers: ["X-Jarvis-Test-Devices": "1"],
+            validator: validator, timeout: Self.readTimeout, limitToConfiguredTimeout: false
         ) { try Self.parseOverview($0, projectId: projectId) }
+        // Dan's feedback is not kept on disk, so a "not modified" answer could not give it back.
+        if case .modified(let overview, _) = result, overview.items.contains(where: { $0.testFeedback != nil }) {
+            return .modified(overview, validator: nil)
+        }
+        return result
     }
+
+    /// One cache entry per representation, so a copy stored without the queue sections is never revalidated as current.
+    public static func overviewCacheScope(_ projectId: String) -> String { "overview-queue:\(projectId)" }
 
     static func parseOverview(_ response: HTTPResponse, projectId: String) throws -> FactoryOverview {
         guard response.statusCode == 200,
@@ -411,11 +428,14 @@ public final class JarvisFactoryClient: Sendable {
         return catalogue.deployments
     }
 
-    public func releases(projectId: String) async throws -> FactoryReleaseView {
+    /// `deferringHistory` asks for the release rows at once; the commit history may then follow as `historyPending`
+    /// (#2999). A server without that ignores it and answers in full.
+    public func releases(projectId: String, deferringHistory: Bool = false) async throws -> FactoryReleaseView {
         guard isValidFactoryID(projectId) else { throw JarvisFactoryClientError.invalidRequest }
         let response = try await client.performAuthenticatedRequest(
             method: .get,
             path: ["factory", "projects", projectId, "releases"],
+            queryItems: deferringHistory ? [URLQueryItem(name: "history", value: "defer")] : [],
             idempotent: true
         )
         guard response.statusCode == 200,
@@ -429,6 +449,58 @@ public final class JarvisFactoryClient: Sendable {
             throw JarvisFactoryClientError.invalidResponse
         }
         return view
+    }
+
+    /// The Releases timeline (#3005), newest page first; `before` asks for older releases. A server without it
+    /// answers 404.
+    public func releaseTimeline(projectId: String, before: String? = nil) async throws -> FactoryReleaseTimeline {
+        guard isValidFactoryID(projectId), before.map(Self.isValidPointID) != false else {
+            throw JarvisFactoryClientError.invalidRequest
+        }
+        let response = try await client.performAuthenticatedRequest(
+            method: .get,
+            path: ["factory", "projects", projectId, "release-timeline"],
+            queryItems: before.map { [URLQueryItem(name: "before", value: $0)] } ?? [],
+            idempotent: true, timeout: Self.readTimeout, limitToConfiguredTimeout: false
+        )
+        guard response.statusCode == 200,
+              response.body.count <= Self.maximumResponseBytes,
+              let timeline = try? JSONDecoder().decode(FactoryReleaseTimeline.self, from: response.body),
+              timeline.project.id == projectId,
+              timeline.days.reduce(0, { $0 + $1.points.count }) <= 500 else {
+            throw JarvisFactoryClientError.invalidResponse
+        }
+        return timeline
+    }
+
+    /// What one release, or Now, moved and carried; `offset` asks for later items.
+    public func releaseTimelineDetail(
+        projectId: String, pointId: String, offset: Int = 0
+    ) async throws -> FactoryTimelineDetail {
+        guard isValidFactoryID(projectId), Self.isValidPointID(pointId), offset >= 0 else {
+            throw JarvisFactoryClientError.invalidRequest
+        }
+        let response = try await client.performAuthenticatedRequest(
+            method: .get,
+            path: ["factory", "projects", projectId, "release-timeline", pointId],
+            queryItems: offset > 0 ? [URLQueryItem(name: "offset", value: String(offset))] : [],
+            idempotent: true, timeout: Self.readTimeout, limitToConfiguredTimeout: false
+        )
+        guard response.statusCode == 200,
+              response.body.count <= Self.maximumResponseBytes,
+              let detail = try? JSONDecoder().decode(FactoryTimelineDetail.self, from: response.body),
+              detail.project.id == projectId,
+              detail.items.count <= 5_000 else {
+            throw JarvisFactoryClientError.invalidResponse
+        }
+        return detail
+    }
+
+    public static func releaseTimelineCacheScope(_ projectId: String) -> String { "release-timeline:\(projectId)" }
+
+    /// The server's point ids are opaque; they only may not reshape the path.
+    static func isValidPointID(_ id: String) -> Bool {
+        id != "." && id != ".." && id.range(of: #"^[A-Za-z0-9._:~=+-]{1,200}$"#, options: .regularExpression) != nil
     }
 
     /// `onConnected` runs once the stream is open, so the caller can tell an established connection from a failed
@@ -567,7 +639,7 @@ public final class JarvisFactoryClient: Sendable {
     }
 
     private static let maximumReplayBatchSize = 100
-    private static let maximumResponseBytes = 1024 * 1024
+    static let maximumResponseBytes = 1024 * 1024
     private static let maximumEventBytes = 64 * 1024
 
     private static func decode<Value: Decodable>(_ type: Value.Type, from value: String) throws -> Value {

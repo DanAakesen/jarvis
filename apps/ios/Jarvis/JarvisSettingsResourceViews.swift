@@ -117,6 +117,7 @@ struct JarvisMemorySettingsView: View {
     @State private var selectedMemory: JarvisMemoryItem?
     @State private var loadGeneration = 0
     @State private var loadedQuery: String?
+    @State private var readingQuery: String?
 
     private var currentQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var showsCurrentResults: Bool { loadedQuery == currentQuery }
@@ -130,7 +131,9 @@ struct JarvisMemorySettingsView: View {
             // Search sits in the list: the page has no system navigation bar to hold it (#2436).
             JarvisSearchField(placeholder: copy(.memorySearch), text: $query, identifier: "settings.memory.search",
                               clearTitle: "Clear search")
-                .onSubmit { Task { await load(reset: true, force: true) } }
+                .onSubmit {
+                    if readingQuery != currentQuery { Task { await load(reset: true) } }
+                }
             if let error {
                 Text(error).foregroundStyle(JarvisStatusRole.failure.color)
             }
@@ -173,7 +176,7 @@ struct JarvisMemorySettingsView: View {
         .listStyle(.insetGrouped)
         .jarvisPageBackground()
         .jarvisPushedPage(title: copy(.memoryRow))
-        .onChange(of: query) { _, _ in
+        .onChange(of: currentQuery) { _, _ in
             loading = true
             loadingMore = false
             error = nil
@@ -183,8 +186,9 @@ struct JarvisMemorySettingsView: View {
         .onReceive(NotificationCenter.default.publisher(for: .jarvisMemoryChanged)) { _ in
             Task { await load(reset: true, force: true) }
         }
-        .task(id: query) {
-            if hasLoaded {
+        .task(id: currentQuery) {
+            let generation = loadGeneration
+            if !currentQuery.isEmpty {
                 do {
                     try await Task.sleep(for: .milliseconds(250))
                     try Task.checkCancellation()
@@ -192,9 +196,11 @@ struct JarvisMemorySettingsView: View {
                     return
                 }
             }
+            // Return, pull-to-refresh or a saved edit may have already started this read.
+            guard !Task.isCancelled, loadGeneration == generation else { return }
             await load(reset: true)
         }
-        .onDisappear { loadGeneration += 1; loading = false; loadingMore = false }
+        .onDisappear { loadGeneration += 1; readingQuery = nil; loading = false; loadingMore = false }
         .sheet(item: $selectedMemory) { memory in
             NavigationStack {
                 JarvisMemoryEditorView(
@@ -232,17 +238,18 @@ struct JarvisMemorySettingsView: View {
         loadGeneration += 1
         let generation = loadGeneration
         let requestedQuery = currentQuery
+        readingQuery = reset ? requestedQuery : nil
         let requestedOffset = reset ? 0 : nextOffset
         let previousItems = reset ? [] : memories
         defer {
             if loadGeneration == generation {
+                readingQuery = nil
                 loading = false
                 loadingMore = false
             }
         }
         guard let client else {
             error = copy(.unavailable)
-            loading = false
             return
         }
         if reset {
@@ -274,9 +281,6 @@ struct JarvisMemorySettingsView: View {
                 error = copy(.loadFailed)
                 onFailure(failure)
             }
-        }
-        if loadGeneration == generation {
-            loading = false
         }
     }
 }
@@ -389,7 +393,6 @@ private struct JarvisMemoryEditorView: View {
         loading = true
         error = nil
         guard let client else {
-            loading = false
             error = copy(.unavailable)
             return
         }
@@ -601,7 +604,6 @@ struct JarvisTargetsSettingsView: View {
         guard let client else {
             loadFailed = true
             error = copy(.unavailable)
-            loading = false
             return
         }
         loading = true
@@ -735,7 +737,6 @@ struct JarvisHealthCredentialView: View {
         defer { if loadGeneration == generation { loading = false } }
         guard let client else {
             error = copy(.unavailable)
-            loading = false
             return
         }
         loading = true

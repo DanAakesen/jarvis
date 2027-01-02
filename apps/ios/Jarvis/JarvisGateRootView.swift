@@ -6,8 +6,9 @@ import UIKit
 private enum JarvisGateRootMetrics {
     static let gateBackgroundBlurRadius: CGFloat = 36
     static let gateStateFadeDuration: Double = 0.3
-    static let openingFadeDuration: Double = 0.3
-    static let openingReducedFadeDuration: Double = 0.15
+    /// The opening's page leaving as the particles burst into Home, or at once on a skip.
+    static let openingRevealDuration: Double = 0.45
+    static let openingSkipRevealDuration: Double = 0.2
 }
 
 /// A widget, control or Live Activity link that has passed the gate. Each one is distinct, so the same link twice
@@ -37,11 +38,13 @@ private enum JarvisGatePresentation: Equatable {
     case unlocked
 }
 
-private extension JarvisAppLanguage {
+extension JarvisAppLanguage {
     static var current: JarvisAppLanguage {
         .default
     }
+}
 
+private extension JarvisAppLanguage {
     func text(_ key: JarvisNotesLocalizationKey) -> String {
         JarvisNotesLocalization.string(key, language: self)
     }
@@ -106,7 +109,7 @@ private final class JarvisGateOverlay {
         }
         if let window {
             window.isPrivacyCover = model.presentation == .unlocked
-            window.isUserInteractionEnabled = model.shouldCoverContent
+            window.isUserInteractionEnabled = model.blocksTouches
             window.overrideUserInterfaceStyle = Self.interfaceStyle
             return
         }
@@ -118,8 +121,8 @@ private final class JarvisGateOverlay {
         let overlay = JarvisGateOverlayWindow(windowScene: scene)
         overlay.isPrivacyCover = model.presentation == .unlocked
         overlay.overrideUserInterfaceStyle = Self.interfaceStyle
-        // While the opening fades out over a ready Home, touches pass through to it.
-        overlay.isUserInteractionEnabled = model.shouldCoverContent
+        // Once Home is usable, touches pass through to it.
+        overlay.isUserInteractionEnabled = model.blocksTouches
         overlay.windowLevel = .alert + 1
         let host = UIHostingController(
             rootView: JarvisGateOverlayView(model: model)
@@ -133,9 +136,9 @@ private final class JarvisGateOverlay {
     }
 }
 
-/// The cold-start opening screen's life: shown, fading out over Home, then gone for the rest of the process.
+/// The cold-start opening screen's life: shown, then gone for the rest of the process.
 private enum JarvisOpeningState: Equatable {
-    case visible, fading, finished
+    case visible, finished
 }
 
 @MainActor
@@ -147,7 +150,14 @@ private final class JarvisGateModel: ObservableObject {
         }
     }
     @Published private(set) var openingState: JarvisOpeningState
-    @Published private(set) var openingProgress: JarvisOpeningProgress = .indeterminate
+    @Published private(set) var openingRun = JarvisOpeningRun()
+    /// The page under the opening has gone, so Home (or the gate) shows while the particles leave.
+    @Published private(set) var openingRevealsHome = false
+    let openingReporter = JarvisOpeningReporter()
+    let openingTiming: JarvisOpeningTiming
+    @Published private(set) var openingField: JarvisGravityField?
+    private let openingMemory = JarvisOpeningMemory()
+    private var openingSchedule: Task<Void, Never>?
     @Published private(set) var contentEpoch = 0
     @Published private(set) var signOutGeneration = 0
     @Published private(set) var watchRevocationNotice: String?
@@ -155,9 +165,14 @@ private final class JarvisGateModel: ObservableObject {
         didSet { linkAccessMayHaveChanged() }
     }
     @Published private(set) var isAskingForNotifications = false
-    @Published private var isPrivacyCoverVisible = true {
-        didSet { linkAccessMayHaveChanged() }
+    @Published private var cover = JarvisPrivacyCover() {
+        didSet {
+            // Coming back after Face ID starts the opening's unlocked part.
+            if presentation == .unlocked { updateOpening() }
+            linkAccessMayHaveChanged()
+        }
     }
+    private var isPrivacyCoverVisible: Bool { cover.isVisible }
     /// The link the gate has let through; ContentView opens it.
     @Published private(set) var openedLink: JarvisOpenedURL?
     /// The tapped notification the gate has let through; ContentView opens it.
@@ -166,19 +181,19 @@ private final class JarvisGateModel: ObservableObject {
     /// active pre-ack tasks, leases, waiters, and remembered turns synchronously — even when off Chat or before
     /// `signOutGeneration` recreates ContentView.
     let chatTurnRecovery = JarvisChatTurnRecoveryStore()
+    let pageDrafts = JarvisPageDraftRecovery<JarvisTaskDraft>()
 
-    private var heldLink = JarvisHeldLink<JarvisGateItem>()
+    private var heldLinks = JarvisNotificationGate()
+    let responses = JarvisNotificationResponses()
     private var heldLinkExpiry: Task<Void, Never>?
     private let policy = JarvisGatePolicy()
     private let tokenStore: KeychainTokenStore?
     private let provider: MicrosoftAccessTokenProvider?
     private let client: JarvisClient?
     private let overlay = JarvisGateOverlay()
-    private var backgroundedAt: Date?
     private var isSigningOut = false
-    private var homeIsReady = false
-    private var unlockedAt: Date?
-    private var openingCap: Task<Void, Never>?
+    /// Raised by an expiry or a sign-out: an unlock asked for before it changes nothing.
+    private var sessionEndings = 0
 
     private static var isNavigationFixture: Bool {
 #if DEBUG && targetEnvironment(simulator)
@@ -238,23 +253,20 @@ private final class JarvisGateModel: ObservableObject {
         }
     }
 
-    /// A link or tapped notification opens nothing until the gate is open: no screen under the overlay may start work
-    /// (a Keychain read, the microphone, an API call) before Face ID has passed. The decision itself lives in
-    /// `JarvisHeldLink`; there is one slot, so a newer link or notification replaces the older one.
+    /// Navigation is last-wins. Each distinct action waits separately for this unlock and keeps its original deadline.
     func receive(_ url: URL) {
-        apply(heldLink.receive(.link(url), access: linkAccess, now: Date()))
+        receive(JarvisNotificationTap(.link(url), account: openingMemory.account))
     }
 
-    func receive(_ target: JarvisNotificationTarget, at receivedAt: Date = Date()) {
-        apply(heldLink.receive(.notification(target), access: linkAccess, now: receivedAt))
+    private func receive(_ tap: JarvisNotificationTap) {
+        guard tap.account == openingMemory.account else { return }
+        apply([heldLinks.receive(tap, access: linkAccess, now: Date())])
     }
 
-    /// Hands taps that arrived before this model existed (a cold start from a notification) to the gate, then every
-    /// later tap. It attaches in `init()`, before any unlock, and the minute a held item may wait counts from the tap.
     private func receiveNotificationTaps() {
         JarvisNotificationTarget.discardLegacyStoredTargets()
-        JarvisApprovalNotificationCoordinator.shared.tapHandler = { [weak self] target, receivedAt in
-            self?.receive(target, at: receivedAt)
+        JarvisApprovalNotificationCoordinator.shared.tapHandler = { [weak self] tap in
+            self?.receive(tap)
         }
         // A Control Centre control opens the app through an intent, not a URL; its link takes the same way in.
         JarvisWidgetLinkInbox.shared.handler = { [weak self] url in
@@ -263,70 +275,102 @@ private final class JarvisGateModel: ObservableObject {
     }
 
     private func linkAccessMayHaveChanged() {
-        apply(heldLink.accessChanged(linkAccess, now: Date()))
+        responses.accessChanged(linkAccess, signingOut: isSigningOut)
+        apply(heldLinks.accessChanged(linkAccess, now: Date()))
     }
 
     private func authenticationDidNotSucceed() {
-        apply(heldLink.authenticationFailed())
+        responses.abandon()
+        apply(heldLinks.abandon())
     }
 
-    /// Face ID was unavailable or set aside: a held item waits for the passcode of the same attempt.
     private func authenticationFellBackToPasscode() {
-        heldLink.fellBackToPasscode()
+        heldLinks.fellBackToPasscode()
     }
 
-    private func apply(_ outcome: JarvisHeldLinkOutcome<JarvisGateItem>) {
-        switch outcome {
-        case .nothing:
-            break
-        case .held:
-            heldLinkExpiry?.cancel()
-            heldLinkExpiry = Task { [weak self] in
-                try? await Task.sleep(for: .seconds(JarvisHeldLink<JarvisGateItem>.lifetime + 1))
-                guard !Task.isCancelled, let self else { return }
-                self.apply(self.heldLink.expire(now: Date()))
+    private func apply(_ outcomes: [JarvisNotificationGate.Outcome]) {
+        for outcome in outcomes {
+            switch outcome {
+            case .nothing, .held: break
+            case .open(let tap):
+                guard tap.account == openingMemory.account else { continue }
+                switch tap.item {
+                case .link(let url): openedLink = JarvisOpenedURL(url: url)
+                case .notification(let target): openedNotification = JarvisOpenedNotification(target: target)
+                case .reminder, .response: responses.send(tap, client: client)
+                }
+            case .dropped(let tap):
+                if linkAccess != .signedOut { responses.dropped(tap) }
             }
-        case .open(let item):
-            heldLinkExpiry?.cancel()
-            switch item {
-            case .link(let url): openedLink = JarvisOpenedURL(url: url)
-            case .notification(let target): openedNotification = JarvisOpenedNotification(target: target)
-            }
-        case .dropped:
-            heldLinkExpiry?.cancel()
+        }
+        heldLinkExpiry?.cancel()
+        guard let next = heldLinks.nextExpiry else { return }
+        heldLinkExpiry = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(max(0, next.timeIntervalSinceNow) + 0.1))
+            guard !Task.isCancelled, let self else { return }
+            self.apply(self.heldLinks.expire(now: Date()))
         }
     }
 
-    /// The overlay window stays up while the opening fades, even once Home no longer needs covering.
+    func retry(_ id: UUID, confirmDelete: Bool = false) {
+        guard !isOverlayVisible, linkAccess == .open else { return }
+        responses.retry(id, client: client, confirmDelete: confirmDelete)
+    }
+
+    /// The overlay window stays up while the opening runs, even once Home no longer needs covering.
     var isOverlayVisible: Bool {
         shouldCoverContent || openingState != .finished
     }
 
-    /// True while the app is inactive or in the background: decorative motion holds still.
+    /// Nothing under the overlay takes a touch while it covers Home, so a skip tap never reaches Home.
+    var blocksTouches: Bool {
+        shouldCoverContent || openingState == .visible
+    }
+
+    /// Inactive or backgrounded after the opening was seen unlocked: it, with its name and counts, is not drawn. Face
+    /// ID's own inactive phase comes before that and keeps the spiral up.
+    var hidesOpening: Bool {
+        presentation == .unlocked && openingRun.isHidden(behindCover: isPrivacyCoverVisible)
+    }
+
+    /// Behind the opening and every gate screen. Read from the shared Appearance, so a sync shows at once; the private
+    /// picture only unlocked, in view and on this phone, otherwise the plain page.
+    var gateBackdrop: JarvisBackdropState {
+        let chosen = JarvisNativeAppearance.shared.gateBackdrop
+        let picture = chosen?.revision.flatMap { JarvisBackdropPictures.shared.picture(for: $0) }
+        guard let choice = chosen?.underOpening(isUnlocked: presentation == .unlocked,
+                                                isCovered: isPrivacyCoverVisible, hasPicture: picture != nil)
+        else { return JarvisBackdropState(isPlain: true) }
+        return JarvisBackdropState(choice: choice, picture: picture)
+    }
+
+    /// Decorative motion holds still under the cover, but not while the opening runs through Face ID.
     var isRenderingPaused: Bool {
-        isPrivacyCoverVisible
+        isPrivacyCoverVisible && !(openingState == .visible && openingRun.unlockedAt == nil)
     }
 
     init() {
         // The opening shows on every cold start (this model lives for the whole process) unless it is switched off.
-        openingState = JarvisOpening.isEnabled
-            && (!Self.launchesFixture || Self.holdsOpeningForPreview || Self.runsOpeningInTest) ? .visible : .finished
-        if Self.holdsOpeningForPreview,
-           let value = ProcessInfo.processInfo.arguments.first(where: { $0.hasPrefix("--opening-progress=") }),
-           let fraction = Double(value.dropFirst("--opening-progress=".count)) {
-            openingProgress = .measured(fraction)
-        }
+        let showsOpening = JarvisOpening.isEnabled
+            && (!Self.launchesFixture || Self.holdsOpeningForPreview || Self.runsOpeningInTest)
+        openingState = showsOpening ? .visible : .finished
+        openingTiming = .make(motionScale: JarvisNativeAppearance.shared.themeProfile.motionScale,
+                              reduceMotion: UIAccessibility.isReduceMotionEnabled)
+        openingField = showsOpening ? JarvisGravityField() : nil
         if Self.isNavigationFixture {
             tokenStore = nil
             provider = nil
             client = nil
             presentation = .unlocked
-            isPrivacyCoverVisible = false
+            cover = JarvisPrivacyCover(isVisible: false)
+            connectOpening()
             return
         }
         tokenStore = try? KeychainTokenStore()
         if let provider = try? MicrosoftAccessTokenProvider(),
-           let client = try? JarvisComposition.makeClient(accessTokenProvider: provider) {
+           let client = try? JarvisComposition.makeClient(
+               accessTokenProvider: provider, sessionOwnerID: { provider.sessionOwnerID }
+           ) {
             self.provider = provider
             self.client = client
             JarvisFactoryLiveActivityController.configure(client: client)
@@ -344,9 +388,13 @@ private final class JarvisGateModel: ObservableObject {
             client = nil
         }
         receiveNotificationTaps()
+        connectOpening()
     }
 
     func load() async {
+        // Begun here rather than by the view, so the opening always ends; a fixture starts already unlocked.
+        openingRun.begin(at: Date())
+        updateOpening()
         guard case .loading = presentation else { return }
 #if DEBUG && targetEnvironment(simulator)
         // Debug simulator captures only: show a gate state without signing in.
@@ -364,7 +412,7 @@ private final class JarvisGateModel: ObservableObject {
             case "first-run":
                 firstRunStep = .notifications
                 presentation = .unlocked
-                isPrivacyCoverVisible = false
+                cover = JarvisPrivacyCover(isVisible: false)
             default: break
             }
             if presentation != .loading { return }
@@ -377,12 +425,12 @@ private final class JarvisGateModel: ObservableObject {
             ProcessInfo.processInfo.arguments.contains("--screenshot-settings-fixture") ||
             ProcessInfo.processInfo.arguments.contains("--screenshot-voice-connection-lost") {
             presentation = .unlocked
-            isPrivacyCoverVisible = false
+            cover = JarvisPrivacyCover(isVisible: false)
             return
         }
         if ProcessInfo.processInfo.arguments.contains("--screenshot-lockscreen-task-fixture") {
             presentation = .unlocked
-            isPrivacyCoverVisible = false
+            cover = JarvisPrivacyCover(isVisible: false)
             return
         }
 #endif
@@ -393,7 +441,9 @@ private final class JarvisGateModel: ObservableObject {
         }
 
         do {
-            let token = try await tokenStore.read()
+            let session = try await tokenStore.readSession()
+            let token = session?.token
+            pageDrafts.activate(ownerID: session?.ownerID, epoch: contentEpoch)
             let isLocked = policy.shouldLock(lastBackgroundedAt: nil, now: Date(), isColdStart: true)
             switch policy.decision(
                 tokenPresent: token.map { !$0.isEmpty } ?? false,
@@ -409,10 +459,17 @@ private final class JarvisGateModel: ObservableObject {
                 JarvisWidgetSnapshotPublisher.shared.invalidate()
                 presentation = .signIn(.idle)
             case .unlocked:
-                if let client { JarvisWidgetSnapshotPublisher.shared.configure(client: client) }
+                if let client {
+                    JarvisWidgetSnapshotPublisher.shared.configure(client: client)
+                    JarvisFactoryVerdicts.shared.connect(JarvisFactoryClient(client: client))
+                }
                 await decideFirstRun()
+                if cover.unlockFinished(now: Date(), policy: policy) {
+                    presentation = .lock(.waiting)
+                    await authenticate()
+                    return
+                }
                 presentation = .unlocked
-                isPrivacyCoverVisible = false
                 await registerForNotificationsUnlessFirstRun()
                 await JarvisApprovalNotificationCoordinator.shared.refresh(language: .current)
                 Task { await JarvisGroceryCoordinator.shared.resume() }
@@ -422,14 +479,21 @@ private final class JarvisGateModel: ObservableObject {
         }
     }
 
+    /// The phase at first appearance, which `scenePhaseChanged` never sees.
+    func observeScene(_ phase: ScenePhase) {
+        cover.observe(isSceneActive: phase == .active)
+    }
+
     func scenePhaseChanged(_ phase: ScenePhase) {
         switch phase {
         case .inactive:
-            isPrivacyCoverVisible = true
+            cover.left()
         case .background:
-            backgroundedAt = Date()
-            isPrivacyCoverVisible = true
-            apply(heldLink.movedToBackground())
+            // Coming back is a warm resume, so the opening ends here.
+            if openingState == .visible { finishOpening() }
+            cover.left(backgroundedAt: Date())
+            responses.abandon()
+            apply(heldLinks.abandon())
             JarvisTaskActivityBackgroundRefresh.shared.schedule()
         case .active:
             if !Self.isNavigationFixture {
@@ -437,26 +501,25 @@ private final class JarvisGateModel: ObservableObject {
                 Task { await JarvisWatchBridge.shared.refreshDictationCredential() }
                 JarvisNativeAppearance.shared.restorePrimaryIconIfNeeded()
             }
-            let requiresLock = policy.shouldLock(lastBackgroundedAt: backgroundedAt, now: Date())
-            backgroundedAt = nil
-            if requiresLock, presentation == .unlocked {
+            if cover.returned(isUnlocked: presentation == .unlocked, now: Date(), policy: policy) {
                 presentation = .lock(.waiting)
                 Task { await authenticate() }
-            } else {
-                isPrivacyCoverVisible = false
-                if presentation == .unlocked, !Self.isNavigationFixture {
-                    Task {
-                        if firstRunStep == nil {
-                            await JarvisApprovalNotificationCoordinator.shared.registerForRemoteNotificationsIfTokenMissing()
-                        }
-                        await JarvisApprovalNotificationCoordinator.shared.refresh(language: .current)
+            } else if presentation == .unlocked, !Self.isNavigationFixture {
+                Task {
+                    if firstRunStep == nil {
+                        await JarvisApprovalNotificationCoordinator.shared.registerForRemoteNotificationsIfTokenMissing()
                     }
-                    Task { await JarvisWidgetSnapshotPublisher.shared.refresh() }
-                    Task { await JarvisGroceryCoordinator.shared.resume() }
+                    await JarvisStartPriority.live.clear()
+                    await JarvisApprovalNotificationCoordinator.shared.refresh(language: .current)
                 }
+                Task {
+                    await JarvisStartPriority.liveCall.clear()
+                    await JarvisWidgetSnapshotPublisher.shared.refresh()
+                }
+                Task { await JarvisGroceryCoordinator.shared.resume() }
             }
         @unknown default:
-            isPrivacyCoverVisible = true
+            cover.left()
         }
         refreshOverlay()
     }
@@ -464,59 +527,145 @@ private final class JarvisGateModel: ObservableObject {
     func refreshOverlay() {
         overlay.update(visible: isOverlayVisible, model: self)
         // A notice for an event that arrives while the app is open can show only over a usable Home.
-        JarvisInAppNoticeCenter.shared.setHostAvailable(presentation == .unlocked && !shouldCoverContent)
+        JarvisInAppNoticeCenter.shared.setHostAvailable(
+            presentation == .unlocked && !shouldCoverContent && openingState == .finished)
     }
 
     // MARK: Opening screen
 
-    /// Called once the first fresh Home data has loaded (or failed visibly); never by a timer.
-    func homeDataReady() {
-        homeIsReady = true
-        updateOpening()
+    /// Source cards fly in only after Face ID: the ones last answered as connected for this sign-in, plus Location when
+    /// it is on and allowed right now. Reads that answer meanwhile add to them or take them back.
+    private func revealOpeningSources() {
+        var sources = Set(openingMemory.sources)
+        if JarvisDeviceLocation.shared.isSharingLocation {
+            sources.insert(.location)
+        } else {
+            sources.remove(.location)
+        }
+        for source in JarvisOpeningSource.allCases where sources.contains(source) {
+            openingSource(source, connected: true)
+        }
     }
 
-    private var openingStage: JarvisOpeningPolicy.Stage {
-        switch presentation {
-        case .loading: .resolving
-        case .lock(.waiting): .authenticating
-        case .unlocked: .unlocked
-        default: .needsAttention
+    private func openingSource(_ source: JarvisOpeningSource, connected: Bool) {
+        guard openingState == .visible, presentation == .unlocked, openingRun.unlockedAt != nil,
+              openingRun.plan(openingTiming).ending == nil, var field = openingField else { return }
+        let frame = openingRun.frame(at: Date(), timing: openingTiming)
+        if connected {
+            field.add(source, at: frame.time, latestBreak: openingTiming.isStill ? nil : frame.burst.map { $0 - 0.2 })
+        } else {
+            field.remove(source, at: frame.time)
+        }
+        openingField = field
+    }
+
+    private func connectOpening() {
+        openingReporter.onStep = { [weak self] step, status, count in
+            self?.openingStep(step, status, count: count)
+        }
+        openingReporter.onRouteAway = { [weak self] in self?.openingRoutedAway() }
+        if openingState == .visible {
+            JarvisOpeningEvidence.onSource = { [weak self] source, connected in
+                self?.openingSource(source, connected: connected)
+            }
         }
     }
 
     private func updateOpening() {
         guard openingState == .visible, !Self.holdsOpeningForPreview else { return }
-        if presentation == .unlocked, unlockedAt == nil {
-            unlockedAt = Date()
-            openingCap = Task { [weak self] in
-                try? await Task.sleep(for: .seconds(JarvisOpeningPolicy.dataWait))
-                self?.updateOpening()
+        switch presentation {
+        case .loading, .lock(.waiting):
+            break
+        case .unlocked:
+            let isFirst = openingRun.unlockedAt == nil
+            openingRun.unlock(at: Date(), isCovered: isPrivacyCoverVisible)
+            // Not seen yet: the cover's lift calls this again.
+            if openingRun.unlockedAt == nil { break }
+            if firstRunStep != nil {
+                openingRun.end(.attention, at: Date())
+            } else if isFirst {
+                revealOpeningSources()
+                loadOwnerName()
             }
+        case .signIn, .lock:
+            // Nothing personal stays on the way to the gate.
+            openingRun.summary = JarvisOpeningSummary()
+            if openingField?.cards.isEmpty == false { openingField = JarvisGravityField() }
+            openingRun.end(.attention, at: Date())
         }
-        let stillVisible = JarvisOpeningPolicy.isVisible(
-            enabled: true, coldStart: true, stage: openingStage, dataReady: homeIsReady,
-            unlockedFor: unlockedAt.map { Date().timeIntervalSince($0) } ?? 0
-        )
-        if !stillVisible { finishOpening() }
+        scheduleOpening()
     }
 
-    /// Crossfades the opening into whatever is underneath (Home, or the gate's own screen), then removes it.
-    /// Reduce Motion shortens the fade. It only ever moves forward, so repeated lifecycle events cannot restart it.
-    private func finishOpening() {
-        openingCap?.cancel()
-        let reduceMotion = UIAccessibility.isReduceMotionEnabled
-        let baseDuration = reduceMotion
-            ? JarvisGateRootMetrics.openingReducedFadeDuration : JarvisGateRootMetrics.openingFadeDuration
-        let scale = reduceMotion ? 1 : JarvisSharedThemeProfile.load().motionScale
-        let duration = JarvisMotion.duration(baseDuration, profileScale: scale, reduceMotion: false) ?? 0
-        JarvisMotion.animate(.easeOut(duration: baseDuration), profileScale: scale,
-                             reduceMotion: false) { openingState = .fading }
-        refreshOverlay()
+    /// The given name for the Ready line: the one kept for this sign-in, else read once after unlock.
+    private func loadOwnerName() {
+        let account = openingMemory.account
+        openingRun.summary.ownerName = openingMemory.ownerName
+        guard openingMemory.ownerName == nil, let client else { return }
         Task { [weak self] in
-            try? await Task.sleep(for: .seconds(duration + 0.05))
-            self?.openingState = .finished
-            self?.refreshOverlay()
+            guard let name = try? await JarvisSettingsClient(client: client).loadOwnerProfile().name,
+                  let given = JarvisOpeningSummary.givenName(name), let self,
+                  !JarvisComposition.accountAccessSuspended,
+                  self.openingMemory.setOwnerName(given, account: account),
+                  self.presentation == .unlocked else { return }
+            self.openingRun.summary.ownerName = given
         }
+    }
+
+    private func openingStep(_ step: JarvisOpeningStep, _ status: JarvisOpeningStepStatus, count: Int?) {
+        guard openingState == .visible else { return }
+        openingRun.report(step, status, count: count, at: Date(), timing: openingTiming)
+        scheduleOpening()
+    }
+
+    private func openingRoutedAway() {
+        guard openingState == .visible else { return }
+        openingRun.routeAway(at: Date())
+        scheduleOpening()
+    }
+
+    /// A tap or the VoiceOver action, only after unlock: never a way past Face ID.
+    func skipOpening() {
+        guard openingState == .visible, presentation == .unlocked, !isPrivacyCoverVisible else { return }
+        openingRun.end(.skipped, at: Date())
+        scheduleOpening()
+    }
+
+    private func scheduleOpening() {
+        openingSchedule?.cancel()
+        guard openingState == .visible, !Self.holdsOpeningForPreview, let start = openingRun.startedAt else { return }
+        let plan = openingRun.plan(openingTiming)
+        if plan.ending != nil { revealUnderOpening(JarvisGateRootMetrics.openingSkipRevealDuration) }
+        guard let finish = plan.finish else { return }
+        let wait = { (after: TimeInterval) in max(0, start.addingTimeInterval(after).timeIntervalSinceNow) }
+        openingSchedule = Task { [weak self] in
+            if let burst = plan.burst {
+                try? await Task.sleep(for: .seconds(wait(burst)))
+                guard !Task.isCancelled, let self else { return }
+                self.openingRun.commitBurst(timing: self.openingTiming)
+                self.revealUnderOpening(JarvisGateRootMetrics.openingRevealDuration)
+            }
+            try? await Task.sleep(for: .seconds(wait(finish)))
+            guard !Task.isCancelled else { return }
+            self?.finishOpening()
+        }
+    }
+
+    private func revealUnderOpening(_ duration: Double) {
+        guard !openingRevealsHome else { return }
+        JarvisMotion.animate(.easeOut(duration: duration),
+                             profileScale: JarvisNativeAppearance.shared.themeProfile.motionScale,
+                             reduceMotion: false) { openingRevealsHome = true }
+        refreshOverlay()
+    }
+
+    /// Removes the opening for the rest of the process. It only moves forward, so repeated events cannot restart it.
+    private func finishOpening() {
+        openingSchedule?.cancel()
+        openingSchedule = nil
+        openingState = .finished
+        openingField = nil
+        JarvisOpeningEvidence.onSource = nil
+        refreshOverlay()
     }
 
     func signIn() async {
@@ -529,9 +678,15 @@ private final class JarvisGateModel: ObservableObject {
 
         do {
             _ = try await client.createOwnerSession()
+            // Reading under the new owner removes a previous owner's chosen card.
+            _ = await MessageOwnCard.read()
+            // The server judges a new sign-in again.
+            JarvisFactoryVerdicts.shared.allow()
+            openingMemory.startAccount()
             watchRevocationNotice = nil
             JarvisWatchBridge.shared.configure(client: client)
             await JarvisAppCache.clear()
+            pageDrafts.activate(ownerID: provider?.sessionOwnerID, epoch: contentEpoch + 1)
             JarvisComposition.setAccountAccessSuspended(false)
             contentEpoch += 1
             chatTurnRecovery.reset(toEpoch: contentEpoch)
@@ -550,27 +705,43 @@ private final class JarvisGateModel: ObservableObject {
     func signOut() async {
         guard !Self.isNavigationFixture, !isSigningOut else { return }
         isSigningOut = true
+        sessionEndings += 1
+        // The sign-in being left, named before anything is awaited: only that one is removed below.
+        let leaving = Result { try tokenStore?.storedToken() }
+        pageDrafts.clear()
         openedNotification = nil
+        openedLink = nil
         linkAccessMayHaveChanged()
         JarvisComposition.setAccountAccessSuspended(true)
+        // Only a deliberate sign-out discards what Home still owes; a lapsed session keeps it for the owner. Said here
+        // because the line above does nothing while access is already suspended.
+        JarvisWidgetSnapshotPublisher.shared.briefing.signOut()
+        // Before anything can fail: the opening drops what it knows, and reads still on their way record nothing.
+        JarvisBadges.shared.signOut(to: openingMemory.startAccount())
+        openingRun.summary = JarvisOpeningSummary()
         chatTurnRecovery.invalidate()
         VoiceScreenModel.shared.invalidateTypedHandoff()
+        // Before anything can fail: a sign-out always forgets the Live conversation, unlike a lapsed session.
+        VoiceLiveRecovery().save(nil)
         defer { isSigningOut = false }
         presentation = .loading
+        if openingState == .visible { finishOpening() }
         refreshOverlay()
+        await MessageOwnCard.remove()
         let watchRevoked = await JarvisWatchBridge.shared.disconnect()
         // While the session still exists, so Jarvis can be told the grocery list is unlinked.
         let groceriesUnlinked = await JarvisGroceryCoordinator.shared.signOut()
         if let sessionID = VoiceLiveActivityActions.session?.liveActivitySessionID {
             try? await VoiceLiveActivityActions.perform(sessionID: sessionID, command: .end)
         }
-        await JarvisApprovalNotificationCoordinator.shared.unregisterDeviceToken()
+        let pushRemoved = await JarvisApprovalNotificationCoordinator.shared.unregisterDeviceToken()
         do {
-            try await tokenStore?.delete()
+            if let token = try leaving.get() { _ = try await tokenStore?.delete(matching: token) }
             try provider?.signOut()
             JarvisNativeAppearance.shared.resetSession()
             JarvisSharedChatDraft.clearAccount()
             JarvisTrainingLocalData.clear()
+            JarvisFactoryVerdicts.shared.clear()
             JarvisSharedNotes.shared.resetSession()
             await JarvisAppCache.clear()
             contentEpoch += 1
@@ -580,6 +751,7 @@ private final class JarvisGateModel: ObservableObject {
             let notices = ([
                 watchRevoked ? nil : "Signed out on this iPhone. Watch revocation could not be confirmed; existing credentials expire within 24 hours. Sign in when online, then sign out again to retry.",
                 groceriesUnlinked ? nil : "The grocery list is unlinked on this iPhone. Jarvis is told after you sign in again.",
+                pushRemoved ? nil : "Notifications for this iPhone could not be removed. Sign in when online, then sign out again to retry.",
             ] as [String?]).compactMap { $0 }
             watchRevocationNotice = notices.isEmpty ? nil : notices.joined(separator: " ")
             presentation = .signIn(.idle)
@@ -589,6 +761,10 @@ private final class JarvisGateModel: ObservableObject {
     }
 
     func sessionRevoked() {
+        // The revoked sign-in is already gone from the store, so one held or being made is its replacement.
+        guard presentation != .signIn(.signingIn), tokenStore?.holdsSession() != true else { return }
+        responses.reset()
+        pageDrafts.clear()
         chatTurnRecovery.invalidate()
         VoiceScreenModel.shared.invalidateTypedHandoff()
         Task { await signOut() }
@@ -620,7 +796,8 @@ private final class JarvisGateModel: ObservableObject {
     }
 
     func clientRequestedSignIn() {
-        guard !Self.isNavigationFixture else { return }
+        // A late or queued prompt about a replaced sign-in must not gate the one held now.
+        guard !Self.isNavigationFixture, tokenStore?.holdsSession() != true else { return }
         switch presentation {
         case .unlocked, .lock:
             sessionExpired()
@@ -636,6 +813,7 @@ private final class JarvisGateModel: ObservableObject {
             isLocked: true
         )
         if decision == .signIn {
+            sessionEndings += 1
             JarvisComposition.setAccountAccessSuspended(true)
             chatTurnRecovery.invalidate()
             VoiceScreenModel.shared.invalidateTypedHandoff()
@@ -645,7 +823,10 @@ private final class JarvisGateModel: ObservableObject {
     }
 
     private func authenticate(usingPasscode: Bool = false) async {
-        guard case .lock = presentation else { return }
+        guard case .lock = presentation, presentation != .lock(.signedOut) else { return }
+        // Face ID answers for the session it was asked under: one that ends meanwhile stays ended.
+        let asked = sessionEndings
+        cover.authenticationStarted()
 
         let context = LAContext()
         var availabilityError: NSError?
@@ -675,17 +856,30 @@ private final class JarvisGateModel: ObservableObject {
                     }
                 }
             }
+            guard asked == sessionEndings else { return }
             await decideFirstRun()
+            guard asked == sessionEndings else { return }
+            if cover.unlockFinished(now: Date(), policy: policy) {
+                presentation = .lock(.waiting)
+                await authenticate()
+                return
+            }
+            // A refusal during sign-in has no screen to show it, but it removed the session all the same.
+            if tokenStore?.holdsSession() == false {
+                sessionExpired()
+                return
+            }
             presentation = .unlocked
-            isPrivacyCoverVisible = false
             if let client {
                 JarvisWidgetSnapshotPublisher.shared.configure(client: client)
+                JarvisFactoryVerdicts.shared.connect(JarvisFactoryClient(client: client))
                 JarvisWatchBridge.shared.configure(client: client)
             }
             await registerForNotificationsUnlessFirstRun()
             await JarvisApprovalNotificationCoordinator.shared.refresh(language: .current)
             Task { await JarvisGroceryCoordinator.shared.resume() }
         } catch let error as LAError where error.code == .biometryLockout || error.code == .userFallback {
+            guard asked == sessionEndings else { return }
             if usingPasscode {
                 authenticationDidNotSucceed()
             } else {
@@ -693,6 +887,7 @@ private final class JarvisGateModel: ObservableObject {
             }
             presentation = .lock(.passcode)
         } catch {
+            guard asked == sessionEndings else { return }
             authenticationDidNotSucceed()
             presentation = .lock(.failed)
         }
@@ -740,23 +935,19 @@ struct JarvisGateRootView: View {
 #endif
     }
 
-    /// Plain page colour over the first frames; see the overlay in `body`.
+    /// The gate's background over the first frames; see the overlay in `body`.
     @ViewBuilder
-    private var openingColourCover: some View {
-        if model.openingState == .visible {
-            JarvisGatePageColour()
+    private var launchCover: some View {
+        if (model.openingState == .visible && !model.openingRevealsHome) || model.presentation == .loading {
+            JarvisGateBackground()
+                .environment(\.jarvisBackdrop, model.gateBackdrop)
         }
-    }
-
-    /// Home reports its first fresh data through this, on a cold start only.
-    private var coldStartCallback: (@MainActor () -> Void)? {
-        guard model.openingState == .visible else { return nil }
-        return { [model] in model.homeDataReady() }
     }
 
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("jarvis.appTheme") private var storedTheme = "system"
     @StateObject private var model = JarvisGateModel()
+    @State private var presentedUndoID: UUID?
     @StateObject private var notices = JarvisInAppNoticeCenter.shared
     @StateObject private var navigation = JarvisNavigationModel(
         initialState: ContentView.initialNavigation(),
@@ -768,6 +959,8 @@ struct JarvisGateRootView: View {
     )
 
     var body: some View {
+        let visible = !model.isOverlayVisible && model.linkAccess == .open ? model.responses.receipt : nil
+        let review = visible?.preview != nil ? visible : nil
         ZStack {
             Group {
                 if Self.showsLockScreenTaskFixture {
@@ -777,8 +970,8 @@ struct JarvisGateRootView: View {
                 } else {
                     ContentView(
                         sessionEpoch: model.contentEpoch,
+                        pageDrafts: model.pageDrafts,
                         chatTurnRecovery: model.chatTurnRecovery,
-                        onColdStartData: coldStartCallback,
                         openedURL: model.openedLink,
                         openedNotification: model.openedNotification
                     )
@@ -786,24 +979,65 @@ struct JarvisGateRootView: View {
             }
             // Only sign-out discards the shell; sign-in resets session content explicitly.
             .id(model.signOutGeneration)
+            .environment(\.jarvisOpening, model.openingState == .visible ? model.openingReporter : nil)
             // Backgrounds under the gate hold still: nobody can see them.
             .environment(\.jarvisBackgroundPaused, model.shouldCoverContent)
             .blur(radius: model.shouldCoverContent ? JarvisGateRootMetrics.gateBackgroundBlurRadius : 0)
-            .allowsHitTesting(!model.shouldCoverContent)
+            .allowsHitTesting(!model.blocksTouches)
             .accessibilityElement(children: .contain)
-            .accessibilityHidden(model.shouldCoverContent)
+            .accessibilityHidden(model.blocksTouches)
         }
         .environmentObject(navigation)
+        .alert("Undo task creation?", isPresented: Binding(
+            get: { review != nil && presentedUndoID == review?.id },
+            set: { if !$0, presentedUndoID == review?.id { presentedUndoID = nil } }
+        ), presenting: review) { preview in
+            Button("Delete task", role: .destructive) {
+                model.retry(preview.id, confirmDelete: true)
+            }
+            Button("Cancel", role: .cancel) { model.responses.dismiss(preview.id) }
+        } message: { preview in
+            Text(preview.preview ?? "")
+        }
+        .task(id: review?.id) {
+            // Let SwiftUI dismiss the previous alert before presenting another task.
+            await Task.yield()
+            if !Task.isCancelled { presentedUndoID = review?.id }
+        }
         // An in-app notice sits above the navigation, in the thumb's reach, and never over the gate.
         .overlay(alignment: .bottom) {
-            JarvisInAppNoticeHost(center: notices)
-                .jarvisPadding(.horizontal, .large)
-                .padding(.bottom, JarvisShellMetrics.navHeight)
-                .jarvisPadding(.bottom, .medium)
+            Group {
+                if notices.current == nil, let receipt = visible, receipt.preview == nil {
+                    JarvisToast(
+                        text: receipt.text,
+                        actionTitle: receipt.openTasks ? "Tasks" : (receipt.retry == nil ? nil : "Retry"),
+                        action: receipt.openTasks ? {
+                            model.responses.dismiss(receipt.id)
+                            model.receive(JarvisWidgetLink.url(for: .notes))
+                        } : (receipt.retry == nil ? nil : { model.retry(receipt.id) }),
+                        dismissLabel: "Dismiss",
+                        onDismiss: { model.responses.dismiss(receipt.id) },
+                        isStacked: true
+                    )
+                    .padding(.bottom, JarvisBottomStack.shared.height)
+                    .id(receipt.id)
+                    .onAppear { AccessibilityNotification.Announcement(receipt.text).post() }
+                    .task(id: receipt.id) {
+                        guard receipt.transient else { return }
+                        do { try await Task.sleep(for: JarvisInAppNoticeCenter.lifetime) } catch { return }
+                        model.responses.dismiss(receipt.id)
+                    }
+                } else {
+                    JarvisInAppNoticeHost(center: notices)
+                }
+            }
+            .jarvisPadding(.horizontal, .large)
+            .padding(.bottom, JarvisShellMetrics.navHeight)
+            .jarvisPadding(.bottom, .medium)
         }
-        // The first frames after the static launch screen show the opening's own colour, never a flash of Home.
-        .overlay { openingColourCover }
-        // The stored theme is applied at the root as well, so the opening cover follows it.
+        // The first frames after the static launch screen show the gate's own background, never a flash of Home.
+        .overlay { launchCover }
+        // The stored theme is applied at the root as well, so the launch cover follows it.
         .preferredColorScheme(storedTheme == "light" ? .light : storedTheme == "dark" ? .dark : nil)
         .task {
             model.refreshOverlay()
@@ -820,6 +1054,9 @@ struct JarvisGateRootView: View {
         .onOpenURL { url in
             model.receive(url)
         }
+        .onChange(of: scenePhase, initial: true) { _, phase in
+            model.observeScene(phase)
+        }
         .onChange(of: scenePhase) { _, phase in
             model.scenePhaseChanged(phase)
         }
@@ -832,14 +1069,12 @@ struct JarvisGateRootView: View {
     }
 }
 
-/// The page colour under the opening and the privacy cover: no flash of Home, and it follows the chosen appearance.
-private struct JarvisGatePageColour: View {
-    @Environment(\.jarvisDesign) private var design
-
+/// Behind Gravity and the privacy cover: the gate's backdrop, never the live orb. It never transitions: it is there
+/// at once, and a private picture is gone in the frame the owner leaves.
+private struct JarvisGateBackground: View {
     var body: some View {
-        design.palette.page // design-guard: allow opaqueSurfaceFill — privacy gate covers content, no personal picture
-            .ignoresSafeArea()
-            .accessibilityHidden(true)
+        JarvisScreenBackground()
+            .transaction { $0.animation = nil }
     }
 }
 
@@ -853,27 +1088,35 @@ private struct JarvisGateOverlayView: View {
     var body: some View {
         ZStack {
             base
-            if model.openingState != .finished {
+            if model.openingState == .visible, !model.hidesOpening, let field = model.openingField {
                 JarvisOpeningView(
-                    progress: model.openingProgress,
-                    isPaused: model.isRenderingPaused,
-                    isFinishing: model.openingState == .fading
+                    run: model.openingRun, timing: model.openingTiming, field: field,
+                    reporter: model.openingReporter,
+                    isUnlocked: model.presentation == .unlocked && model.openingRun.unlockedAt != nil,
+                    onSkip: model.skipOpening
                 )
-                .opacity(model.openingState == .visible ? 1 : 0)
+                // A gate that needs Dan takes taps while the particles still leave.
+                .allowsHitTesting(model.openingRun.plan(model.openingTiming).ending != .attention)
+            }
+            // A reveal still fading out keeps what it last drew, so cover it at once when the owner leaves.
+            if model.hidesOpening && !model.isFirstRunVisible {
+                JarvisGateBackground().transition(.identity)
             }
         }
+        // The gate is outside the app's window, so it brings the backdrop to its own screens.
+        .environment(\.jarvisBackdrop, model.gateBackdrop)
         .accessibilityAddTraits(.isModal)
         // This window is hosted outside the app's scene, so SwiftUI never reports the scene's phase to it and the
-        // opening's bar would never run. Report the gate's own view of it instead.
+        // opening's timeline would never run. Report the gate's own view of it instead.
         .environment(\.scenePhase, model.isRenderingPaused ? .inactive : .active)
     }
 
-    /// What lies under the opening. While the opening is visible it is a plain colour; as it fades it is the real
-    /// screen: the gate's own state, the first run, or Home itself, uncovered.
+    /// What lies under the opening. While it gathers it is the backdrop; then the real screen: the gate's own state,
+    /// the first run, or Home itself, uncovered.
     @ViewBuilder
     private var base: some View {
-        if model.openingState == .visible {
-            JarvisGatePageColour()
+        if model.openingState == .visible && !model.openingRevealsHome {
+            JarvisGateBackground()
         } else if model.presentation != .unlocked {
             JarvisGateSurface(
                 presentation: model.presentation,
@@ -888,8 +1131,8 @@ private struct JarvisGateOverlayView: View {
                 onSkip: model.skipFirstRun
             )
         } else if model.shouldCoverContent {
-            // The privacy cover: the same page, still.
-            JarvisGatePageColour()
+            // The privacy cover: the same background, still.
+            JarvisGateBackground()
         } else {
             Color.clear
         }
@@ -954,7 +1197,7 @@ private struct JarvisGateSurface: View {
     }
 
     var body: some View {
-        JarvisGatePage {
+        JarvisGatePage(isRaised: isSignIn) {
             if isSignIn {
                 signInContent
             } else if isLock {
@@ -969,10 +1212,10 @@ private struct JarvisGateSurface: View {
     }
 
     private var signInContent: some View {
-        JarvisThemeVStack(spacing: .small) {
+        JarvisThemeVStack(spacing: .compact) {
             JarvisBrandMark(isSmall: true)
             JarvisGateText("Jarvis", .title)
-            JarvisGateText(JarvisGateCopy.tagline, .body)
+            JarvisGateText(JarvisGateCopy.tagline, .body).jarvisPadding(.top, .xxSmall)
         }
     }
 
@@ -1002,7 +1245,7 @@ private struct JarvisGateSurface: View {
         JarvisThemeVStack(spacing: .xSmall) {
             if let note {
                 JarvisNote(title: note.title, message: note.message, isCritical: note.isCritical)
-                    .jarvisPadding(.bottom, .xSmall)
+                    .jarvisPadding(.bottom, .small)
             }
             if let buttonTitle {
                 JarvisLargeButton(
@@ -1019,28 +1262,27 @@ private struct JarvisGateSurface: View {
     }
 }
 
+/// The sign-in button's mark (`.jv-pfms`): four 8 pt squares, 2 pt apart, in the button's own ink.
 private struct JarvisMicrosoftMark: View {
-    private static let markSize: CGFloat = 20
-    private static let squareSize: CGFloat = 9
+    private static let squareSize: CGFloat = 8
 
     var body: some View {
         HStack(spacing: 2) {
             VStack(spacing: 2) {
-                square(Color(red: 242.0 / 255, green: 80.0 / 255, blue: 34.0 / 255))
-                square(Color(red: 0, green: 164.0 / 255, blue: 239.0 / 255))
+                square
+                square
             }
             VStack(spacing: 2) {
-                square(Color(red: 127.0 / 255, green: 186.0 / 255, blue: 0))
-                square(Color(red: 1, green: 185.0 / 255, blue: 0))
+                square
+                square
             }
         }
-        .frame(width: Self.markSize, height: Self.markSize)
+        .opacity(0.9)
         .accessibilityHidden(true)
     }
 
-    private func square(_ color: Color) -> some View {
+    private var square: some View {
         Rectangle()
-            .fill(color)
             .frame(width: Self.squareSize, height: Self.squareSize)
     }
 }

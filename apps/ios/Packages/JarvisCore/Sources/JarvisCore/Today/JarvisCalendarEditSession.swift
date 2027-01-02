@@ -244,6 +244,9 @@ public enum JarvisWorkMirrorSwitch: Equatable, Sendable {
     public private(set) var draftStored = false
     /// The calendar no longer has the event this draft edits; the draft is kept and nothing is recreated.
     public private(set) var deletedOnServer = false
+    /// A send may have changed the calendar without confirming it, or the calendar answered that it holds something
+    /// else, so what was read before cannot be trusted.
+    public private(set) var hasUnconfirmedChange = false
 
     private let source: JarvisBackendCalendarSource?
     private let drafts: JarvisDraftStore?
@@ -257,14 +260,16 @@ public enum JarvisWorkMirrorSwitch: Equatable, Sendable {
     @ObservationIgnored private let draftKey: String
     @ObservationIgnored private var draftHold: UUID?
     private var restoring: JarvisDraftRecord?
+    @ObservationIgnored private var isReading = false
     @ObservationIgnored private var saveTask: Task<Void, Never>?
     @ObservationIgnored private var draftTask: Task<Void, Never>?
+    @ObservationIgnored private var openingDetail: JarvisTodayCalendarEntry?
     @ObservationIgnored private let onSaved: @MainActor () async -> Void
     @ObservationIgnored private let onDeleted: @MainActor ((@MainActor () async throws -> Void)?) async -> Void
 
     public init(draft: CalendarEventDraft, source: JarvisBackendCalendarSource?, calendar: Calendar, readOnly: Bool,
                 calendarName: String?, drafts: JarvisDraftStore? = nil, restoring: JarvisDraftRecord? = nil,
-                primaryCalendarID: String? = nil,
+                primaryCalendarID: String? = nil, openingDetail: JarvisTodayCalendarEntry? = nil,
                 onSaved: @escaping @MainActor () async -> Void,
                 onDeleted: @escaping @MainActor ((@MainActor () async throws -> Void)?) async -> Void) {
         self.source = source
@@ -278,6 +283,7 @@ public enum JarvisWorkMirrorSwitch: Equatable, Sendable {
         phase = draft.isNew ? .ready : .loading
         occurrenceBase = draft.isNew ? nil : draft
         self.primaryCalendarID = primaryCalendarID
+        self.openingDetail = openingDetail
         let stored = restoring ?? drafts?.eventDraft(eventID: draft.id, calendarID: draft.calendarId,
                                                      primaryCalendarID: primaryCalendarID)
         // A new event's id is its own; an existing event's is shared by every calendar that holds it.
@@ -365,6 +371,7 @@ public enum JarvisWorkMirrorSwitch: Equatable, Sendable {
     // A successful split removes the old occurrence. Only a retry of the original PATCH can
     // confirm both resources. Never recreate the event or discard the draft on that 404.
     private func missingTarget() {
+        hasUnconfirmedChange = true
         if scope == .following, occurrence.calendarId?.hasPrefix("icloud:") == true {
             failure = "The series may have changed. Retry the same edit or check Apple Calendar."
         } else {
@@ -400,7 +407,14 @@ public enum JarvisWorkMirrorSwitch: Equatable, Sendable {
 
     private var hasChanges: Bool {
         if isNew { return true }
-        return active != baseline || (showsRepeat && repeatRule.wasEdited)
+        return differsFromBaseline || (showsRepeat && repeatRule.wasEdited)
+    }
+
+    /// Spaces around the title are no change: the calendar trims them, so sending them again would never settle.
+    private var differsFromBaseline: Bool {
+        var edited = active
+        if let baseline, edited.storedTitle == baseline.storedTitle { edited.title = baseline.title }
+        return edited != baseline
     }
 
     /// Something typed or chosen has not been sent yet.
@@ -438,6 +452,10 @@ public enum JarvisWorkMirrorSwitch: Equatable, Sendable {
     // MARK: Loading
 
     public func load() async {
+        // The editor box and the Review button can both ask; one read at a time.
+        guard !isReading else { return }
+        isReading = true
+        defer { isReading = false }
         clearRecovery()
         guard !occurrence.isNew else { return }
         // SwiftUI can remount the same editor while the owner checks Apple Calendar.
@@ -453,7 +471,16 @@ public enum JarvisWorkMirrorSwitch: Equatable, Sendable {
         let body = stored?.body(JarvisEventDraftBody.self)
         let target = body.map { $0.scope == .all ? $0.series : $0.occurrence } ?? occurrence
         do {
-            let event = try await source.event(id: target.id, calendarId: target.calendarId)
+            // Only a detail fetched for this exact open can replace the editor's initial GET.
+            // Restored drafts can target a different occurrence or master and always revalidate.
+            let detail = openingDetail
+            openingDetail = nil
+            let event: JarvisTodayCalendarEntry
+            if stored == nil, let detail, detail.id == target.id, detail.calendarId == target.calendarId {
+                event = detail
+            } else {
+                event = try await source.event(id: target.id, calendarId: target.calendarId)
+            }
             var latest = CalendarEventDraft(event)
             if body == nil {
                 latest.recurringEventId = event.recurringEventId ?? occurrence.recurringEventId
@@ -740,6 +767,7 @@ public enum JarvisWorkMirrorSwitch: Equatable, Sendable {
                 reminders: reminders, transparency: transparency, noteLink: link, workMirror: workMirror,
                 following: savedScope == .following
             )
+            hasUnconfirmedChange = false
             if savedScope == .following {
                 isSplit = true
                 await onSaved()
@@ -750,13 +778,13 @@ public enum JarvisWorkMirrorSwitch: Equatable, Sendable {
             await adopt(sent: committed, scope: savedScope, rule: sentRule, usesRule: usesRule, source: source)
             await onSaved()
             if conflict != nil { return false }
-            if active != baseline { touch() }
+            if differsFromBaseline { touch() }
             return true
         } catch JarvisCalendarSourceError.conflict {
             if await resolveConflict(sent: draft, scope: savedScope, ruleEdited: usesRule && sentRule.wasEdited,
                                      source: source) {
                 await onSaved()
-                if active != baseline { touch() }
+                if differsFromBaseline { touch() }
                 return true
             }
         } catch JarvisCalendarSourceError.notFound {
@@ -766,14 +794,17 @@ public enum JarvisWorkMirrorSwitch: Equatable, Sendable {
         } catch JarvisCalendarSourceError.refused(let reason) {
             refusal = reason
         } catch let offer as CalendarRecoveryOffer {
+            hasUnconfirmedChange = true
             guard !discarded, needsMatchingMaster, savedScope == .following, active == draft, repeatRule == sentRule else { return false }
             recovery = (offer, draft, sentRule)
         } catch JarvisCalendarSourceError.partlyChanged(let reason) {
+            hasUnconfirmedChange = true
             persistDraft()
             failure = reason
         } catch JarvisCalendarSourceError.readOnly {
             failure = "This calendar is read only."
         } catch {
+            hasUnconfirmedChange = true
             persistDraft()
             failure = draftStored ? "Could not save. Kept on this phone." : "Could not save."
         }
@@ -828,6 +859,7 @@ public enum JarvisWorkMirrorSwitch: Equatable, Sendable {
     }
 
     private func presentConflict(_ latest: CalendarEventDraft, source: JarvisBackendCalendarSource) async -> Bool {
+        hasUnconfirmedChange = true
         conflictSeries = nil
         if needsMatchingMaster {
             guard latest.id == occurrence.id, latest.calendarId == occurrence.calendarId,
@@ -857,7 +889,9 @@ public enum JarvisWorkMirrorSwitch: Equatable, Sendable {
         var fresh = latest
         if fresh.calendarId == nil { fresh.calendarId = sent.calendarId }
         if fresh.recurringEventId == nil { fresh.recurringEventId = sent.recurringEventId }
-        let merged = Self.overlay(active, changesSince: sent, onto: fresh)
+        var merged = Self.overlay(active, changesSince: sent, onto: fresh)
+        // Keep the text as typed when the calendar stores the same: a trailing space must survive its own save.
+        if merged.storedTitle == active.storedTitle { merged.title = active.title }
         // When the two devices changed the same field, applying the changes in the opposite order
         // gives a different result. Keep the local draft and use the existing conflict sheet.
         let remoteLast = Self.overlay(fresh, changesSince: sent, onto: active)
@@ -921,6 +955,26 @@ public enum JarvisWorkMirrorSwitch: Equatable, Sendable {
         }
     }
 
+    /// What to show while a change waits for the owner. `mine` is built the way `keepMyChanges` builds it.
+    public var conflictReview: JarvisCalendarConflictReview? {
+        guard !readOnly, let latest = conflict else { return nil }
+        var myRepeat: JarvisCalendarRecurrenceDraft?
+        var latestRepeat: JarvisCalendarRecurrenceDraft?
+        if showsRepeat, repeatRule.wasEdited {
+            let master = conflictSeries ?? latest
+            var kept = repeatRule
+            kept.rebase(rules: master.recurrence ?? [], anchor: master.start, calendar: repeatCalendar)
+            myRepeat = kept
+            latestRepeat = JarvisCalendarRecurrenceDraft(rules: master.recurrence ?? [], anchor: master.start,
+                                                         calendar: repeatCalendar)
+        }
+        return JarvisCalendarConflictReview(
+            scope: isRepeating ? scope : nil,
+            mine: baseline.map { Self.overlay(active, changesSince: $0, onto: latest) } ?? latest,
+            latest: latest, myRepeat: myRepeat, latestRepeat: latestRepeat
+        )
+    }
+
     public func useLatest() {
         guard let latest = conflict else { return }
         if scope == .all {
@@ -940,7 +994,7 @@ public enum JarvisWorkMirrorSwitch: Equatable, Sendable {
     private static func overlay(_ mine: CalendarEventDraft, changesSince base: CalendarEventDraft,
                                 onto latest: CalendarEventDraft) -> CalendarEventDraft {
         var merged = latest
-        if mine.title != base.title { merged.title = mine.title }
+        if mine.storedTitle != base.storedTitle { merged.title = mine.title }
         if mine.location != base.location { merged.location = mine.location }
         if mine.description != base.description { merged.description = mine.description }
         if mine.start != base.start || mine.end != base.end || mine.allDay != base.allDay {
@@ -1019,6 +1073,7 @@ public enum JarvisWorkMirrorSwitch: Equatable, Sendable {
         } catch JarvisCalendarSourceError.readOnly {
             failure = "This calendar is read only."
         } catch {
+            hasUnconfirmedChange = true
             failure = "Could not delete the event."
         }
     }

@@ -13,11 +13,14 @@ import Observation
     }
     private var journal = Journal()
     private(set) var current = JarvisNotesPreferences()
+    @ObservationIgnored private(set) var taskPinChanges = JarvisTaskPinChanges()
     private var validator: String?
     private var loaded = false
     private var epoch = UUID()
     @ObservationIgnored private var preparing: Task<Void, Never>?
     @ObservationIgnored private var syncing: Task<Void, Never>?
+    @ObservationIgnored private var resendingDrafts = false
+    private(set) var draftSendRevision = 0
     private let file: URL = {
         #if DEBUG && targetEnvironment(simulator)
         if ProcessInfo.processInfo.arguments.contains(where: { $0.hasPrefix("--ui-test") || $0.hasPrefix("--screenshot") }) {
@@ -75,10 +78,11 @@ import Observation
         try? location.setResourceValues(attributes)
     }
 
-    private func project() {
+    private func project(fromServer: Bool = false) {
         var next = journal.server
         for change in journal.pending { next.apply(change) }
         next.appliedSequence = nil
+        taskPinChanges.pinsChanged(to: next.pinnedTaskIds, at: Date(), fromServer: fromServer)
         if next != current {
             current = next
             NotificationCenter.default.post(name: .jarvisNotePinsChanged, object: nil)
@@ -95,6 +99,19 @@ import Observation
         journal = next
         project()
         if let client { Task { await self.refresh(client) } }
+    }
+
+    /// Pins or unpins a task. False when the change could not be kept on this device, so the screen can say so.
+    func setTaskPinned(_ key: String, pinned: Bool, client: JarvisNotesClient?) async -> Bool {
+        await change(.init(pinned ? .pinTask : .unpinTask, id: key), client: client)
+        return current.pinnedTaskIds.contains(key) == pinned
+    }
+
+    /// The open tasks must have been asked for after this: a moment the caller names, or a pin change they disagree
+    /// with.
+    func taskRequirement(since: Date? = nil) -> @Sendable (VaultTaskList) -> Date? {
+        let changes = taskPinChanges
+        return { list in [since, changes.readNeeded(for: list.items)].compactMap { $0 }.max() }
     }
 
     func refresh(_ client: JarvisNotesClient) async {
@@ -114,7 +131,7 @@ import Observation
                         try persist(next)
                         journal = next
                         validator = tag
-                        project()
+                        project(fromServer: true)
                     }
                 }
                 while session == epoch, let change = journal.pending.first {
@@ -127,8 +144,10 @@ import Observation
                     try persist(next)
                     journal = next
                     validator = nil
-                    project()
+                    project(fromServer: true)
                 }
+                // Also after an unchanged answer, so a page whose required read failed asks again.
+                if session == epoch { NotificationCenter.default.post(name: .jarvisNotePreferencesSynced, object: nil) }
             } catch {
                 // A failed or interrupted write keeps the same device, sequence and operation for the next refresh.
             }
@@ -137,8 +156,20 @@ import Observation
         await task.value
     }
 
+    /// The shell and an opening Notes page can see the same offline draft at once.
+    func resendDrafts(_ client: JarvisNotesClient) async {
+        guard !resendingDrafts, !Task.isCancelled else { return }
+        let session = epoch
+        resendingDrafts = true
+        defer { if session == epoch { resendingDrafts = false } }
+        guard await JarvisNoteDraftResender(transport: client).resendAll() > 0, session == epoch else { return }
+        await JarvisAppCache.invalidateAll(.notes)
+        if session == epoch { draftSendRevision += 1 }
+    }
+
     func resetSession() {
         epoch = UUID()
+        resendingDrafts = false
         preparing?.cancel()
         preparing = nil
         syncing?.cancel()
@@ -147,6 +178,7 @@ import Observation
         validator = nil
         journal = Journal()
         current = JarvisNotesPreferences()
+        taskPinChanges = JarvisTaskPinChanges()
         try? FileManager.default.removeItem(at: file)
     }
 }

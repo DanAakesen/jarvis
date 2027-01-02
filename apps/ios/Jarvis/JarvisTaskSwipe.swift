@@ -18,11 +18,13 @@ struct JarvisTaskSwipeAction: Identifiable {
 
 extension View {
     /// `leading` opens from the left edge with its first action at the edge; `trailing` opens from the right edge
-    /// with its last action at the edge. A full swipe does the one at the edge.
+    /// with its last action at the edge. A full swipe does the one at the edge. With `commitsAt` nothing rests open:
+    /// releasing past that distance, or a fling, does the edge action and anything less springs back.
     func jarvisTaskSwipe(
-        leading: [JarvisTaskSwipeAction], trailing: [JarvisTaskSwipeAction], isEnabled: Bool = true
+        leading: [JarvisTaskSwipeAction], trailing: [JarvisTaskSwipeAction], isEnabled: Bool = true,
+        commitsAt: CGFloat? = nil
     ) -> some View {
-        modifier(JarvisTaskSwipe(leading: leading, trailing: trailing, isEnabled: isEnabled))
+        modifier(JarvisTaskSwipe(leading: leading, trailing: trailing, isEnabled: isEnabled, commitsAt: commitsAt))
     }
 }
 
@@ -30,6 +32,7 @@ private struct JarvisTaskSwipe: ViewModifier {
     let leading: [JarvisTaskSwipeAction]
     let trailing: [JarvisTaskSwipeAction]
     let isEnabled: Bool
+    let commitsAt: CGFloat?
 
     @Environment(\.jarvisOpenSwipeRow) private var openRow
     @Environment(\.layoutDirection) private var layoutDirection
@@ -59,8 +62,9 @@ private struct JarvisTaskSwipe: ViewModifier {
         case .leading: origin = leadingWidth
         case .trailing: origin = -trailingWidth
         }
-        let furthestRight = leading.isEmpty ? 0 : rowWidth
-        let furthestLeft = trailing.isEmpty ? 0 : -rowWidth
+        let furthest = commitsAt == nil ? rowWidth : rowWidth * JarvisTaskMetrics.commitReach
+        let furthestRight = leading.isEmpty ? 0 : furthest
+        let furthestLeft = trailing.isEmpty ? 0 : -furthest
         return min(furthestRight, max(furthestLeft, origin + translation))
     }
 
@@ -119,7 +123,7 @@ private struct JarvisTaskSwipe: ViewModifier {
             }
             .padding(.horizontal, JarvisTaskMetrics.swipeTrayPadding)
             .fixedSize(horizontal: true, vertical: false)
-            .frame(width: width, alignment: side)
+            .frame(width: width, alignment: commitsAt == nil ? side : .center)
             .frame(maxHeight: .infinity)
             .clipped()
             .allowsHitTesting(interactive)
@@ -127,7 +131,37 @@ private struct JarvisTaskSwipe: ViewModifier {
         }
     }
 
-    private func button(_ action: JarvisTaskSwipeAction) -> some View {
+    @ViewBuilder private func button(_ action: JarvisTaskSwipeAction) -> some View {
+        if let commitsAt {
+            commitPill(action, progress: min(abs(position) / (commitsAt * 0.8), 1), isArmed: abs(position) >= commitsAt)
+        } else {
+            trayButton(action)
+        }
+    }
+
+    /// The pill of a commit swipe grows with the drag and fills once releasing would act.
+    private func commitPill(_ action: JarvisTaskSwipeAction, progress: CGFloat, isArmed: Bool) -> some View {
+        let palette = design.palette
+        let tint = action.tone == .critical ? palette.critical : palette.positive
+        return VStack(spacing: JarvisTaskMetrics.swipeCaptionGap) {
+            Image(systemName: action.systemImage)
+                .font(JarvisFont.font(size: JarvisTaskMetrics.commitIcon, weight: .semibold))
+                .foregroundStyle(isArmed ? palette.page : palette.ink)
+                .frame(width: isArmed ? JarvisTaskMetrics.commitArmedWidth : JarvisTaskMetrics.commitPillWidth,
+                       height: JarvisTaskMetrics.commitPillHeight)
+                .background { Capsule().fill(isArmed ? tint : palette.surfaceRaised) }
+                .overlay { Capsule().strokeBorder(isArmed ? tint : palette.lineStrong, lineWidth: 1) }
+                .scaleEffect(0.55 + 0.45 * progress)
+            Text(action.title)
+                .font(JarvisFont.font(size: JarvisTaskMetrics.swipeCaption, weight: .medium))
+                .foregroundStyle(isArmed ? tint : palette.inkFaint)
+                .lineLimit(1)
+        }
+        .opacity(progress)
+        .jarvisMotion(.fast, value: isArmed)
+    }
+
+    private func trayButton(_ action: JarvisTaskSwipeAction) -> some View {
         let palette = design.palette
         let tint: Color? = switch action.tone {
         case .plain: nil
@@ -168,10 +202,21 @@ private struct JarvisTaskSwipe: ViewModifier {
         }
     }
 
-    private func finish(_ delta: CGFloat) {
+    private func finish(_ delta: CGFloat, velocity: CGFloat) {
         guard let origin = dragOrigin, isEnabled else { cancel(); return }
         translation = delta * direction
         let moved = position
+        if let commitsAt {
+            let fling = velocity * direction
+            settle(.closed)
+            if moved >= commitsAt || (moved > 40 && fling > JarvisTaskMetrics.flingSpeed), let action = leading.first {
+                action.perform()
+            } else if -moved >= commitsAt || (moved < -40 && fling < -JarvisTaskMetrics.flingSpeed),
+                      let action = trailing.last {
+                action.perform()
+            }
+            return
+        }
         let full = rowWidth * JarvisTaskMetrics.fullSwipeShare
         if rowWidth > 0, moved >= full, let action = leading.first {
             activate(action)
@@ -217,7 +262,7 @@ private struct JarvisTaskSwipePan: UIGestureRecognizerRepresentable {
     let canClose: Bool
     let onBegin: () -> Void
     let onMove: (CGFloat) -> Void
-    let onEnd: (CGFloat) -> Void
+    let onEnd: (_ delta: CGFloat, _ velocity: CGFloat) -> Void
     let onCancel: () -> Void
 
     func makeCoordinator(converter: CoordinateSpaceConverter) -> Coordinator { Coordinator() }
@@ -244,7 +289,7 @@ private struct JarvisTaskSwipePan: UIGestureRecognizerRepresentable {
             onBegin()
             onMove(delta)
         case .changed: onMove(delta)
-        case .ended: onEnd(delta)
+        case .ended: onEnd(delta, pan.velocity(in: pan.view?.window).x)
         case .cancelled, .failed: onCancel()
         default: break
         }

@@ -17,13 +17,36 @@ final class JarvisWidgetSnapshotPublisher {
     private var calendarSource: JarvisBackendCalendarSource?
     private var generation = UUID()
     private var refreshingGeneration: UUID?
+    private var timelineReads: NSObjectProtocol?
+    private var factoryWithdrawals: NSObjectProtocol?
+    private var factoryRefusedAt = Date.distantPast
 
     /// The one Home briefing the Home card, the Lock Screen widget and the widget tap share. It writes the widget copy
     /// itself whenever it changes, so a dismissal, a replacement, an expiry or a sign-out reaches the Lock Screen at once.
-    let briefing = JarvisHomeBriefingStore()
+    /// Its text for the next cold start stays in the app's cache folder: protected, not backed up, and wiped with it.
+    let briefing = JarvisHomeBriefingStore(
+        defaults: .standard,
+        copies: JarvisFileCacheStorage(
+            root: JarvisFileCacheStorage.defaultRoot().appendingPathComponent("home-briefing", isDirectory: true)
+        )
+    )
 
     private init() {
         briefing.onChange = { [weak self] in self?.publishBriefing() }
+        briefing.onSeenNotRecorded = { JarvisWatchBridge.shared.homeSeenNotRecorded($0) }
+        timelineReads = NotificationCenter.default.addObserver(
+            forName: .jarvisReleaseTimelineRead, object: nil, queue: .main
+        ) { [weak self] note in
+            guard let timeline = note.object as? FactoryReleaseTimeline else { return }
+            let askedAt = note.userInfo?["askedAt"] as? Date
+            MainActor.assumeIsolated { self?.publishReleases(timeline, askedAt: askedAt) }
+        }
+        factoryWithdrawals = NotificationCenter.default.addObserver(
+            forName: .jarvisFactoryAccessWithdrawn, object: nil, queue: .main
+        ) { [weak self] note in
+            guard let refusedAt = note.userInfo?["refusedAt"] as? Date else { return }
+            MainActor.assumeIsolated { self?.withdrawFactory(refusedAt: refusedAt) }
+        }
     }
 
     func invalidate() {
@@ -34,6 +57,7 @@ final class JarvisWidgetSnapshotPublisher {
         notesClient = nil
         calendarSource = nil
         briefing.disconnect()
+        JarvisBadges.shared.disconnect()
         JarvisFactoryWidgetActions.handler = nil
         _ = JarvisFactoryWidgetActions.queue?.drain()
         JarvisFactoryWidgetActions.queue = nil
@@ -42,17 +66,28 @@ final class JarvisWidgetSnapshotPublisher {
     }
 
     func configure(client: JarvisClient) {
-        guard !JarvisComposition.accountAccessSuspended, factoryClient == nil else { return }
+        guard !JarvisComposition.accountAccessSuspended else { return }
+        guard factoryClient == nil else {
+            // Unlocked again: the icon catches up with what changed while the app was locked.
+            Task { await JarvisBadges.shared.reconcile() }
+            return
+        }
         factoryClient = JarvisFactoryClient(client: client)
         approvalsClient = JarvisApprovalsClient(client: client)
         healthClient = JarvisHealthClient(client: client)
         notesClient = JarvisNotesClient(client: client)
         calendarSource = JarvisBackendCalendarSource(client: client)
+        JarvisBadges.shared.configure(client: client)
         briefing.connect(JarvisHomeBriefingClient(client: client))
+        // At once, not behind the widget reads below: Home shows the briefing first.
+        briefing.prefetch()
         JarvisFactoryWidgetActions.queue = store.map { JarvisFactoryWidgetActionQueue(directory: $0.directory) }
         JarvisFactoryWidgetActions.handler = { [weak self] action, id in
             guard let self else { throw JarvisFactoryWidgetActions.Failure.unavailable }
+            let current = self.generation
             try await self.run(action, id: id)
+            guard self.generation == current else { return }
+            await JarvisAppCache.invalidateAll(.factory)
             await self.refresh()
         }
         Task { await refresh() }
@@ -60,16 +95,23 @@ final class JarvisWidgetSnapshotPublisher {
 
     /// Runs taps the widget could not run itself, then rewrites every section and reloads the timelines.
     func refresh() async {
+        // Ahead of the guards below: a refresh already running, or no widget store, must not skip the badge. Reads the
+        // two share are joined.
+        Task { await JarvisBadges.shared.reconcile() }
         let current = generation
         guard let store, factoryClient != nil, !JarvisComposition.accountAccessSuspended,
               refreshingGeneration != current else { return }
         refreshingGeneration = current
         defer { if refreshingGeneration == current { refreshingGeneration = nil } }
         if let queue = JarvisFactoryWidgetActions.queue {
+            // A batch of taps needs only one replacement read for the page and the widget.
+            var changed = false
             for pending in queue.drain() {
                 guard generation == current else { return }
-                try? await run(pending.action, id: pending.id)
+                if (try? await run(pending.action, id: pending.id)) != nil { changed = true }
             }
+            guard generation == current else { return }
+            if changed { await JarvisAppCache.invalidateAll(.factory) }
         }
         var snapshot: JarvisWidgetSnapshot
         if case .snapshot(let previous) = store.load() { snapshot = previous } else { snapshot = JarvisWidgetSnapshot() }
@@ -79,10 +121,13 @@ final class JarvisWidgetSnapshotPublisher {
         async let gym = loadGym(now: now)
         async let factory = loadFactory()
         async let delivery = loadDelivery(now: now)
+        async let releases = loadReleases(factoryClient)
         async let notes = loadNotes(now: now)
         async let agenda = loadAgenda(now: now)
+        // Beside the widget reads, never behind them: the briefing is what Home and the Lock Screen show first.
+        async let briefingRead: Void = briefing.ensure()
         let (gymResult, factoryResult, notesResult) = await (gym, factory, notes)
-        await briefing.ensure()
+        await briefingRead
         apply(await composition, to: &snapshot.composition)
         apply(await agenda, to: &snapshot.agenda)
         applyDelivery(await delivery, to: &snapshot.delivery)
@@ -97,16 +142,125 @@ final class JarvisWidgetSnapshotPublisher {
             apply(.failure(error), to: &snapshot.home)
         }
         apply(notesResult, to: &snapshot.notes)
+        let releaseReads = await releases
         guard generation == current else { return }
+        // A read for the page may have stored newer release figures while this ran.
+        if case .snapshot(let latest) = store.load() { snapshot.releases = latest.releases }
+        for read in releaseReads {
+            snapshot.releases = JarvisReleaseWidgetData.section(after: read, over: snapshot.releases)
+        }
+        // A refusal met while this ran: nothing read before it puts a Factory figure back.
+        if factoryRefusedAt >= now { snapshot.withdrawFactory(refusedAt: factoryRefusedAt) }
         snapshot.homeBriefing = briefing.widgetSection()
         try? store.save(snapshot)
         WidgetCenter.shared.reloadAllTimelines()
         await JarvisWatchBridge.shared.publishSnapshotIfReachable()
     }
 
+    /// The release widgets follow without the app on screen; iOS decides when this runs.
+    func refreshReleasesInBackground(client: JarvisClient) async {
+        // Without a sign-in that can be read (the phone is locked) the kept figures stay as they are.
+        guard let store, !JarvisComposition.accountAccessSuspended, let session = try? KeychainTokenStore(),
+              (try? await session.read()) != nil else { return }
+        let current = generation
+        let reads = await loadReleases(JarvisFactoryClient(client: client), project: shownReleaseProject) {
+            // The client deletes the stored sign-in only when the server rejects it.
+            do { return try await session.read() == nil } catch { return false }
+        }
+        guard generation == current else { return }
+        saveReleases(reads)
+    }
+
+    /// A timeline the Releases page just read reaches the widgets as it is, without another request.
+    private func publishReleases(_ timeline: FactoryReleaseTimeline, askedAt: Date?) {
+        guard factoryClient != nil, !JarvisComposition.accountAccessSuspended,
+              shownReleaseProject == timeline.project.id else { return }
+        saveReleases([.reading(JarvisReleaseWidgetData(timeline: timeline, askedAt: askedAt))])
+    }
+
+    /// The project list is refused or gone, so no widget or icon keeps showing figures read from it.
+    private func withdrawFactory(refusedAt: Date) {
+        guard factoryClient != nil, !JarvisComposition.accountAccessSuspended else { return }
+        factoryRefusedAt = refusedAt
+        JarvisBadges.shared.figures.withdraw(\.factory, for: JarvisBadges.shared.figures.account)
+        guard let store else { return }
+        var snapshot: JarvisWidgetSnapshot
+        if case .snapshot(let previous) = store.load() { snapshot = previous } else { snapshot = JarvisWidgetSnapshot() }
+        let before = snapshot
+        snapshot.withdrawFactory(refusedAt: refusedAt)
+        guard snapshot != before else { return }
+        snapshot.version = JarvisWidgetSnapshot.currentVersion
+        try? store.save(snapshot)
+        WidgetCenter.shared.reloadAllTimelines()
+    }
+
+    private var shownReleaseProject: String? {
+        guard let store, case .snapshot(let snapshot) = store.load() else { return nil }
+        return snapshot.releases.value?.projectID
+    }
+
+    private func saveReleases(_ reads: [JarvisReleaseWidgetData.Read]) {
+        guard let store, !reads.isEmpty else { return }
+        var snapshot: JarvisWidgetSnapshot
+        if case .snapshot(let previous) = store.load() { snapshot = previous } else { snapshot = JarvisWidgetSnapshot() }
+        let before = snapshot.releases
+        for read in reads {
+            snapshot.releases = JarvisReleaseWidgetData.section(after: read, over: snapshot.releases)
+        }
+        guard snapshot.releases != before else { return }
+        snapshot.version = JarvisWidgetSnapshot.currentVersion
+        try? store.save(snapshot)
+        // A newer removal time alone changes nothing drawn.
+        if snapshot.releases.status != before.status || snapshot.releases.value != before.value {
+            WidgetCenter.shared.reloadAllTimelines()
+        }
+    }
+
+    /// The release widgets show the first listed project, read through the same cached copy as the Releases page.
+    /// `project` skips the list when the widgets already name one; `isRevoked` says the server rejected the sign-in.
+    private func loadReleases(
+        _ client: JarvisFactoryClient?, project: String? = nil, isRevoked: () async -> Bool = { false }
+    ) async -> [JarvisReleaseWidgetData.Read] {
+        guard let client else { return [] }
+        let began = Date()
+        func failure(_ error: any Error, _ projectID: String?, _ repo: String?) async -> [JarvisReleaseWidgetData.Read] {
+            let read = await JarvisReleaseWidgetData.Read.failure(
+                error, projectID: projectID, repo: repo, askedAt: began, isOffline: Self.isOffline(error),
+                isRevoked: isRevoked())
+            return read.map { [$0] } ?? []
+        }
+        var projectID = project
+        var repo: String?
+        if projectID == nil {
+            let list = await FactoryDeliveryLoader.projects(client: client)
+            guard !list.superseded else { return [] }
+            if list.value == nil, let error = list.error { return await failure(error, shownReleaseProject, nil) }
+            guard let projects = list.value else { return [] }
+            projectID = projects.first?.id
+            repo = projects.first?.repo
+        }
+        guard let projectID else { return [.unavailable(askedAt: began)] }
+        let repository: JarvisRepository<FactoryReleaseTimeline> = await JarvisAppCache.repository(
+            .factory, scope: JarvisFactoryClient.releaseTimelineCacheScope(projectID),
+            refreshTimeout: JarvisFactoryClient.readTimeout
+        ) { _ in .modified(try await client.releaseTimeline(projectId: projectID), validator: nil) }
+        var read = await repository.resolve()
+        // A kept copy of a repository the list no longer names is read again, and never shown.
+        if let repo, let kept = read.value, kept.project.repo != repo { read = await repository.resolve(force: true) }
+        guard !read.superseded else { return [] }
+        var reads: [JarvisReleaseWidgetData.Read] = []
+        if let timeline = read.value, repo == nil || timeline.project.repo == repo {
+            // The value's own request time: a concurrent read may already have replaced the kept copy.
+            reads.append(.reading(JarvisReleaseWidgetData(timeline: timeline, askedAt: read.askedAt ?? began)))
+        }
+        if let error = read.error { reads += await failure(error, projectID, repo) }
+        return reads
+    }
+
     /// Writes the Home briefing section on its own after the store changed, then reloads the widgets. The Watch glance
     /// gets the same copy, also when the store was disconnected, so a sign-out or account change clears it there too.
     private func publishBriefing() {
+        JarvisBadges.shared.messagesChanged(briefing.unseenCount)
         JarvisWatchBridge.shared.homeBriefingChanged(briefing.watchBriefing(sentAt: Date()))
         guard let store, briefing.isConnected, !JarvisComposition.accountAccessSuspended else { return }
         var snapshot: JarvisWidgetSnapshot
@@ -215,12 +369,25 @@ final class JarvisWidgetSnapshotPublisher {
 
     private func loadFactory() async -> Result<(tasks: [FactoryTaskRecord], confirmations: [PendingConfirmation]), Error> {
         guard let factoryClient, let approvalsClient else { return .failure(JarvisTodayDataError.unavailable) }
+        let current = generation
         do {
+            var read = await FactoryDeliveryLoader.projects(client: factoryClient)
+            if read.superseded, !Task.isCancelled { read = await FactoryDeliveryLoader.projects(client: factoryClient) }
+            if let error = read.error {
+                // The widgets' own read of the list met the refusal before the Factory page did.
+                if generation == current, JarvisReadFailure.confirmsLoss(error) {
+                    withdrawFactory(refusedAt: Date())
+                }
+                throw error
+            }
+            guard let list = read.value, !read.superseded else { throw JarvisTodayDataError.unavailable }
+            async let approvals = approvalsClient.pendingConfirmations()
             var tasks: [FactoryTaskRecord] = []
-            for project in try await factoryClient.projects().prefix(3) {
+            for project in list.prefix(3) {
+                try Task.checkCancellation()
                 tasks += try await factoryClient.tasks(projectId: project.id, limit: 100).tasks
             }
-            let confirmations = try await approvalsClient.pendingConfirmations().confirmations
+            let confirmations = try await approvals.confirmations
             return .success((tasks, confirmations))
         } catch {
             return .failure(error)
@@ -256,9 +423,9 @@ final class JarvisWidgetSnapshotPublisher {
         let start = calendar.startOfDay(for: now)
         let end = calendar.date(byAdding: .day, value: 2, to: start) ?? start.addingTimeInterval(2 * 86_400)
         do {
+            async let metadata = try? calendarSource.calendars()
             let entries = try await calendarSource.entries(from: start, to: end)
-            // The calendars only give the entries their colour; a failure leaves them uncoloured.
-            let calendars = (try? await calendarSource.calendars())?.calendars ?? []
+            let calendars = await metadata?.calendars ?? []
             return .success(JarvisWidgetBuilder.agenda(now: now, calendar: calendar, entries: entries, calendars: calendars))
         } catch {
             return .failure(error)
@@ -268,10 +435,12 @@ final class JarvisWidgetSnapshotPublisher {
     /// Dated open tasks from the Home/Tasks cache. Task widgets do not need a Notes request.
     private func loadNotes(now: Date) async -> Result<JarvisNotesWidgetData, Error> {
         guard let notesClient else { return .failure(JarvisTodayDataError.unavailable) }
-        let tasks: JarvisResolved<VaultTaskList> = await JarvisAppCache.repository(.tasks, scope: "open") {
+        let repository: JarvisRepository<VaultTaskList> = await JarvisAppCache.repository(.tasks, scope: "open") {
             try await notesClient.fetchOpenTasks(validator: $0)
-        }.resolve()
-        guard let list = tasks.value else { return .failure(tasks.error ?? JarvisClientError.networkFailure) }
+        }
+        var tasks = await repository.resolve()
+        if tasks.superseded, !Task.isCancelled { tasks = await repository.resolve() }
+        guard let list = tasks.value, !tasks.superseded else { return .failure(tasks.error ?? JarvisClientError.networkFailure) }
         return .success(JarvisWidgetBuilder.notes(now: now, calendar: .current, tasks: list, notes: []))
     }
 

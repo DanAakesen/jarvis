@@ -194,14 +194,14 @@ Waking takes 1.05 s, sleeping 0.7 s (`jarvis-orb-motion.ts`).
 
 | Effects | Where | Max signals | Rate × | Speed × | Brightness | Breathing | Frame rate (quality / cheap) |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `full` (alive) | Voice, Chat, opening and loading | 9 | 1 | 1 | 1 | 0.16 | 60 fps / 20 fps |
+| `full` (alive) | Voice, Chat and loading | 9 | 1 | 1 | 1 | 0.16 | 60 fps / 20 fps |
 | `calm` | every other page (with the orb behind it since 16 Nov, #1923); sheets draw the network without an orb | 2 | 0.6 | 0.55 | 0.55 (energy ×0.4) | 0.1 | 20 fps / 10 fps |
 | `still` | sheets, drawer, privacy cover, Reduce Motion, previews | 0 | 0 | 0 | 0 | 0 | the network is drawn once; no timeline |
 
 - **Calm vs alive (Decision):** the same network everywhere; only the amount of life changes. Calm is "not zero, but
-  less". The opening drives the network with the *working* state while its orb stays calm; loading never implies listening.
+  less". Loading never implies listening.
 - **Chat (Decision):** a live orb at about 30% of the height, diameter `min(0.54 × width, 240)`, at 42% opacity in dark and
-  62% in light, with lines at `intensity` 0.7 so text stays legible. Voice and the opening use intensity 1.
+  62% in light, with lines at `intensity` 0.7 so text stays legible. Voice uses intensity 1.
 - **Still pose (Token):** `stillTime = stillFlow = 2.6` (`jarvis-orb-motion.ts`). Reduce Motion and a Settings
   switch ("Background motion") both draw it. A Live Activity or widget draws the still orb for its state.
 - **Token (Windows):** Windows draws no field. Its orb is the filament orb of the Jarvis design system
@@ -243,8 +243,7 @@ node positions, not a screenshot.
 - **Tokens (web):** `--motion-press` 140ms, `--motion-state` 260ms, `--motion-panel` 420ms, `--motion-fade` 160ms,
   `--motion-ambient` 34s; easing `--ease-standard` `cubic-bezier(.2, .65, .3, 1)`, `--ease-enter` `cubic-bezier(.16, 1, .3, 1)`.
   `data-motion="calm"` slows these by 1.5×; `data-motion="reduced"` sets them to 0.
-- **Tokens (iOS):** filter animation 0.18s, Voice card transitions `.smooth` 0.55s (`voicePanelMotion`), sidebar spring response 0.36 and damping 0.88, opening crossfade 0.3s
-  (0.15s with Reduce Motion), opening bar cycle 1.5s.
+- **Tokens (iOS):** filter animation 0.18s, Voice card transitions `.smooth` 0.55s (`voicePanelMotion`), sidebar spring response 0.36 and damping 0.88, the opening's page crossfade 0.45s into Home (0.2s on a skip).
 - **Decision:** motion needs a stated purpose: feedback, state change, hierarchy or continuity. Acknowledge a press
   immediately. Prefer transform and opacity. No perpetual decoration and no parallax.
 - **Rules:** every transition survives interruption and repeated input without jumps or queued animation. Essential content
@@ -262,10 +261,8 @@ node positions, not a screenshot.
   icons. A swipe reveals actions and a tap executes one.
 - **Page scaffold:** transparent top bar, bold left-aligned title, trailing glass actions level with it, then content.
   One headline per block.
-- **Opening screen:** on a cold start, keep the navy background dark in either appearance. Centre the orb and the white
-  **Jarvis** wordmark, and keep the slim bar clear of the bottom safe area (40% of the width, 3pt, track `#1d3754`,
-  amber `#fdcd51`, no caption or percentage). Indeterminate work is a moving segment, never a fake percent.
-  Crossfade to Home over 0.3s without shrinking the orb; do not replay the opening on a warm resume.
+- **Opening screen (iPhone):** Gravity (#2958), described in `DESIGN.md`; colours and motion come from the theme and
+  the Motion setting. It plays on a cold start only, never on a warm resume.
 - **Chat:** only the user bubble has a surface. While Jarvis works, show one steady line naming the step ("Searching your
   notes…"), not a canned spinner.
 - **Tool activity:** a running row traces the icon outline and shimmers the action label, without pulsing the icon.

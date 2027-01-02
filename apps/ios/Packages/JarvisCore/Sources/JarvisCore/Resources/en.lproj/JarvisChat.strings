@@ -101,6 +101,24 @@
 "chat.keptBehindOne" = "One more kept message waits behind this one, in order. It comes up when this one is retried or dismissed.";
 "chat.keptBehindMany" = "%ld more kept messages wait behind this one, in order. Each comes up when the one before it is retried or dismissed.";
 "chat.handoffPlusApart" = "Your draft in Chat has its own text or files, so what you pick from Home waits apart from it. Your draft is unchanged and nothing was sent. Use + here to add to that draft instead.";
+"chat.homeFollowUp" = "Home message";
+"chat.homeFollowUp.remove" = "Remove the Home message";
+"chat.homeFollowUp.queued" = "Sends with the Home message when this reply ends. If you leave Chat, it sends when you return.";
+"chat.homeFollowUp.queuedFiles" = "Sends with the Home message when this reply ends. Leaving Chat removes the files and cancels this send.";
+"chat.homeFollowUp.stale" = "That Home message changed, so your question was not sent. Choose it again on Home, or remove it.";
+"chat.homeFollowUp.staleRetry" = "That Home message changed. Your question is kept here: choose the message again on Home, or remove it and retry.";
+"chat.homeFollowUp.unavailable" = "Jarvis could not read the Home message just now. Your question and the message are kept; send again.";
+"chat.homeFollowUp.unavailableRetry" = "Jarvis could not read the Home message just now. Retry sends your question with it.";
+"chat.homeFollowUp.unsupported" = "Jarvis cannot take a Home message from this iPhone yet. Your question is kept; remove the message to send it.";
+"chat.homeFollowUp.unsupportedRetry" = "Jarvis cannot take a Home message yet. Your question is kept here: remove the message and retry.";
+"chat.homeFollowUp.staleReply" = "That Home message changed, so Jarvis did not answer. Your question is in the chat; choose the message again on Home to ask about it.";
+"chat.homeFollowUp.unavailableReply" = "Jarvis could not read that Home message, so it did not answer. Your question is in the chat.";
+"chat.homeFollowUp.chosenAgain" = "Home message chosen again. Retry sends your question with it.";
+"chat.homeFollowUp.removedRetry" = "Home message removed. Retry sends your question on its own.";
+"chat.homeFollowUp.changed" = "Changed";
+"chat.homeFollowUp.notTaken" = "Not accepted";
+"chat.mail.waits" = "Your email question is sent as soon as Chat is free. If you leave Chat, it is sent when you return.";
+"chat.mail.selectionUnavailable" = "Jarvis could not use that email. Open it in Mail and try again.";
 "chat.pickKeptApart" = "The message that file was picked for has changed, so the file waits apart from your draft. Your draft is unchanged and nothing was sent. Add it to a new message once your draft is sent or cleared.";
 "chat.pickSignedOut" = "You were signed out of Chat before that file arrived, so it was not added. Choose it again once you are signed in.";
 "chat.pickConversationChanged" = "Chat moved to a different conversation before that file arrived, so it was not added to either one. It waits apart from your draft, which is unchanged, and nothing was sent. Add it to a new message once your draft is sent or cleared.";
@@ -121,6 +139,8 @@
 "chat.sharedDraft.mergeBack" = "Back";
 "chat.sharedDraft.mergeNote" = "Nothing is sent. Check the recipient and the added text before you send.";
 "chat.retryFrameUnavailable" = "Your shared screen is no longer shared, so this message was not sent. Share your screen again and retry.";
+"chat.conversationUnidentified" = "Chat has not found your conversation yet, so nothing was sent. Try again to look further back.";
+"chat.shareAwaitsConversation" = "Jarvis is not receiving your share yet. It starts once your conversation is found.";
 "chat.thinking.generic" = "Thinking it over…";
 "chat.thinking.weather" = "Checking the weather…";
 "chat.thinking.calendar" = "Looking at your calendar…";
@@ -204,6 +224,7 @@
 "chat.turn.working" = "Working…";
 "chat.turn.writing" = "Writing reply…";
 "chat.turn.partial" = "Unfinished reply.";
+"chat.turn.saidAloud" = "Said aloud";
 "chat.turn.stopped" = "Reply stopped.";
 "chat.turn.stopUnconfirmed" = "Couldn't confirm that the reply stopped. Wait for the reply.";
 "chat.turn.unconfirmed" = "I couldn't confirm that reply. If you asked me to do something, check what happened before trying again.";
@@ -232,7 +253,6 @@
 "chat.transcript.jumpToLatest" = "Jump to latest";
 "chat.composer.hideKeyboard" = "Hide keyboard";
 
-// TEST-ONLY chat engine switch (PI). Remove at cutover.
 "chat.block.sourceLine" = "%@ · Issued %@";
 "chat.block.partial" = "Partial result";
 "chat.block.actions" = "Block actions";

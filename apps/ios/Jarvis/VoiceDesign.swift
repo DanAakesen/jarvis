@@ -3,16 +3,13 @@ import SwiftUI
 /// The measurements of the Voice screen, taken from `bundle.css` `.jv-vx--phone` of the approved card
 /// (ScreenVoicePhone). Orb sizes and moves live in `VoiceStageLayout` (JarvisCore) so they can be tested.
 enum VoiceDesign {
-    static let columnTopInset: CGFloat = 30
     static let columnSideInset: CGFloat = 16
     static let columnGap: CGFloat = 6
 
     // State line — reserved full-width row with breathing room above captions and below windows
-    static let stateHeight: CGFloat = 20
     static let stateRowMinHeight: CGFloat = 34
     static let stateVerticalPadding: CGFloat = 6
     static let stateHorizontalPadding: CGFloat = 12
-    static let stateWindowGap: CGFloat = 8
     static let stateDot: CGFloat = 6
     static let stateLiveIcon: CGFloat = 14
     static let stateGap: CGFloat = 7
@@ -30,8 +27,6 @@ enum VoiceDesign {
     static let cameraCaptionStartScale: CGFloat = 0.97
     static let cameraCaptionPreviousOpacity = 0.7
     static let cameraCaptionSeconds = 0.44
-    /// A preview dragged below this part of its travel no longer pushes the orb down.
-    static let cameraPreviewTopBand = 0.15
     static let cameraCaptionAnimation = Animation.timingCurve(0.2, 0.72, 0.28, 1, duration: cameraCaptionSeconds)
 
     // Captions
@@ -56,7 +51,6 @@ enum VoiceDesign {
     static let pagerDot: CGFloat = 6
     static let pagerDotSelectedWidth: CGFloat = 18
     static let pagerGap: CGFloat = 6
-    static let pagerCloseInset: CGFloat = 10
     static let windowInset: CGFloat = 18
     static let previousWindowOpacity = 0.82
 
@@ -130,33 +124,20 @@ enum VoiceDesign {
     static let sheetRowHeight: CGFloat = 46
     static let sheetRowGap: CGFloat = 12
     static let sheetRowFontSize: CGFloat = 15
-    static let sheetLabelFontSize: CGFloat = 12
     static let sheetRowIconWidth: CGFloat = 22
     static let sheetBottom: CGFloat = 8
     static let sheetDimmedOpacity = 0.3
-    static let sheetRise: CGFloat = 24
     static let sheetDismissDistance: CGFloat = 24
     static let sheetNestedInset: CGFloat = 14
 
     // Entrance from the Chat Voice button (ScreenPhoneChatToVoice): the orb starts at the button, at the trailing
     // bottom of Chat, and grows to its place.
-    static let entranceButtonInset: CGFloat = 44
-    static let entranceButtonBottom: CGFloat = 52
-    static let entranceScale: CGFloat = 0.05
     static let controlsRise: CGFloat = 14
 
-    static let stageAnimation = Animation.timingCurve(0.2, 0.8, 0.2, 1, duration: stageSeconds)
     static let fadeAnimation = Animation.timingCurve(0.2, 0.8, 0.2, 1, duration: fadeSeconds)
     static let entranceAnimation = Animation.timingCurve(0.2, 0.9, 0.2, 1, duration: entranceSeconds)
 
-    // Live video preview (ScreenPhoneLiveVideo)
-    static let previewWidth: CGFloat = 132
-    static let previewHeight: CGFloat = 176
-    static let previewInset: CGFloat = 16
-    static let previewButton: CGFloat = 32
-
     // Motion (seconds, multiplied by the Motion setting)
-    static let stageSeconds = 0.5
     static let fadeSeconds = 0.45
     static let entranceSeconds = 0.5
     static let entranceStagger = 0.12

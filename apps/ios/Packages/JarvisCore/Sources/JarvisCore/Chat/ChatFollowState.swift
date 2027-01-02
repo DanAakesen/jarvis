@@ -369,7 +369,6 @@ public struct ChatFollowState: Equatable, Sendable {
             return .none
         }
         self = ChatFollowState()
-        self.isEnabled = true
         self.isSceneActive = isSceneActive
         self.followsCarPlayVoice = followsCarPlayVoice
         return isSceneActive ? .followLatest : .none
@@ -387,7 +386,6 @@ public struct ChatFollowState: Equatable, Sendable {
         self.isSceneActive = isSceneActive
         self.isEnabled = isEnabled
         guard isActive else { return .none }
-        olderFocus = .none
         jumpedToLatest()
         return (isEnabled && isSceneActive) ? .followLatest : .none
     }
@@ -427,6 +425,11 @@ public struct ChatFollowState: Equatable, Sendable {
         awaitingPostIdleBottomSettle = false
         isProgrammaticScroll = false
         olderFocus = .none
+    }
+
+    /// A rebuilt transcript returns to the reader's earlier place: ordinary following stays off until they go back down.
+    public mutating func readingPlaceRestored() {
+        olderMessagesPrepended()
     }
 
     /// The keyboard came up under the composer: the owner is writing, so the latest message must stay in view.

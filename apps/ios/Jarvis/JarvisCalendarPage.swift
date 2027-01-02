@@ -13,32 +13,39 @@ struct JarvisCalendarOpenRequest: Equatable {
 struct JarvisCalendarPage: View {
     let language: JarvisAppLanguage
 
-    @State private var model: JarvisCalendarModel
+    /// The session's model, when the caller keeps one, so leaving and coming back keeps what was read and shown.
+    private let sessionModel: JarvisCalendarModel?
+    @State private var ownModel: JarvisCalendarModel
+    private var model: JarvisCalendarModel { sessionModel ?? ownModel }
     /// A tapped event alert waiting to open its event; cleared once it has been opened.
     @Binding private var openRequest: JarvisCalendarOpenRequest?
     /// A quick action from Home (#2523): New event opens what this page's own + opens.
     @Binding private var quickAction: JarvisQuickAction?
-    @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
     @Environment(\.scenePhase) private var scenePhase
+
+    init(model: JarvisCalendarModel, language: JarvisAppLanguage,
+         openRequest: Binding<JarvisCalendarOpenRequest?> = .constant(nil),
+         quickAction: Binding<JarvisQuickAction?> = .constant(nil)) {
+        self.language = language
+        sessionModel = model
+        _ownModel = State(initialValue: model)
+        _openRequest = openRequest
+        _quickAction = quickAction
+    }
 
     init(source: JarvisBackendCalendarSource?, language: JarvisAppLanguage,
          openRequest: Binding<JarvisCalendarOpenRequest?> = .constant(nil),
          quickAction: Binding<JarvisQuickAction?> = .constant(nil),
          onChanged: @escaping () async -> Void) {
         self.language = language
+        sessionModel = nil
         _openRequest = openRequest
         _quickAction = quickAction
-        let created = JarvisCalendarModel(
+        _ownModel = State(initialValue: JarvisCalendarModel(
             source: source, language: language, calendar: JarvisHealthSyncWindow.calendar, onChanged: onChanged
-        )
-#if DEBUG && targetEnvironment(simulator)
-        created.applyLaunchMode(ProcessInfo.processInfo.arguments)
-#endif
-        _model = State(initialValue: created)
+        ))
     }
-
-    private var palette: JarvisDesignPalette { design.palette }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -52,7 +59,12 @@ struct JarvisCalendarPage: View {
         .toolbar(.hidden, for: .navigationBar)
         .environment(\.calendar, model.calendar)
         .environment(\.timeZone, model.calendar.timeZone)
-        .task(id: model.loadKey) {
+        .task(id: scenePhase == .background ? nil : model.loadKey) {
+            guard scenePhase != .background else { return }
+            if !model.calendarsLoaded {
+                await model.loadCalendars()
+                return
+            }
             await model.load()
 #if DEBUG && targetEnvironment(simulator)
             await model.applyLaunchActions(ProcessInfo.processInfo.arguments)
@@ -70,18 +82,23 @@ struct JarvisCalendarPage: View {
             quickAction = nil
             model.create(on: model.selectedDay)
         }
-        .onAppear { model.reloadDrafts() }
+        .onAppear {
+            model.followToday()
+            model.reloadDrafts()
+        }
         .onReceive(NotificationCenter.default.publisher(for: JarvisDraftStore.didChange).receive(on: DispatchQueue.main)) { _ in
             model.reloadDrafts()
         }
         .onChange(of: scenePhase) { _, phase in
             if phase != .active { model.persistEditorDraft() }
+            if phase == .active { model.followToday() }
         }
         .onDisappear {
             model.persistEditorDraft()
             Task { await model.closeEditor() }
         }
         .sheet(isPresented: Bindable(model).isCalendarsPresented) { JarvisCalendarsSheet(model: model) }
+        .jarvisCalendarReview(model)
         // Leaving an edit and dropping a moved event have no button on screen: both choices open at the bottom edge.
         .jarvisBottomChoice { anchor in
             anchor
@@ -127,8 +144,8 @@ struct JarvisCalendarPage: View {
 
     private func keepNowCurrent() async {
         while !Task.isCancelled {
-            try? await Task.sleep(for: .seconds(60))
-            model.now = Date()
+            do { try await Task.sleep(for: .seconds(60)) } catch { return }
+            if scenePhase == .active { model.now = Date() }
         }
     }
 

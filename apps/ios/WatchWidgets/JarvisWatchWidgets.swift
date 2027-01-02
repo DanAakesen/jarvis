@@ -1,232 +1,302 @@
 import JarvisCore
 import SwiftUI
+import WatchKit
 import WidgetKit
 
-/// What the complications read: the snapshots the Watch app already saved in the App Group. A complication never
-/// calls the network. The app reloads the timelines when it saves a snapshot, signs out or loses the phone; the
-/// timelines below also ask for a reload when a snapshot would expire.
+/// The snapshots the Watch app saved in the App Group. A widget never calls the network; the app reloads the timelines
+/// when it saves a snapshot, signs out or loses the phone.
 private enum WatchWidgetStore {
-    typealias Snapshots = (health: WatchHealthSnapshot?, dashboard: WatchDashboardSnapshot?)
-    static func load() -> Snapshots {
+    static func load() -> (health: WatchHealthSnapshot?, dashboard: WatchDashboardSnapshot?) {
         JarvisPalette.shared.reloadFromDefaults()
         let store = WatchSnapshotStore.appGroup()
         let health = store?.load(.health).flatMap { try? JSONDecoder().decode(WatchHealthSnapshot.self, from: $0) }
         let dashboard = store?.load(.dashboard).flatMap { try? JSONDecoder().decode(WatchDashboardSnapshot.self, from: $0) }
         return (health?.version == 1 ? health : nil, dashboard?.version == 1 ? dashboard : nil)
     }
+
+    @MainActor
+    static func battery(now: Date) -> WatchBatteryReading? {
+        let device = WKInterfaceDevice.current()
+        device.isBatteryMonitoringEnabled = true
+        let charging = device.batteryState == .charging || device.batteryState == .full
+        return WatchBatteryReading(level: device.batteryLevel, isCharging: charging, measuredAt: now)
+    }
+
+    /// The device's midnight, and Copenhagen's, which is when the task ring's day turns.
+    static func midnights(after date: Date, timeZoneID: String?) -> [Date] {
+        [WatchDay.nextMidnight(after: date, timeZoneID: timeZoneID),
+         WatchDay.nextMidnight(after: date, timeZoneID: JarvisInsightsDates.timeZone.identifier)]
+    }
 }
 
 struct WatchProvider: TimelineProvider {
     func placeholder(in context: Context) -> WatchEntry { .init(date: Date(), health: nil) }
-    /// The widget gallery shows no real data; a snapshot taken for a face that is in use does.
+
+    /// The widget gallery shows no real data; a snapshot taken for a face in use does.
     func getSnapshot(in context: Context, completion: @escaping (WatchEntry) -> Void) {
-        completion(context.isPreview ? placeholder(in: context) : entry())
+        if context.isPreview { return completion(placeholder(in: context)) }
+        Task { @MainActor in completion(Self.entries().first ?? .init(date: Date(), health: nil)) }
     }
+
     func getTimeline(in context: Context, completion: @escaping (Timeline<WatchEntry>) -> Void) {
-        let snapshots = WatchWidgetStore.load()
-        let value = entry(at: Date(), snapshots)
-        // Yesterday's numbers, tasks and brief must not show after midnight, and a finished event must not show as the
-        // next one: an entry at each of those moments, never more than a handful.
-        let midnight = WatchDay.nextMidnight(after: value.date, timeZoneID: snapshots.dashboard?.timeZoneID)
-        let eventEnds: [Date] = (snapshots.dashboard?.agenda ?? []).filter { $0.allDay != true }.map(\.end)
-        var moments: [Date?] = [value.health?.expiresAt(), value.health?.stepsExpireAt(), value.dashboard?.expiresAt(), midnight,
-                                value.dashboard?.brief?.generatedAt.addingTimeInterval(900)]
-        moments.append(contentsOf: eventEnds.map { Optional($0) })
-        let expiries = moments.compactMap { $0 }.filter { $0 > value.date && $0 <= midnight }
-        let entries = [value] + Array(Set(expiries)).sorted().map { entry(at: $0, snapshots) }
-        completion(Timeline(entries: entries, policy: .after(value.date.addingTimeInterval(900))))
-    }
-    private func entry(at date: Date = Date(), _ snapshots: WatchWidgetStore.Snapshots = WatchWidgetStore.load()) -> WatchEntry {
-        .init(date: date, health: snapshots.health, dashboard: snapshots.dashboard,
-              dashboardStale: snapshots.dashboard != nil && snapshots.dashboard?.isCurrent(at: date) != true)
-    }
-}
-
-/// Up next. One entry now, then one an hour before each event, at its start and at its end, so the Smart Stack can
-/// raise the card by itself and a finished event never stays; a last one at midnight, when the agenda is no longer
-/// today's. The agenda is the one the Watch app saved; the next reload is in an hour.
-struct WatchUpNextProvider: TimelineProvider {
-    func placeholder(in context: Context) -> WatchUpNextEntry { .init(date: Date()) }
-    func getSnapshot(in context: Context, completion: @escaping (WatchUpNextEntry) -> Void) {
-        completion(context.isPreview ? placeholder(in: context) : steps(now: Date()).first ?? placeholder(in: context))
-    }
-    func getTimeline(in context: Context, completion: @escaping (Timeline<WatchUpNextEntry>) -> Void) {
-        let now = Date()
-        completion(Timeline(entries: steps(now: now), policy: .after(now.addingTimeInterval(3600))))
-    }
-    private func steps(now: Date) -> [WatchUpNextEntry] {
-        let dashboard = WatchWidgetStore.load().dashboard
-        let timeZoneID = dashboard?.timeZoneID
-        let midnight = WatchDay.nextMidnight(after: now, timeZoneID: timeZoneID)
-        let agenda = dashboard.flatMap { WatchDay.isSameDay(now, $0.dayStart, timeZoneID: timeZoneID) ? $0.agenda : nil }
-        let entries = WatchUpNext.steps(agenda, now: now, dayEnd: midnight).map { step in
-            WatchUpNextEntry(
-                date: step.date, event: step.event, agendaKnown: agenda != nil,
-                relevance: step.event == nil ? nil : TimelineEntryRelevance(score: step.relevanceScore, duration: step.relevanceDuration))
+        Task { @MainActor in
+            completion(Timeline(entries: Self.entries(), policy: .after(Date().addingTimeInterval(900))))
         }
-        return entries + [WatchUpNextEntry(date: midnight)]
+    }
+
+    /// Now, then each moment something must change: midnight, an event starting or ending, and data ageing out.
+    @MainActor
+    private static func entries() -> [WatchEntry] {
+        let snapshots = WatchWidgetStore.load()
+        let now = Date()
+        let battery = WatchWidgetStore.battery(now: now)
+        let health = snapshots.health
+        let events = snapshots.dashboard?.agenda ?? []
+        var moments = WatchWidgetStore.midnights(after: now, timeZoneID: snapshots.dashboard?.timeZoneID)
+        moments += events.filter { $0.allDay != true }.flatMap { [$0.start, $0.end] }
+        if let battery { moments.append(battery.expiresAt) }
+        if let health { moments.append((health.newestReadAt ?? health.generatedAt).addingTimeInterval(7_200)) }
+        if let read = snapshots.dashboard?.composition?.generatedAt {
+            moments += [read.addingTimeInterval(WatchBodySparkline.dimAfter),
+                        read.addingTimeInterval(WatchBodySparkline.hideAfter)]
+        }
+        let limit = now.addingTimeInterval(86_400)
+        let dates = [now] + Array(Set(moments.filter { $0 > now && $0 <= limit })).sorted().prefix(12)
+        return dates.map { WatchEntry(date: $0, health: health, dashboard: snapshots.dashboard, battery: battery) }
     }
 }
 
-struct JarvisWatchHealthWidget: Widget {
-    var body: some WidgetConfiguration {
-        StaticConfiguration(kind: WatchComplicationKind.steps, provider: WatchProvider()) { entry in
-            WatchStepsGlance(entry: entry)
-                .containerBackground(for: .widget) { Color.clear }
-                .widgetURL(WatchAppLink.health.url)
-                .jarvisSharedThemeProfile()
-        }.configurationDisplayName("Daily steps").description("Daily steps and what is left to reach your goal, read on your Watch.")
-            .supportedFamilies([.accessoryRectangular])
+struct WatchBriefingEntry: TimelineEntry {
+    var date: Date
+    var slide: JarvisBriefingSlide
+}
+
+/// The briefing card moves to the next message about every 15 minutes, in the iPhone's order.
+struct WatchBriefingProvider: TimelineProvider {
+    private static var noBriefing: JarvisWidgetSnapshot.Section<JarvisHomeBriefingWidgetData> { .init() }
+
+    func placeholder(in context: Context) -> WatchBriefingEntry {
+        .init(date: Date(), slide: JarvisBriefingSlide.at(Date(), section: Self.noBriefing, rotation: nil))
+    }
+
+    func getSnapshot(in context: Context, completion: @escaping (WatchBriefingEntry) -> Void) {
+        if context.isPreview { return completion(placeholder(in: context)) }
+        completion(entries().first ?? placeholder(in: context))
+    }
+
+    func getTimeline(in context: Context, completion: @escaping (Timeline<WatchBriefingEntry>) -> Void) {
+        completion(Timeline(entries: entries(), policy: .after(Date().addingTimeInterval(900))))
+    }
+
+    private func entries() -> [WatchBriefingEntry] {
+        let section = WatchWidgetStore.load().dashboard?.homeBriefing?.section ?? Self.noBriefing
+        let store = JarvisBriefingRotationStore.appGroup(WatchBriefingNextIntent.rotationKey)
+        var rotation = store?.load()
+        let slides = JarvisBriefingSlide.timeline(section: section, rotation: &rotation, now: Date())
+        store?.save(rotation)
+        return slides.map { WatchBriefingEntry(date: $0.date, slide: $0) }
     }
 }
+
+struct WatchNextTaskEntry: TimelineEntry {
+    var date: Date
+    var card: WatchNextTaskCard
+    var openCount: Int?
+    var relevance: TimelineEntryRelevance?
+}
+
+struct WatchNextTaskProvider: TimelineProvider {
+    func placeholder(in context: Context) -> WatchNextTaskEntry {
+        .init(date: Date(), card: WatchNextTaskCard(tasks: nil, queue: []))
+    }
+
+    func getSnapshot(in context: Context, completion: @escaping (WatchNextTaskEntry) -> Void) {
+        completion(context.isPreview ? placeholder(in: context) : entry(at: Date()))
+    }
+
+    func getTimeline(in context: Context, completion: @escaping (Timeline<WatchNextTaskEntry>) -> Void) {
+        let now = Date()
+        let midnights = WatchWidgetStore.midnights(after: now, timeZoneID: WatchWidgetStore.load().dashboard?.timeZoneID)
+        let entries = [entry(at: now)] + Set(midnights).sorted().map { entry(at: $0) }
+        completion(Timeline(entries: entries, policy: .after(now.addingTimeInterval(900))))
+    }
+
+    private func entry(at date: Date) -> WatchNextTaskEntry {
+        let snapshots = WatchWidgetStore.load()
+        let face = WatchEntry(date: date, health: snapshots.health, dashboard: snapshots.dashboard)
+        let list = face.todayDashboard?.todayTasks
+        let card = WatchTaskDoneQueue.appGroup()?.card(preview: list?.tasks)
+            ?? WatchNextTaskCard(tasks: list?.tasks, queue: [])
+        let ring = face.taskRing
+        // A late task, or a tap that needs Dan's eye, raises the card in the Smart Stack.
+        let raised = (ring?.late ?? 0) > 0 ||
+            [WatchNextTaskCard.Status.failed, .changed, .unconfirmed].contains(card.status)
+        return .init(date: date, card: card, openCount: ring?.left ?? list?.totalCount,
+                     relevance: raised ? TimelineEntryRelevance(score: 50) : nil)
+    }
+}
+
+private func circular<Content: View>(
+    _ kind: String, name: String, description: String, link: WatchAppLink,
+    @ViewBuilder content: @escaping (WatchEntry) -> Content
+) -> some WidgetConfiguration {
+    StaticConfiguration(kind: kind, provider: WatchProvider()) { entry in
+        content(entry)
+            .containerBackground(for: .widget) { AccessoryWidgetBackground() }
+            .widgetURL(link.url)
+            .jarvisSharedThemeProfile()
+    }
+    .configurationDisplayName(name)
+    .description(description)
+    .supportedFamilies([.accessoryCircular])
+}
+
+struct JarvisWatchDateWidget: Widget {
+    var body: some WidgetConfiguration {
+        circular(WatchComplicationKind.date, name: "Date", description: "The date ringed by today's events.",
+                 link: .today) { WatchDateGlance(entry: $0) }
+    }
+}
+
 struct JarvisWatchTasksWidget: Widget {
     var body: some WidgetConfiguration {
-        StaticConfiguration(kind: "jarvis.watch.tasks", provider: WatchProvider()) { entry in
-            WatchTasksTodayGlance(entry: entry)
-                .containerBackground(for: .widget) { AccessoryWidgetBackground() }
-                .widgetURL(WatchAppLink.tasks.url)
-                .jarvisSharedThemeProfile()
-        }.configurationDisplayName("Tasks Today").description("Remaining tasks due today.").supportedFamilies([.accessoryCircular])
+        circular(WatchComplicationKind.tasks, name: "Task ring", description: "Tasks done and left today.",
+                 link: .today) { WatchTaskRingGlance(entry: $0) }
     }
 }
-struct JarvisWatchActiveEnergyWidget: Widget {
-    var body: some WidgetConfiguration {
-        StaticConfiguration(kind: "jarvis.watch.active-energy", provider: WatchProvider()) { entry in
-            WatchActiveEnergyGlance(entry: entry)
-                .containerBackground(for: .widget) { AccessoryWidgetBackground() }
-                .widgetURL(WatchAppLink.health.url)
-                .jarvisSharedThemeProfile()
-        }.configurationDisplayName("Active energy").description("Kilocalories burned today, read on your Watch.")
-            .supportedFamilies([.accessoryCircular])
-    }
-}
+
 struct JarvisWatchDictateWidget: Widget {
     var body: some WidgetConfiguration {
-        StaticConfiguration(kind: "jarvis.watch.dictate", provider: WatchProvider()) { _ in
-            WatchActionGlance(icon: .micFill, label: "Dictate a message")
-                .containerBackground(for: .widget) { AccessoryWidgetBackground() }
-                .widgetURL(WatchAppLink.dictate.url)
-                .jarvisSharedThemeProfile()
-        }.configurationDisplayName("Dictate").description("Dictate into a draft, then send manually.").supportedFamilies([.accessoryCircular])
+        circular(WatchComplicationKind.dictate, name: "Dictate", description: "Dictate into a draft, then send.",
+                 link: .dictate) { _ in WatchDictateGlance() }
     }
 }
+
+struct JarvisWatchWeightWidget: Widget {
+    var body: some WidgetConfiguration {
+        circular(WatchComplicationKind.weight, name: "Weight", description: "Latest weight with its 30-day line.",
+                 link: .health) { WatchBodyGlance(entry: $0, metric: .weight) }
+    }
+}
+
+struct JarvisWatchFatWidget: Widget {
+    var body: some WidgetConfiguration {
+        circular(WatchComplicationKind.fat, name: "Body fat", description: "Latest body fat with its 30-day line.",
+                 link: .health) { WatchBodyGlance(entry: $0, metric: .fat) }
+    }
+}
+
+struct JarvisWatchLeanWidget: Widget {
+    var body: some WidgetConfiguration {
+        circular(WatchComplicationKind.lean, name: "Lean mass", description: "Latest lean body mass with its 30-day line.",
+                 link: .health) { WatchBodyGlance(entry: $0, metric: .lean) }
+    }
+}
+
 struct JarvisWatchVoiceWidget: Widget {
     var body: some WidgetConfiguration {
-        StaticConfiguration(kind: "jarvis.watch.voice", provider: WatchProvider()) { _ in
-            WatchTalkGlance()
-                .containerBackground(for: .widget) { AccessoryWidgetBackground() }
-                .widgetURL(WatchAppLink.voice.url)
-                .jarvisSharedThemeProfile()
-        }.configurationDisplayName("Talk").description("Start or resume a spoken conversation.").supportedFamilies([.accessoryCircular])
-    }
-}
-/// A dedicated orb: it returns to the glance at the top and starts no capture, so it is safe to brush. Talk, Dictate
-/// and the others keep their own complications; the orange Action Button belongs to Workout and is not touched.
-struct JarvisWatchOrbWidget: Widget {
-    var body: some WidgetConfiguration {
-        StaticConfiguration(kind: "jarvis.watch.orb", provider: WatchProvider()) { _ in
-            WatchOrbGlance()
-                .containerBackground(for: .widget) { AccessoryWidgetBackground() }
-                .widgetURL(WatchAppLink.dashboard.url)
-                .jarvisSharedThemeProfile()
-        }.configurationDisplayName("Jarvis").description("Opens your glance. It starts nothing.").supportedFamilies([.accessoryCircular])
+        circular(WatchComplicationKind.talk, name: "Talk", description: "Start or resume a spoken conversation.",
+                 link: .voice) { _ in WatchTalkGlance() }
     }
 }
 
-struct JarvisWatchNutritionWidget: Widget {
-    var body: some WidgetConfiguration {
-        StaticConfiguration(kind: "jarvis.watch.nutrition", provider: WatchProvider()) { entry in
-            WatchNutritionGlance(entry: entry)
-                .containerBackground(for: .widget) { Color.clear }
-                .widgetURL(WatchAppLink.nutrition.url)
-                .jarvisSharedThemeProfile()
-        }.configurationDisplayName("Nutrition").description("Today's carbohydrates, fat and protein against your saved goals.")
-            .supportedFamilies([.accessoryRectangular])
-    }
-}
-struct JarvisWatchProteinLeftWidget: Widget {
-    var body: some WidgetConfiguration {
-        StaticConfiguration(kind: "jarvis.watch.protein-left", provider: WatchProvider()) { entry in
-            WatchProteinLeftGlance(entry: entry)
-                .containerBackground(for: .widget) { AccessoryWidgetBackground() }
-                .widgetURL(WatchAppLink.nutrition.url)
-                .jarvisSharedThemeProfile()
-        }.configurationDisplayName("Protein left").description("Grams left to reach today’s protein goal.")
-            .supportedFamilies([.accessoryCircular])
-    }
-}
-
-struct JarvisWatchHomeWidget: Widget {
-    var body: some WidgetConfiguration {
-        StaticConfiguration(kind: "jarvis.watch.home", provider: WatchProvider()) { entry in
-            WatchHomeGlance(entry: entry)
-                .containerBackground(for: .widget) { Color.clear }
-                .widgetURL(WatchAppLink.home.url)
-                .jarvisSharedThemeProfile()
-        }.configurationDisplayName("Home").description("A short highlight from your iPhone Home brief.")
-            .supportedFamilies([.accessoryRectangular])
-    }
-}
-struct JarvisWatchTaskListWidget: Widget {
-    var body: some WidgetConfiguration {
-        StaticConfiguration(kind: "jarvis.watch.task-list", provider: WatchProvider()) { entry in
-            WatchTasksGlance(entry: entry)
-                .containerBackground(for: .widget) { Color.clear }
-                .widgetURL(WatchAppLink.tasks.url)
-                .jarvisSharedThemeProfile()
-        }.configurationDisplayName("Tasks").description("Tasks left today, the first one and your next event.")
-            .supportedFamilies([.accessoryRectangular])
-    }
-}
-struct JarvisWatchBodyFatWidget: Widget {
-    var body: some WidgetConfiguration {
-        StaticConfiguration(kind: "jarvis.watch.body-fat", provider: WatchProvider()) { entry in
-            WatchBodyFatGlance(entry: entry)
-                .containerBackground(for: .widget) { Color.clear }
-                .widgetURL(WatchAppLink.bodyFat.url)
-                .jarvisSharedThemeProfile()
-        }.configurationDisplayName("Body Fat").description("Your latest body fat percentage and three-month trend.")
-            .supportedFamilies([.accessoryRectangular])
-    }
-}
 struct JarvisWatchLogLiftWidget: Widget {
     var body: some WidgetConfiguration {
-        StaticConfiguration(kind: "jarvis.watch.logLift", provider: WatchProvider()) { _ in
-            WatchActionGlance(icon: .dumbbell, label: "Log a lift")
-                .containerBackground(for: .widget) { AccessoryWidgetBackground() }
-                .widgetURL(WatchAppLink.logLift.url)
-                .jarvisSharedThemeProfile()
-        }.configurationDisplayName("Log lift").description("Type or dictate a lift, then save explicitly.")
-            .supportedFamilies([.accessoryCircular])
+        circular(WatchComplicationKind.logLift, name: "Log lift", description: "Type or dictate a lift, then save.",
+                 link: .logLift) { _ in WatchActionGlance(icon: .dumbbell, label: "Log a lift") }
     }
 }
-/// The Smart Stack card that rises by itself before an event.
-struct JarvisWatchUpNextWidget: Widget {
+
+struct JarvisWatchTodayWidget: Widget {
     var body: some WidgetConfiguration {
-        StaticConfiguration(kind: "jarvis.watch.up-next", provider: WatchUpNextProvider()) { entry in
-            WatchUpNextGlance(entry: entry)
+        StaticConfiguration(kind: WatchComplicationKind.today, provider: WatchProvider()) { entry in
+            WatchTodayGlance(entry: entry)
                 .containerBackground(for: .widget) { Color.clear }
-                .widgetURL(WatchAppLink.agenda.url)
+                .widgetURL(WatchAppLink.today.url)
                 .jarvisSharedThemeProfile()
-        }.configurationDisplayName("Up next").description("Your next calendar event. It rises in the Smart Stack before it starts.")
-            .supportedFamilies([.accessoryRectangular])
+        }
+        .configurationDisplayName("Today")
+        .description("Next event, steps to today's goal, gym, runs and battery.")
+        .supportedFamilies([.accessoryRectangular])
     }
 }
+
+struct JarvisWatchBriefingWidget: Widget {
+    var body: some WidgetConfiguration {
+        StaticConfiguration(kind: WatchComplicationKind.briefing, provider: WatchBriefingProvider()) { entry in
+            WatchBriefingCard(slide: entry.slide)
+                .containerBackground(for: .widget) { Color.clear }
+                .widgetURL(Self.url(entry.slide))
+                .jarvisSharedThemeProfile()
+        }
+        .configurationDisplayName("Briefing")
+        .description("Your Home briefing. In the Smart Stack, Next moves on.")
+        .supportedFamilies([.accessoryRectangular])
+    }
+
+    /// The tap opens exactly the message drawn.
+    private static func url(_ slide: JarvisBriefingSlide) -> URL {
+        if case .message(let message, _, _) = slide.content { return WatchAppLink.messageURL(message.ref) }
+        return WatchAppLink.dashboard.url
+    }
+}
+
+struct JarvisWatchNextTaskWidget: Widget {
+    var body: some WidgetConfiguration {
+        StaticConfiguration(kind: WatchComplicationKind.nextTask, provider: WatchNextTaskProvider()) { entry in
+            WatchNextTaskCardView(card: entry.card, openCount: entry.openCount)
+                .containerBackground(for: .widget) { Color.clear }
+                .widgetURL(WatchAppLink.today.url)
+                .jarvisSharedThemeProfile()
+        }
+        .configurationDisplayName("Next task")
+        .description("Your next task. In the Smart Stack, Done completes it.")
+        .supportedFamilies([.accessoryRectangular])
+    }
+}
+
+struct JarvisWatchHealthCardWidget: Widget {
+    var body: some WidgetConfiguration {
+        StaticConfiguration(kind: WatchComplicationKind.healthCard, provider: WatchProvider()) { entry in
+            WatchHealthCard(entry: entry)
+                .containerBackground(for: .widget) { Color.clear }
+                .widgetURL(WatchAppLink.health.url)
+                .jarvisSharedThemeProfile()
+        }
+        .configurationDisplayName("Health")
+        .description("Steps, gym, runs, weight, body fat and lean mass.")
+        .supportedFamilies([.accessoryRectangular])
+    }
+}
+
+/// The orange Action button: assigned once in Settings on the Watch.
+struct JarvisWatchTalkControl: ControlWidget {
+    var body: some ControlWidgetConfiguration {
+        StaticControlConfiguration(kind: "jarvis.watch.control.talk") {
+            ControlWidgetButton(action: WatchTalkIntent()) {
+                Label("Talk", systemImage: "waveform")
+            }
+        }
+        .displayName("Talk to Jarvis")
+        .description("Start a spoken conversation.")
+    }
+}
+
 @main
 struct JarvisWatchWidgetBundle: WidgetBundle {
     var body: some Widget {
-        JarvisWatchUpNextWidget()
-        JarvisWatchHealthWidget()
+        JarvisWatchTodayWidget()
+        JarvisWatchDateWidget()
         JarvisWatchTasksWidget()
-        JarvisWatchActiveEnergyWidget()
         JarvisWatchDictateWidget()
+        JarvisWatchWeightWidget()
+        JarvisWatchFatWidget()
+        JarvisWatchLeanWidget()
+        JarvisWatchBriefingWidget()
+        JarvisWatchNextTaskWidget()
+        JarvisWatchHealthCardWidget()
         JarvisWatchVoiceWidget()
-        JarvisWatchOrbWidget()
-        JarvisWatchNutritionWidget()
-        JarvisWatchHomeWidget()
-        JarvisWatchTaskListWidget()
-        JarvisWatchBodyFatWidget()
         JarvisWatchLogLiftWidget()
-        JarvisWatchProteinLeftWidget()
+        JarvisWatchTalkControl()
     }
 }

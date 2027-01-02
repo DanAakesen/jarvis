@@ -15,7 +15,6 @@ struct VoiceCaptionsView: View {
 
     var isCameraPreview = false
     @Environment(\.jarvisDesign) private var design
-    @Environment(\.jarvisTheme) private var theme
     @State private var follow = ChatFollowState()
     @State private var compactFollow = VoiceCaptionCompactFollow()
     @State private var compactPosition = ScrollPosition()

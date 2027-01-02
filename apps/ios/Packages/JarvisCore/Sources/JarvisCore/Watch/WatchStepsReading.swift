@@ -85,6 +85,9 @@ extension WatchHealthSnapshot {
         }
         if value.dailyKcal == nil, let v = old.dailyKcal { value.dailyKcal = v; retained = true }
         if value.tasksToday == nil, let v = old.tasksToday { value.tasksToday = v; retained = true }
+        // Both carry their own day, so a kept value can never be drawn as another day's.
+        if value.taskSummary == nil { value.taskSummary = old.taskSummary }
+        if value.weekSteps == nil { value.weekSteps = old.weekSteps }
         if weekStart == old.weekStart {
             if value.gym == nil, let v = old.gym { value.gym = v; retained = true }
             if value.runs == nil, let v = old.runs { value.runs = v; retained = true }

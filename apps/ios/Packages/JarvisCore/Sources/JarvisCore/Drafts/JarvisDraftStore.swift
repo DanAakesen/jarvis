@@ -1,7 +1,7 @@
 import Foundation
 
 public enum JarvisDraftKind: String, Codable, Sendable {
-    case note, event
+    case note, event, mail
 }
 
 /// One unsaved edit that is kept on the phone until the server has confirmed it.
@@ -59,7 +59,7 @@ public enum JarvisDraftStoreError: Error, Equatable, Sendable {
     case noAccount
 }
 
-/// The drafts of unsaved note and event edits, one file per draft in the app's own Application Support folder, in a
+/// The drafts of unsaved note, event and mail edits, one file per draft in the app's own Application Support folder, in a
 /// subfolder of the account that is bound. A file is written atomically and protected until the first unlock; the
 /// folder is excluded from the device backup. Without a bound account nothing is read, listed or written, and signing
 /// out only unbinds: the drafts stay on disk for the next sign-in of the same account.
@@ -92,6 +92,7 @@ public final class JarvisDraftStore: @unchecked Sendable {
     private let root: URL
     private let lock = NSLock()
     private var account: String?
+    private var ended = 0
     private var claimed = Set<String>()
     private var holders: [String: UUID] = [:]
 
@@ -103,10 +104,14 @@ public final class JarvisDraftStore: @unchecked Sendable {
 
     public var currentAccount: String? { lock.withLock { account } }
 
+    /// How many sign-ins have ended. Work begun before the latest one must not read or write the drafts again.
+    public var endedSignIns: Int { lock.withLock { ended } }
+
     /// Binds the store to the signed-in account, or to none (`nil`) on sign-out. Nothing is deleted either way.
     public func bind(account newAccount: String?) {
         let changed: Bool = lock.withLock {
             guard account != newAccount else { return false }
+            if account != nil { ended += 1 }
             account = newAccount
             return true
         }

@@ -417,7 +417,6 @@ public final class JarvisSettingsSaveModel {
                 completedSaves += 1
                 for (key, value) in snapshot where pending[key] == value { dropPending(key) }
                 prune()
-                for (key, value) in snapshot where undoWrites[key] == value { undoWrites[key] = nil }
                 savedAt = Date()
                 status = .saved
                 recordUndo(previous, isUndo: isUndo)
@@ -490,8 +489,6 @@ public final class JarvisSettingsSaveModel {
         switch parts.count {
         case 2:
             return JarvisSettingsPatch(area: parts[0], key: parts[1], value: value)
-        case 3 where parts[0] == "roles":
-            return JarvisSettingsPatch(role: parts[1], values: [parts[2]: value])
         case 3:
             return JarvisSettingsPatch(areas: [parts[0]: [parts[1]: .object([parts[2]: value])]])
         default:

@@ -19,7 +19,8 @@ public enum JarvisWidgetCopy: String, CaseIterable, Sendable {
     case minutesShort, hoursShort, hoursMinutesShort, factoryCounts, tasksCaption, late, needsYouCount, then, healthPeriod, healthAt
     case displayNameHomeBriefing, noBriefing
     case delivery, working, queued, doneTitle, emptyDelivery, deliveryNeedsYou, deliveryAsOf, deliveryNothingOpen
-    case awaitingTest, decisionsTitle
+    case awaitingTest
+    case releases, factoryToday, emptyReleases
     public func text(language: JarvisAppLanguage) -> String {
         Self.table[self] ?? ""
     }
@@ -114,16 +115,18 @@ public enum JarvisWidgetCopy: String, CaseIterable, Sendable {
         .healthAt: "Apple Health %@",
         .displayNameHomeBriefing: "Home briefing",
         .noBriefing: "No briefing right now",
-        .delivery: "Delivery",
+        .delivery: "Factory",
         .working: "Working",
         .queued: "Queued",
         .doneTitle: "Done",
-        .emptyDelivery: "No delivery items",
+        .emptyDelivery: "No Factory items",
         .deliveryNeedsYou: "%@ need you",
         .deliveryAsOf: "As of %@",
         .deliveryNothingOpen: "Nothing open",
         .awaitingTest: "Awaiting test",
-        .decisionsTitle: "Decisions",
+        .releases: "Releases",
+        .factoryToday: "Factory today",
+        .emptyReleases: "No releases yet",
     ]
 
     public func formatted(_ argument: String, language: JarvisAppLanguage) -> String {
@@ -201,56 +204,65 @@ public enum JarvisWidgetPhrase {
         "\(JarvisWidgetCopy.noTasksTodayAccent.text(language: language)) \(JarvisWidgetCopy.noTasksTodayRest.text(language: language))"
     }
 
-    /// "1 needs you" / "2 need you", the one total every surface uses for what waits on Dan, tests included.
+    /// "1 needs you" / "2 need you", for decisions only; a test is never part of it (#2761).
     public static func needsYou(_ count: Int, language: JarvisAppLanguage) -> String {
         (count == 1 ? JarvisWidgetCopy.needsYouCount : .deliveryNeedsYou).formatted(String(count), language: language)
     }
 
-    /// What the total is made of, both parts named even at zero: "3 awaiting test · 0 decisions".
-    public static func needsBreakdown(decisions: Int, tests: Int) -> String {
-        "\(FactoryAwaitingTest.tests(tests)) \u{00b7} \(FactoryAwaitingTest.decisions(decisions))"
+    /// What leads where space is tight: the decisions that need him, else the tests. Never their sum.
+    public static func lead(decisions: Int, tests: Int, language: JarvisAppLanguage) -> String? {
+        if decisions > 0 { return needsYou(decisions, language: language) }
+        return tests > 0 ? FactoryAwaitingTest.tests(tests) : nil
     }
 
-    /// The total as a line of its own. Zero is left unsaid only while the count is current; with an `asOf` it shows,
-    /// so an old "nothing" never reads as quiet.
+    /// The lead figure as a line of its own. Zero is left unsaid only while the count is current; with an `asOf` it
+    /// shows, so an old "nothing" never reads as quiet.
     public static func decisionLine(
         _ decisions: Int, tests: Int = 0, asOf: String?, language: JarvisAppLanguage
     ) -> String? {
-        let total = decisions + tests
-        guard let asOf else { return total > 0 ? needsYou(total, language: language) : nil }
-        return "\(needsYou(total, language: language)) \u{00b7} \(asOf)"
+        let lead = lead(decisions: decisions, tests: tests, language: language)
+        guard let asOf else { return lead }
+        return "\(lead ?? needsYou(0, language: language)) \u{00b7} \(asOf)"
     }
 
-    /// The Factory's line on the Lock Screen: what needs Dan with failed tasks beside it, else paused or stuck ones.
-    /// Nil only while the figures are current and there is none of these.
-    public static func factoryAttention(
-        _ data: JarvisFactoryWidgetData, asOf: String?, language: JarvisAppLanguage
-    ) -> String? {
-        let total = data.needsYouTotal, failed = data.count(.failed), waiting = data.count(.waiting)
-        var parts = total > 0 ? [needsYou(total, language: language)] : []
+    /// The Factory's figures on the Lock Screen: the decisions, else the tests, with failed tasks beside them, else
+    /// paused or stuck ones when nothing waits for Dan. Nil when there is none of these.
+    public static func factoryAttention(_ data: JarvisFactoryWidgetData, language: JarvisAppLanguage) -> String? {
+        let lead = lead(decisions: data.count(.awaiting), tests: data.count(.test), language: language)
+        let failed = data.count(.failed), waiting = data.count(.waiting)
+        var parts = lead.map { [$0] } ?? []
         if failed > 0 {
             parts.append("\(failed) \(JarvisWidgetCopy.failed.text(language: language).lowercased())")
-        } else if total == 0, waiting > 0 {
+        } else if lead == nil, waiting > 0 {
             parts.append("\(waiting) \(JarvisWidgetCopy.waiting.text(language: language).lowercased())")
         }
-        guard !parts.isEmpty else { return decisionLine(0, asOf: asOf, language: language) }
-        if let asOf { parts.append(asOf) }
-        return parts.joined(separator: " \u{00b7} ")
+        return parts.isEmpty ? nil : parts.joined(separator: " \u{00b7} ")
     }
 
-    /// The last line on the Lock Screen: the breakdown while something needs Dan, else the pull request with failed
-    /// checks or in review. A failed row with Retry is a crashed session, not a pull request.
+    /// The two lines under the Lock Screen Factory title. An old or partial read takes the second one for its age and
+    /// scope, so a long first line never cuts them off. "All quiet" is only said of a current, complete read.
+    public static func factoryLockLines(
+        _ data: JarvisFactoryWidgetData, asOf: String?, language: JarvisAppLanguage
+    ) -> (first: String, second: String?) {
+        let attention = factoryAttention(data, language: language)
+        if let asOf { return (attention ?? needsYou(0, language: language), asOf) }
+        return (attention ?? JarvisWidgetCopy.allQuiet.text(language: language), factoryLockDetail(data))
+    }
+
+    /// The tests beside the decisions that lead, or with nothing for Dan the pull request with failed checks or in
+    /// review. A failed row with Retry is a crashed session, not a pull request.
     public static func factoryLockDetail(_ data: JarvisFactoryWidgetData) -> String? {
         guard data.needsYouTotal == 0 else {
-            return needsBreakdown(decisions: data.count(.awaiting), tests: data.count(.test))
+            let tests = data.count(.test)
+            return data.count(.awaiting) > 0 && tests > 0 ? FactoryAwaitingTest.tests(tests) : nil
         }
         let failed = data.tasks.first { $0.status == .failed && $0.action != .retry }
         return (failed ?? data.tasks.first { $0.status == .review })?.detail
     }
 
-    /// The Home "Now" phrase: what needs you first, then runs in progress, otherwise "All quiet".
+    /// The Home "Now" phrase: decisions, else tests, then runs in progress, otherwise "All quiet".
     public static func now(_ data: JarvisHomeWidgetData, language: JarvisAppLanguage) -> String {
-        if data.needsYouTotal > 0 { return needsYou(data.needsYouTotal, language: language) }
+        if let lead = lead(decisions: data.approvals, tests: data.tests ?? 0, language: language) { return lead }
         if data.running > 0 {
             return "\(data.running) \(label(data.running, one: .runOne, many: .runMany, language: language))"
         }

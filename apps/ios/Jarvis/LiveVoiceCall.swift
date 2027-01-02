@@ -10,6 +10,12 @@ enum LiveVoiceFailure: Equatable {
     case couldNotStart, couldNotReach, notAvailable
     /// `replaced` is the host ending this call because a newer Live call took its place: the host's own reason, not a fault.
     case stopped, replaced, dropped, ended
+    /// The host no longer holds the dropped call's conversation, so nothing was started. Start again is a new call.
+    case notRejoined
+    /// The same, from a host that cannot check for other calls: Start again only asks to return, so End comes first.
+    case cannotRejoin
+    /// The host started nothing: another call runs, or it cannot tell whether one does.
+    case callActive, callUnknown
     /// The host refused the Home message the call was opened for, before it created anything: the message changed, or it
     /// can no longer be found. No call started, and none starts by itself without the message.
     case briefingStale, briefingUnavailable
@@ -66,7 +72,9 @@ final class LiveVoiceCall {
 
     private(set) var failure: LiveVoiceFailure?
     private(set) var isPreparing = false
-    private(set) var movedToChat = false
+    /// What this call handed to Chat: words Dan had not sent, and presses whose outcome nobody knows.
+    private(set) var movedUnsentWords = false
+    private(set) var movedUnconfirmedPresses = false
     /// The Home message the call was opened for had changed or gone, and the host said so for Dan's first ask: either that
     /// ask was withheld before it was sent, or it was sent and then interrupted (`LiveBriefingNotice`). Set from the host's
     /// own frames, the first loss only, until Dan dismisses it or the next call starts. A message that was taken shows nothing.
@@ -103,6 +111,7 @@ final class LiveVoiceCall {
     @ObservationIgnored private var videoState = LiveVideoState()
     // What the camera's statistics last said (counts and the track's state), shown beside its status.
     @ObservationIgnored private var cameraReading: LiveVideoFlowSample?
+    @ObservationIgnored private var shownFraming: CameraFraming?
     // The source Dan asked for last: Chat's Video at the start of the call, then whichever he started from the "+" popup.
     // Voice's notice and the camera's counts are about this one. Nothing starts a source for him: a source starts only
     // from his choice, and every call asks again; it is never carried over.
@@ -142,6 +151,22 @@ final class LiveVoiceCall {
         return call?.session.isMuted ?? false
     }
 
+    var isInterrupted: Bool {
+        _ = revision
+        return call?.session.isInterrupted ?? false
+    }
+
+    /// Dan can be heard now: the transport is up and the microphone is going out (or he holds it muted).
+    var canSendAudio: Bool {
+        _ = revision
+        return call?.session.canSendAudio ?? false
+    }
+
+    var isTransportDown: Bool {
+        _ = revision
+        return call?.session.sendReadiness.isDisconnected ?? false
+    }
+
     var draft: String {
         _ = revision
         return call?.session.draft ?? ""
@@ -179,6 +204,16 @@ final class LiveVoiceCall {
         _ = revision
         return isLive ? call?.session.binding?.sessionId : nil
     }
+
+    /// Dan's Start behind the live call, so a later call is told apart even when it continues the same conversation.
+    var liveStartNumber: Int? { isLive ? attempt : nil }
+    var messagesCall: JarvisMessageDraft.Call? {
+        guard let sessionID = conversationID, let start = liveStartNumber,
+              let grantID = call?.session.callGrantID else { return nil }
+        return .init(sessionID: sessionID, grantID: grantID, start: start)
+    }
+    /// A screen share goes on behind other apps, so it sees whatever they show.
+    var isSharingScreen: Bool { status(.screen).isBusy }
 
     /// The work the call has seen start and not finish: its own, the lookups for typed messages and what the host kept
     /// running through a reconnect. A watch registration is left out. Voice only shows it; nothing is said or asked.
@@ -241,6 +276,12 @@ final class LiveVoiceCall {
         guard let source = callSource else { return nil }
         let facts = source == .camera ? cameraFacts.map(LiveVoiceCopy.cameraFacts) : nil
         func lines(_ first: String) -> String { [first, facts].compactMap { $0 }.joined(separator: "\n") }
+        // The chosen zoom cannot be framed, so nothing is being sent; another zoom or Stop are the ways on.
+        if source == .camera, let zoom = cameraFraming?.unavailable {
+            return LiveVoiceSourceNotice(
+                text: JarvisVoiceLocalization.string(.cameraZoomUnavailable, zoom: zoom), isProblem: true,
+                recovery: .stop(source))
+        }
         switch shareStatus {
         case .noPicture(let fault):
             // A host that did not take the video gets nothing from another start.
@@ -264,7 +305,7 @@ final class LiveVoiceCall {
     private func recovery(from problem: LiveVideoProblem, _ source: LiveShareSource) -> LiveVoiceSourceNotice.Recovery? {
         switch problem {
         case .permissionDenied: .openSettings
-        case .captureFailed, .refused, .endedByHost, .broadcastEnded, .broadcastBusy:
+        case .captureFailed, .refused, .endedByHost, .broadcastEnded, .broadcastBusy, .leftApp, .phoneLocked:
             canStartShare(source) ? .retry(source) : nil
         case .notAllowed, .noVideo, .unavailable: nil
         }
@@ -280,6 +321,17 @@ final class LiveVoiceCall {
     }
 
     var canFlipCamera: Bool { cameraPreviewFeed?.canFlipCamera == true }
+
+    /// The zoom choices of the camera being sent and what it frames.
+    var cameraFraming: CameraFraming? {
+        _ = revision
+        return cameraPreviewFeed?.cameraFraming
+    }
+
+    func setCameraZoom(_ choice: CameraZoomChoice) {
+        cameraPreviewFeed?.setCameraZoom(choice)
+        changed()
+    }
 
     /// The source can be started now, in this call: the call has video (the offer carried it and the host accepted it),
     /// the host has not withdrawn the source, the source is not already running, and the call's own rules allow it.
@@ -320,13 +372,33 @@ final class LiveVoiceCall {
     /// Stops one source at once, or cancels one that has not begun. The call, its audio and anything it is looking up go on.
     func stopShare(_ source: LiveShareSource) {
         guard isPreparing || isRunning, videoState.status(source).isBusy else { return }
-        if videoState.status(source) == .preparing {
-            videoSerial += 1
-            videoTask?.cancel()
-            videoTask = nil
-        }
+        if videoState.status(source) == .preparing { cancelPreparingShare() }
         stopSource(source)
         refresh(force: true)
+    }
+
+    /// Dan left the app during a live call. The camera never runs behind another app and does not start again by itself.
+    /// A screen share is Dan's own choice to show other apps, so it goes on.
+    func appLeft() { suspendShare(.camera, because: .leftApp) }
+
+    /// The phone locked: nothing on a locked phone is shared.
+    func phoneLocked() { suspendShare(.screen, because: .phoneLocked) }
+
+    private func suspendShare(_ source: LiveShareSource, because problem: LiveVideoProblem) {
+        guard isLive else { return }
+        let status = videoState.status(source)
+        guard status.isBusy else { return }
+        if status == .preparing { cancelPreparingShare() }
+        changeVideo { $0.blocked(source, problem) }
+        if status != .preparing { call?.session.stopShare(source) }
+        if source == .screen { stopScreen() }
+        refresh(force: true)
+    }
+
+    private func cancelPreparingShare() {
+        videoSerial += 1
+        videoTask?.cancel()
+        videoTask = nil
     }
 
     /// Dan's tap on a source that shows no picture: it is stopped and asked for again in the same call. Nothing is
@@ -356,10 +428,20 @@ final class LiveVoiceCall {
         homeBriefing ref: JarvisHomeBriefingRef? = nil
     ) {
         guard canStart else { return }
-        captionState = LiveCaptions()
+        // Start again after a loss asks for the same conversation: its captions and Dan's mute stay. A Home message,
+        // another sign-in or Dan's own End makes a new call, which starts clean.
+        let returns = ref == nil && call?.session.continuableConversationID != nil
+            && epoch == VoiceScreenModel.shared.typedHandoffEpoch
+        if returns {
+            captionState.startSession()
+        } else {
+            captionState = LiveCaptions()
+            call?.session.setMuted(false)
+        }
         failure = nil
         briefingNotice = nil
-        movedToChat = false
+        movedUnsentWords = false
+        movedUnconfirmedPresses = false
         endReported = false
         callShare = source
         isPreviewHidden = false
@@ -373,14 +455,25 @@ final class LiveVoiceCall {
         changed()
     }
 
-    /// End a running call, or cancel one that is still preparing.
-    func end() {
+    /// End a running call, or cancel one that is still preparing. A call that dropped could still resume; Dan's End gives
+    /// that up, so what he typed and any press without a confirmed outcome reach Chat now. A new session's reset is not
+    /// Dan's End (`byDan` false): the saved conversation stays as it is.
+    func end(byDan: Bool = true) {
         captionState = LiveCaptions()
+        if byDan {
+            // Also after a relaunch, when no call object exists to give the conversation up.
+            VoiceLiveRecovery().save(nil)
+        } else {
+            call?.stopSavingConversation()
+        }
         if isPreparing {
             leave()
             return
         }
-        guard isRunning else { return }
+        guard isRunning else {
+            call?.abandonResumption()
+            return
+        }
         endVideo()
         if let call { hangUp(call) }
         refresh(force: true)
@@ -433,6 +526,7 @@ final class LiveVoiceCall {
     }
 
     /// Ends the call, or cancels a start that is still preparing. What was typed and not sent goes to Chat with the call.
+    /// The saved conversation stays as it is: a lapsed session keeps it, while Dan's End and sign-out remove it themselves.
     func leave() {
         attempt += 1
         startTask?.cancel()
@@ -444,6 +538,7 @@ final class LiveVoiceCall {
         callShare = nil
         // The call's own events still count while it ends: they carry the handoff to Chat.
         if let call {
+            call.stopSavingConversation()
             hangUp(call)
             call.abandonResumption()
         }
@@ -453,7 +548,8 @@ final class LiveVoiceCall {
         epoch = nil
         captionState = LiveCaptions()
         failure = nil
-        movedToChat = false
+        movedUnsentWords = false
+        movedUnconfirmedPresses = false
         fingerprint = ""
         changed()
     }
@@ -559,6 +655,7 @@ final class LiveVoiceCall {
             },
             typedOwner: Self.typedOwner,
             typedOwnerEpoch: epoch,
+            recovery: VoiceLiveRecovery(),
             onEvent: { [weak self] event in self?.receive(event, serial: mine) }
         )
         call = created
@@ -588,7 +685,7 @@ final class LiveVoiceCall {
         case .ended(let end, let offer):
             endReported = true
             endVideo()
-            failure = Self.failure(ended: end)
+            failure = Self.failure(ended: end, stillReturns: call?.session.continuableConversationID != nil)
             if let offer { deliver(offer) } else if end.reconnectable { matchHolds() }
         case .typedHandoff(let offer):
             deliver(offer)
@@ -621,20 +718,23 @@ final class LiveVoiceCall {
         switch code {
         case .hangup: nil
         case .localFailure: .couldNotStart
-        case .transportLost: .couldNotReach
+        case .transportLost, "shutdown": .couldNotReach
         default: .notAvailable
         }
     }
 
-    private static func failure(ended end: LiveEnd) -> LiveVoiceFailure? {
+    private static func failure(ended end: LiveEnd, stillReturns: Bool) -> LiveVoiceFailure? {
         switch end.reason {
         case .hangup: nil
         case .revoked: .stopped
         case .staleBriefing: .briefingStale
         case .briefingUnavailable: .briefingUnavailable
+        case .conversationUnavailable: stillReturns ? .cannotRejoin : .notRejoined
+        case .callActive: .callActive
+        case .callStateUnknown, .idleCheckUnsupported: .callUnknown
         case "replaced": .replaced
-        case .transportLost, .desynchronised: .dropped
-        default: .ended
+        case .transportLost, .desynchronised, "shutdown": .dropped
+        default: end.reconnectable ? .dropped : .ended
         }
     }
 
@@ -644,7 +744,8 @@ final class LiveVoiceCall {
         guard let session = call?.session else { return }
         if let epoch, VoiceScreenModel.shared.depositLiveHandoff(offer.handoff, epoch: epoch) {
             session.confirmTypedHandoff(offer.id)
-            movedToChat = true
+            if !offer.handoff.text.isEmpty { movedUnsentWords = true }
+            if !offer.handoff.presses.isEmpty { movedUnconfirmedPresses = true }
         } else {
             session.refuseTypedHandoff(offer.id)
         }
@@ -765,6 +866,8 @@ final class LiveVoiceCall {
 
     func flipCamera() {
         cameraPreviewFeed?.flipCamera()
+        // The other camera's choices can equal these; the next poll still has to show them.
+        shownFraming = nil
         changed()
     }
 
@@ -838,7 +941,8 @@ final class LiveVoiceCall {
             return
         }
         let current = [
-            "\(session.phase)", "\(session.isMuted)", "\(session.typed.isSending)", "\(session.typed.isAvailable)",
+            "\(session.phase)", "\(session.isMuted)", "\(session.isInterrupted)", "\(session.typed.isSending)",
+            "\(session.typed.isAvailable)",
             "\(session.canSendTyped)", session.typed.notice.map { "\($0)" } ?? "",
             "\(session.typedHolds.count)", session.typedReplyNotices.map(\.messageID).joined(separator: ","),
             "\(session.pendingTypedHandoff?.id ?? 0)", session.draft,
@@ -848,8 +952,11 @@ final class LiveVoiceCall {
         changeVideo { $0.sending(session.activeShare) }
         if session.activeShare == .camera { changeVideo { $0.flow(session.cameraFlow) } }
         let reading = session.activeShare == .camera ? session.cameraReading : nil
-        if reading != cameraReading {
+        // The camera's zoom choices arrive once its capture runs, and with no event of their own.
+        let framing = cameraFeed?.cameraFraming
+        if reading != cameraReading || framing != shownFraming {
             cameraReading = reading
+            shownFraming = framing
             changed()
         }
         if force || current != fingerprint {

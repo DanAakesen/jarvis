@@ -28,6 +28,16 @@ struct VoiceScreenShareBridge {
     /// Whose broadcast is running, whoever's it is. Nil when none is.
     var runningOwner: ScreenShareHandoff.Owner? { marker?.owner }
 
+    @concurrent
+    func hasRunningBroadcast() async -> Bool { runningOwner != nil }
+
+    static let privateReview: ScreenShareHandoff.PrivateReview? = {
+        guard let container = VoiceScreenShareContract.containerURL() else { return nil }
+        let review = ScreenShareHandoff.PrivateReview(container: container)
+        review.reset()
+        return review
+    }()
+
     /// The broadcast's own id and whether it is live, read together so a screen never pairs one with the other's state.
     @concurrent
     func readHeartbeat() async -> (isSharing: Bool, shareID: String?) {
@@ -49,7 +59,8 @@ struct VoiceScreenShareBridge {
 
     /// Both reads must name the same broadcast. A fresh file alone cannot identify its owner.
     func latestShareFrame(matching expected: String? = nil) -> (jpeg: Data, shareID: String)? {
-        guard let before = shareID, expected == nil || before == expected else { return nil }
+        guard Self.privateReview?.active != true,
+              let before = shareID, expected == nil || before == expected else { return nil }
         guard let frameURL = fileURL(VoiceScreenShareContract.frameFileName),
               let attributes = try? fileManager.attributesOfItem(atPath: frameURL.path),
               let modifiedAt = attributes[.modificationDate] as? Date,
@@ -61,7 +72,7 @@ struct VoiceScreenShareBridge {
               data.suffix(2).elementsEqual(VoiceScreenShareContract.jpegEndMarker) else {
             return nil
         }
-        guard shareID == before else { return nil }
+        guard shareID == before, Self.privateReview?.active != true else { return nil }
         return (data, before)
     }
 

@@ -44,9 +44,16 @@ struct WatchTextEditor: View {
     var title: String
     @Binding var text: String
     var multiline = false
+    /// Only the composer's draft: its words are private, Done hands them back, and Delete and Cancel are offered.
+    var draftActions: DraftActions?
     @Environment(\.dismiss) private var dismiss
     @State private var failure: String?
     @FocusState private var focused: Bool
+
+    struct DraftActions {
+        let save: () -> Void
+        let delete: () -> Void
+    }
 
     var body: some View {
         ScrollView {
@@ -56,18 +63,55 @@ struct WatchTextEditor: View {
                         .lineLimit(multiline ? 3...8 : 1...1)
                         .watchType(.body)
                         .focused($focused)
+                        .privacySensitive(draftActions != nil)
                         .accessibilityLabel(title)
                     WatchDictateButton(title: title, text: $text, failure: $failure)
                 }
                 if let failure { WatchNote(text: failure, kind: .caution) }
-                WatchPill(title: "Done", kind: .go) { dismiss() }
+                WatchPill(title: "Done", kind: .go) {
+                    draftActions?.save()
+                    dismiss()
+                }
+                if let draftActions {
+                    WatchPill(title: "Delete", kind: .stop, identifier: "watch.draft.delete") {
+                        draftActions.delete()
+                        dismiss()
+                    }
+                }
             }
             .padding(.horizontal, WatchDesignMetrics.pagePadding)
         }
         .background(WatchColor.ground)
         .navigationTitle(title)
+        .toolbar {
+            if draftActions != nil {
+                ToolbarItem(placement: .cancellationAction) {
+                    WatchToolbarButton(icon: .xmark, label: "Cancel") { dismiss() }
+                }
+            }
+        }
         .watchDismissOnSignOut()
         .task { await Task.yield(); focused = true }
+    }
+}
+
+/// The composer's draft in the shared editor, on a copy: Done puts the words back without sending, Delete drops the
+/// unsent draft, and closing any other way leaves it as it was.
+struct WatchDraftEditor: View {
+    let edit: WatchDraftEdit
+    @EnvironmentObject private var model: WatchModel
+    @State private var text: String
+
+    init(edit: WatchDraftEdit) {
+        self.edit = edit
+        _text = State(initialValue: edit.text)
+    }
+
+    var body: some View {
+        WatchTextEditor(title: "Message", text: $text, multiline: true,
+                        draftActions: .init(save: { model.saveDraft(text, from: edit) },
+                                            delete: { model.discardDraft(edit) }))
+            .watchKeepsOpen(.editing, when: true)
     }
 }
 

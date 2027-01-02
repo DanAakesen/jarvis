@@ -34,6 +34,11 @@ final class JarvisDeviceLocation: NSObject, CLLocationManagerDelegate, Observabl
     private static let latestLocationTimestampKey = "jarvis.deviceLocation.latestRequestedTimestamp"
     private static let persistedLocationTimestampKey = "jarvis.deviceLocation.latestPersistedTimestamp"
 
+    /// The Location source is on and iPhone lets Jarvis read it.
+    var isSharingLocation: Bool {
+        locationSourceEnabled == true && [.authorizedAlways, .authorizedWhenInUse].contains(authorizationStatus)
+    }
+
     override init() {
         super.init()
         manager.delegate = self
@@ -230,7 +235,8 @@ final class JarvisDeviceLocation: NSObject, CLLocationManagerDelegate, Observabl
             return true
         } catch {
             if let error = error as? JarvisSettingsClientError,
-               error == .signInRequired || error == .notOwner || error == .httpStatus(403) {
+               (error == .signInRequired && !JarvisComposition.holdsSignIn)
+                || error == .notOwner || error == .httpStatus(403) {
                 disableBackgroundUpdatesForAccountSuspension()
                 JarvisComposition.setAccountAccessSuspended(true)
                 JarvisWatchBridge.shared.stopVoiceForLostAccess()

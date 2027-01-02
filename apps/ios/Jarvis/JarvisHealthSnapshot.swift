@@ -1,6 +1,5 @@
 import Foundation
 import JarvisCore
-import SwiftUI
 
 /// Everything the Health cards read, gathered by the Health area (or by the debug fixtures) so the tabs hold no loading logic.
 struct JarvisHealthSnapshot {
@@ -44,7 +43,6 @@ struct JarvisHealthSnapshot {
     var canLogMeal = true
     var language: JarvisAppLanguage
     var client: JarvisHealthClient?
-    var dashboardLoadID: UUID?
     var isRefreshing = false
 
     var calories: JarvisTodayNutritionBudget.Calories? {

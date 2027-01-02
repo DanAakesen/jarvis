@@ -147,7 +147,7 @@ One row per card. The description is `project/components/<Card>/README.md`, the 
 | Card | What it is | Picture | Note |
 |---|---|---|---|
 | `ScreenWatchApp` | Apple Watch: the app | `pictures/ScreenWatchApp.jpg` |  |
-| `ScreenWatchFaces` | Apple Watch: face, Smart Stack and notifications | `pictures/ScreenWatchFaces.jpg` |  |
+| `ScreenWatchFaces` | Apple Watch: face, Smart Stack and iPhone briefing widget | `pictures/ScreenWatchFaces.jpg` |  |
 
 ## CarPlay
 

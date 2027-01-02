@@ -745,10 +745,21 @@ public struct ChatHistoryPagingState: Equatable, Sendable {
     public var hasOlderMessages: Bool { nextCursor != nil }
     private var didLoadOlderPage = false
     private var hasLoadedHistory = false
+    /// The newest message History has shown in the transcript's unbroken run.
+    private var newestPagedID: Int64?
 
     public init() {}
 
-    public mutating func replaceHistory(nextCursor: String?) {
+    /// The rows a latest page must reach to join the screen without a hole. A reply stream also adds rows, which prove
+    /// nothing about those before them, so this is the newest row History has shown, or the oldest on screen before
+    /// History has shown any.
+    public func joinIDs(shown: [String]) -> [String] {
+        guard let oldest = shown.compactMap(Int64.init).min() else { return [] }
+        return [String(newestPagedID ?? oldest)]
+    }
+
+    public mutating func replaceHistory(nextCursor: String?, pageIDs: [String] = []) {
+        newestPagedID = pageIDs.compactMap(Int64.init).max()
         self.nextCursor = nextCursor
         didLoadOlderPage = false
         hasLoadedHistory = true
@@ -760,7 +771,11 @@ public struct ChatHistoryPagingState: Equatable, Sendable {
         hasLoadedHistory = true
     }
 
-    public mutating func refreshLatestPage(nextCursor: String?) {
+    /// `pageIDs` are the rows of a latest page that joined the screen; a page that did not reach it names none.
+    public mutating func refreshLatestPage(nextCursor: String?, pageIDs: [String] = []) {
+        if let newest = pageIDs.compactMap(Int64.init).max() {
+            newestPagedID = max(newest, newestPagedID ?? newest)
+        }
         guard hasLoadedHistory else {
             self.nextCursor = nextCursor
             hasLoadedHistory = true
@@ -800,6 +815,36 @@ public struct ChatHistoryPagingState: Equatable, Sendable {
         return false
     }
 
+    /// Three new replies of the largest size, each with its request, so a longer gap stays a long gap.
+    private static let maximumCatchUpReads = 6
+
+    /// The service cuts a History page by size (#2913), so the latest one can hold only the newest large reply and not
+    /// reach the rows already shown. Reads on by its cursor until it does and returns them as one page. A full page,
+    /// or a gap longer than these reads, returns the latest page unchanged: a long gap, as before.
+    @MainActor
+    public static func joiningShownRows(
+        _ latest: ChatHistoryPage,
+        pageLimit: Int = 50,
+        existingServerIDs: [String],
+        readOlder: @MainActor (_ before: String) async throws -> ChatHistoryPage
+    ) async throws -> ChatHistoryPage {
+        func reachesShownRows(_ page: ChatHistoryPage) -> Bool {
+            latestPageOverlaps(
+                incomingIDs: page.messages.map(\.id), incomingNextCursor: page.nextCursor,
+                existingServerIDs: existingServerIDs
+            )
+        }
+        var joined = latest
+        var reads = 0
+        while !existingServerIDs.isEmpty, !reachesShownRows(joined), joined.messages.count < pageLimit,
+              reads < maximumCatchUpReads, let cursor = joined.nextCursor {
+            let older = try await readOlder(cursor)
+            joined = ChatHistoryPage(messages: older.messages + joined.messages, nextCursor: older.nextCursor)
+            reads += 1
+        }
+        return reachesShownRows(joined) ? joined : latest
+    }
+
     /// Unified history pages walk descending by numeric message ID; once a page reaches smaller IDs without
     /// containing the target, no older page can contain it.
     public static func hasPassedTarget(targetMessageID: String, pageMessageIDs: [String]) -> Bool {
@@ -824,21 +869,25 @@ public struct ChatHistoryPagingState: Equatable, Sendable {
         applyPage: @MainActor (_ page: ChatHistoryPage, _ replacing: Bool, _ older: Bool, _ paging: ChatHistoryPagingState) -> Bool
     ) async throws -> ChatReplyTargetResolution {
         var paging = initialPaging
-        let firstPage = try await fetchPage(pageLimit, nil)
+        let joinIDs = paging.joinIDs(shown: existingServerIDs)
+        let firstPage = try await joiningShownRows(
+            try await fetchPage(pageLimit, nil), pageLimit: pageLimit, existingServerIDs: joinIDs,
+            readOlder: { try await fetchPage(pageLimit, $0) }
+        )
         let firstIDs = firstPage.messages.map(\.id)
         let overlaps = latestPageOverlaps(
             incomingIDs: firstIDs,
             incomingNextCursor: firstPage.nextCursor,
-            existingServerIDs: existingServerIDs
+            existingServerIDs: joinIDs
         )
         if overlaps {
-            paging.refreshLatestPage(nextCursor: firstPage.nextCursor)
+            paging.refreshLatestPage(nextCursor: firstPage.nextCursor, pageIDs: firstIDs)
             guard applyPage(firstPage, false, false, paging) else { return .superseded }
             if firstIDs.contains(targetMessageID) || existingServerIDs.contains(targetMessageID) {
                 return .found
             }
         } else {
-            paging.replaceHistory(nextCursor: firstPage.nextCursor)
+            paging.replaceHistory(nextCursor: firstPage.nextCursor, pageIDs: firstIDs)
             guard applyPage(firstPage, true, false, paging) else { return .superseded }
             if firstIDs.contains(targetMessageID) {
                 return .found

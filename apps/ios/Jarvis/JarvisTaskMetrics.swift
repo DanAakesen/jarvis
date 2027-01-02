@@ -37,6 +37,13 @@ enum JarvisTaskMetrics {
     static let swipeIcon: CGFloat = 13
     static let swipeCaption: CGFloat = 10.5
     static let fullSwipeShare: CGFloat = 0.6
+    /// A commit swipe (ScreenPhoneFactory `.sw`): the pill, its armed width, how far a row follows and a fling's speed.
+    static let commitPillWidth: CGFloat = 44
+    static let commitArmedWidth: CGFloat = 54
+    static let commitPillHeight: CGFloat = 32
+    static let commitIcon: CGFloat = 16
+    static let commitReach: CGFloat = 0.6
+    static let flingSpeed: CGFloat = 600
     static let sourceChipWidth: CGFloat = 170
     /// The new-task chips start under the title: checkbox slot plus the gap.
     static let newChipsIndent = CGFloat(JarvisDesignTokens.Size.control + JarvisDesignTokens.Space.s2)

@@ -5,7 +5,6 @@ import SwiftUI
 /// while nothing has been read, and the last good value with its read time when a refresh fails. Reading never
 /// writes.
 struct JarvisOwnerSlotSection<Value: Equatable & Sendable, Content: View>: View {
-    @Environment(\.jarvisTheme) private var theme
     let title: String
     var count: Int?
     let slot: JarvisOwnerSlot<Value>

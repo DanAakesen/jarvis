@@ -18,22 +18,26 @@ public final class JarvisChatClient: Sendable {
         "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     ]
-    /// The server stops a reply's progress frames at 1 MiB but always sends `done`, which carries the saved reply (its text came
-    /// through those frames, plus at most 8 blocks of 64 KiB). Reading stops only well above both, so a saved reply is never failed for its size.
-    private static let maximumStreamBytes = 4 * 1024 * 1024
+    /// The server stops a reply's progress frames at 1 MiB but always sends `done`, which carries the whole saved reply. SQL
+    /// holds up to 4 Mi UTF-16 units of its blocks and native results (migration 0175), up to 12 MiB as UTF-8, and its words
+    /// add at most 1 MiB. Reading stops above their sum, so a saved reply is never failed for its size.
+    private static let maximumStreamBytes = 16 * 1024 * 1024
 
     private let client: JarvisClient
     private let reattachPolicy: ReattachPolicy
     private let clock: any ChatClock
+    private let messagesHeaders: [String: String]
 
     public init(
         client: JarvisClient,
         reattachPolicy: ReattachPolicy = ReattachPolicy(),
-        clock: any ChatClock = ContinuousChatClock()
+        clock: any ChatClock = ContinuousChatClock(),
+        supportsMessageDrafts: Bool = false
     ) {
         self.client = client
         self.reattachPolicy = reattachPolicy
         self.clock = clock
+        messagesHeaders = supportsMessageDrafts ? ["X-Jarvis-Messages": "1"] : [:]
     }
 
     public func sharedDraft() async throws -> SharedChatDraftSnapshot {
@@ -105,7 +109,11 @@ public final class JarvisChatClient: Sendable {
         screenContext: String? = nil,
         visualContext: ChatVisualContext? = nil,
         draftRevision: Int? = nil,
-        submissionId: ChatSubmissionID? = nil
+        submissionId: ChatSubmissionID? = nil,
+        notificationQuestionId: ChatSubmissionID? = nil,
+        homeBriefingRef: JarvisHomeBriefingRef? = nil,
+        mailSelection: JarvisMailSelection? = nil,
+        beforeSend: (@Sendable () async throws -> Void)? = nil
     ) async throws -> AsyncThrowingStream<ChatEvent, any Error> {
         try validateTurn(text: text, attachmentIds: attachmentIds, screenContext: screenContext)
         guard screenContext == nil || visualContext == nil else { throw JarvisChatClientError.invalidScreenContext }
@@ -116,23 +124,43 @@ public final class JarvisChatClient: Sendable {
             screenContext: screenContext,
             visualContext: visualContext,
             draftRevision: draftRevision,
-            submissionId: submissionId?.rawValue
+            submissionId: submissionId?.rawValue,
+            notificationQuestionId: notificationQuestionId?.rawValue,
+            homeBriefingRef: homeBriefingRef.map { SendTurnRequest.HomeRef(id: $0.id, revision: $0.revision) },
+            mailSelection: mailSelection,
+            mailSurface: mailSelection == nil ? nil : "iphone"
         ))
+        // Only a turn with a Home reference reads 400 and 503 bodies: they say why the server would not take it.
         let response = try await client.performChatStream(
             method: .post,
             path: ["conversation", "sessions", sessionId, "turns"],
             body: body,
-            additionalSuccessStatuses: [409]
+            headers: messagesHeaders,
+            additionalSuccessStatuses: homeBriefingRef == nil ? [409] : [400, 409, 503],
+            beforeSend: beforeSend
         )
-        if response.statusCode == 409 {
+        if [400, 409, 503].contains(response.statusCode) {
             let refused = try await Self.readBoundedBody(response)
-            // The server checks a stored press before every other refusal, so its answer is read first.
-            if let answer = Self.submissionAnswer(from: refused, sentID: submissionId) { throw answer }
-            if let refusal = Self.draftRefusal(from: refused, sessionId: sessionId, requestedRevision: draftRevision) {
-                throw JarvisChatClientError.draftAlreadySent(refusal)
+            if response.statusCode == 409 {
+                // The server checks a stored press before every other refusal, so its answer is read first.
+                if let answer = Self.submissionAnswer(from: refused, sentID: submissionId) { throw answer }
+                if notificationQuestionId != nil,
+                   let error = try? JSONDecoder().decode([String: String].self, from: refused),
+                   error["error"] == "question_changed" { throw JarvisClientError.httpStatus(404) }
+                if let refusal = Self.draftRefusal(from: refused, sessionId: sessionId, requestedRevision: draftRevision) {
+                    throw JarvisChatClientError.draftAlreadySent(refusal)
+                }
+                if mailSelection != nil, Self.refusalCode(from: refused) == "mail_selection_unavailable" {
+                    throw JarvisChatClientError.mailSelectionUnavailable
+                }
             }
+            if homeBriefingRef != nil,
+               let refusal = Self.homeFollowUpRefusal(from: refused, status: response.statusCode) {
+                throw JarvisChatClientError.homeFollowUpRefused(refusal)
+            }
+            if response.statusCode == 503 { throw JarvisClientError.serviceUnavailable }
             // A busy conversation, a changed tab or any 409 this client does not recognise keeps its old meaning.
-            throw JarvisClientError.httpStatus(409)
+            throw JarvisClientError.httpStatus(response.statusCode)
         }
         return eventStream(from: response, sessionId: sessionId)
     }
@@ -210,7 +238,7 @@ public final class JarvisChatClient: Sendable {
         let response = try await client.performAuthenticatedRequest(
             method: .post,
             path: ["conversation", "sessions", sessionId, "steer"],
-            headers: turnId.map { ["X-Jarvis-Turn-Id": $0] } ?? [:],
+            headers: messagesHeaders.merging(turnId.map { ["X-Jarvis-Turn-Id": $0] } ?? [:]) { _, new in new },
             body: try encode(SteerTurnRequest(
                 draftRevision: draftRevision, text: text, submissionId: submissionId?.rawValue
             )),
@@ -469,9 +497,12 @@ public final class JarvisChatClient: Sendable {
                                 if receivedDone { break }
                             }
                             if !receivedDone {
+                                // `finish` returns only a frame the stream ended inside. One that cannot be read was cut
+                                // off, so the connection was lost rather than the reply invalid.
                                 for event in parser.finish() {
-                                    if try emit(event) {
-                                        receivedDone = true
+                                    do {
+                                        receivedDone = try emit(event)
+                                    } catch JarvisChatClientError.invalidResponse {
                                         break
                                     }
                                 }
@@ -527,8 +558,6 @@ public final class JarvisChatClient: Sendable {
                 if case .httpStatus(404) = error { throw JarvisChatClientError.turnNotFound }
                 guard Self.isRetryable(error) else { throw error }
                 try await waitForNextAttempt(since: start)
-            } catch is CancellationError {
-                throw CancellationError()
             }
         }
     }
@@ -691,6 +720,19 @@ public final class JarvisChatClient: Sendable {
         return (try? JSONDecoder().decode(DraftAlreadySentBody.self, from: data))?.code
     }
 
+    static func homeFollowUpRefusal(from data: Data, status: Int) -> ChatHomeFollowUpRefusal? {
+        guard data.count <= 16 * 1024,
+              let body = try? JSONDecoder().decode(PiFailureBody.self, from: data),
+              let refusal = body.error.flatMap(ChatHomeFollowUpRefusal.init(rawValue:))
+        else { return nil }
+        let expected = switch refusal {
+        case .stale: 409
+        case .unavailable: 503
+        case .unsupported: 400
+        }
+        return status == expected ? refusal : nil
+    }
+
     /// Decodes a `draft_already_sent` refusal for the exact revision this request carried. Anything else, including a
     /// refusal for another revision or session or one sent without a revision, is not recognised and returns nil.
     ///
@@ -779,12 +821,21 @@ private struct SessionRequest: Encodable {
 }
 
 private struct SendTurnRequest: Encodable {
+    struct HomeRef: Encodable {
+        let id: String
+        let revision: String
+    }
+
     let text: String
     let attachmentIds: [String]?
     let screenContext: String?
     let visualContext: ChatVisualContext?
     let draftRevision: Int?
     let submissionId: String?
+    let notificationQuestionId: String?
+    let homeBriefingRef: HomeRef?
+    let mailSelection: JarvisMailSelection?
+    let mailSurface: String?
 }
 
 private struct PiFailureBody: Decodable {

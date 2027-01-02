@@ -51,9 +51,10 @@ struct JarvisChatToolActivityList: View {
     }
 
     private func callRow(_ call: ChatToolActivityGroup.Call, title: String) -> some View {
-        JarvisToolActivityRow(kind: call.kind, status: call.status, title: title, statusText: statusText(call.status))
+        JarvisToolActivityRow(kind: call.kind, status: call.status, title: title,
+                              statusText: call.receipt ?? statusText(call.status))
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel(accessibilityLabel(title, call.status))
+            .accessibilityLabel(call.receipt.map { "\(title), \($0)" } ?? accessibilityLabel(title, call.status))
     }
 
     /// Success and running are shown by the icon alone; problems also say so in text so colour is never the only cue.

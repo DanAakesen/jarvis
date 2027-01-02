@@ -121,6 +121,5 @@ private enum JarvisAppearanceAudit: String {
         case .darkSpacious, .darkComposer: .large
         }
     }
-    var reduceTransparency: Bool { self == .lightCompact }
 }
 #endif

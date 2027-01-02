@@ -48,9 +48,14 @@ public enum WatchCodec {
 /// Allow-listed paired-device operations. Credentials use a separate Keychain-only channel.
 public enum WatchAction: String, Codable, Sendable {
     case snapshot, history, sendTurn, tasks, workouts, lifts, saveLift, deleteLift, captureLift, logWorkout
-    case dashboard, brief, agenda, bodyFat, notes, note, nutrition
+    /// A Chat turn about one Home message. Its own action, so an iPhone without it refuses the whole request instead
+    /// of sending the words as ordinary Chat.
+    case sendHomeTurn
+    case dashboard, brief, agenda, bodyFat, notes, note
     case createWatchTask, updateWatchTask, completeWatchTask
-    case projects, factoryTasks, createFactoryTask, startVoice, voiceHeartbeat, audio, muteVoice, playbackCompleted, endVoice
+    case answerReminder
+    case respondToNotification
+    case startVoice, voiceHeartbeat, audio, muteVoice, playbackCompleted, endVoice
     case startDictation, dictationAudio, finishDictation, cancelDictation
 }
 
@@ -68,11 +73,14 @@ public struct WatchRequest: Codable, Equatable, Sendable {
     }
     public var isValid: Bool {
         version == 1 && (sequence == nil || action == .audio) && (text?.utf8.count ?? 0) <= 8_000 && (itemID?.utf8.count ?? 0) <= 200 &&
-        (data?.count ?? 0) <= WatchLimits.payloadBytes && (action != .sendTurn || !(text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) &&
-            (action != .createFactoryTask || factorySubmission != nil) &&
+        (data?.count ?? 0) <= WatchLimits.payloadBytes &&
+            ((action != .sendTurn && action != .sendHomeTurn) || !(text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) &&
+            (action != .sendHomeTurn || homeMessage != nil) &&
             (action != .createWatchTask || createWatchTaskRequest != nil) &&
             (action != .updateWatchTask || updateWatchTaskRequest != nil) &&
             (action != .completeWatchTask || completionWatchTask != nil) &&
+            (action != .answerReminder || reminder != nil) &&
+            (action != .respondToNotification || notificationResponse != nil) &&
             (action != .captureLift || liftCapture != nil) &&
             (action != .logWorkout || sessionInput != nil) && validDictation
     }
@@ -90,6 +98,115 @@ public struct WatchRequest: Codable, Equatable, Sendable {
         default:
             return true
         }
+    }
+}
+
+/// No stored Watch task, row index or title can substitute for the occurrence from the mirrored notification.
+public extension WatchRequest {
+    static func answerReminder(_ action: JarvisReminderAction, session: UUID) throws -> Self {
+        .init(action: .answerReminder, text: action.decision.rawValue, itemID: action.id, data: try WatchCodec.encode(session))
+    }
+
+    static func respond(to action: JarvisNotificationAction, session: UUID, confirmDelete: Bool = false) throws -> Self {
+        .init(action: .respondToNotification, itemID: session.uuidString,
+              data: try WatchCodec.encode(action), flag: confirmDelete)
+    }
+
+    func response(for session: UUID) -> JarvisNotificationAction? {
+        guard itemID == session.uuidString else { return nil }
+        return notificationResponse
+    }
+
+    private var notificationResponse: JarvisNotificationAction? {
+        guard action == .respondToNotification, let itemID, UUID(uuidString: itemID) != nil,
+              text == nil, sequence == nil, let flag, let data,
+              let value = try? JSONDecoder().decode(JarvisNotificationAction.self, from: data) else { return nil }
+        if flag, case .undo = value { return value }
+        return flag ? nil : value
+    }
+
+    func reminder(for session: UUID) -> JarvisReminderAction? {
+        guard let reminder, reminder.session == session else { return nil }
+        return reminder.action
+    }
+
+    private var reminder: (session: UUID, action: JarvisReminderAction)? {
+        guard action == .answerReminder, flag == nil, sequence == nil,
+              let itemID, let text, let decision = JarvisReminderAction.Decision(rawValue: text),
+              let tap = JarvisReminderAction(occurrence: itemID, decision: decision),
+              let data, data.count <= 64, let session = try? JSONDecoder().decode(UUID.self, from: data)
+        else { return nil }
+        return (session, tap)
+    }
+}
+
+/// A Watch Chat turn about one exact Home message ("tell me more", "yes, do that"). The iPhone sends it with that id
+/// and revision, for the sign-in whose copy showed it, or not at all.
+public extension WatchRequest {
+    private struct HomeMessage: Codable { let id: String; let revision: String; let account: String }
+
+    /// `account` is the sign-in of the copy that showed the message (`WatchHomeBriefing.section.value?.account`). A copy
+    /// that names none cannot be followed up.
+    static func sendTurn(_ text: String, about message: JarvisHomeBriefingRef, account: String?) throws -> WatchRequest {
+        guard let account, !account.isEmpty else { throw WatchFailure.messageChanged }
+        return .init(action: .sendHomeTurn, text: text,
+                     data: try WatchCodec.encode(HomeMessage(id: message.id, revision: message.revision, account: account)))
+    }
+
+    private var homeContext: HomeMessage? {
+        guard action == .sendHomeTurn, let data, let value = try? JSONDecoder().decode(HomeMessage.self, from: data),
+              [value.id, value.revision, value.account].allSatisfy({ !$0.isEmpty && $0.utf16.count <= 128 })
+        else { return nil }
+        return value
+    }
+
+    var homeMessage: JarvisHomeBriefingRef? {
+        homeContext.map { JarvisHomeBriefingRef(id: $0.id, revision: $0.revision) }
+    }
+
+    var homeAccount: String? { homeContext?.account }
+}
+
+/// The iPhone's side of a Watch Chat turn. A turn about a Home message goes with exactly that id and revision, only
+/// while the iPhone's sign-in is the one whose copy showed it; it is never sent as ordinary Chat instead.
+public enum WatchChatTurn {
+    /// `account` is the iPhone's sign-in now. It is checked before `session` gives the Chat session, again after it and
+    /// once more as the request leaves, so a sign-out or another sign-in during any of those waits sends nothing.
+    @MainActor
+    public static func send(
+        _ request: WatchRequest, through chat: JarvisChatClient,
+        account: @escaping @MainActor @Sendable () -> String?, session: @MainActor () async throws -> String
+    ) async throws -> AsyncThrowingStream<ChatEvent, any Error> {
+        try require(request, signedInAs: account())
+        let sessionId = try await session()
+        try require(request, signedInAs: account())
+        var beforeSend: (@Sendable () async throws -> Void)?
+        if request.action == .sendHomeTurn {
+            beforeSend = { try await require(request, signedInAs: account()) }
+        }
+        do {
+            return try await chat.sendTurn(
+                sessionId: sessionId, text: request.text ?? "", homeBriefingRef: request.homeMessage,
+                beforeSend: beforeSend)
+        } catch let error as JarvisChatClientError where error.homeFollowUpRefusal != nil {
+            throw WatchFailure.messageChanged
+        }
+    }
+
+    @MainActor
+    private static func require(_ request: WatchRequest, signedInAs account: String?) throws {
+        guard request.action == .sendHomeTurn else { return }
+        guard let expected = request.homeAccount else { throw WatchFailure.invalidRequest }
+        guard expected == account else { throw WatchFailure.messageChanged }
+    }
+
+    /// What the Watch is told when a reply fails, from the server's code or the error the stream threw.
+    public static func failure(code: String?) -> WatchFailure {
+        code.flatMap(ChatHomeFollowUpRefusal.init(rawValue:)) != nil ? .messageChanged : .failed
+    }
+
+    public static func failure(for error: any Error) -> WatchFailure {
+        (error as? JarvisChatClientError)?.homeFollowUpRefusal != nil ? .messageChanged : .failed
     }
 }
 
@@ -129,8 +246,11 @@ public struct WatchVoiceBackpressure: Sendable {
 
 public enum WatchFailure: String, Error, Codable, Sendable {
     case unavailable, healthUnavailable, signInRequired, network, credentialStorage, dictationSetup, invalidRequest, failed, busy
+    /// A turn about a Home message the server no longer has; nothing was sent.
+    case messageChanged
     public var message: String {
         switch self {
+        case .messageChanged: "That Home message changed or is gone. Open the current one first."
         case .unavailable: "Connect to your iPhone and open Jarvis."
         case .healthUnavailable: "Health history is unavailable. Try again on your iPhone."
         case .signInRequired: "Sign in to Jarvis on your iPhone."
@@ -153,9 +273,20 @@ public struct WatchReply: Codable, Sendable {
     public var voicePipeline: Bool?
     /// The data leaves something out: for Workouts, the iPhone could not read Apple Health.
     public var partial: Bool?
+    /// Opaque sign-in scope of the paired phone that answered a live dashboard read.
+    public var reminderSession: UUID?
     public init(id: UUID, data: Data? = nil, failure: WatchFailure? = nil, taskError: WatchTaskMutationFailure? = nil, voicePipeline: Bool? = nil, partial: Bool? = nil) {
         self.id = id; self.data = data; self.failure = failure; self.taskError = taskError; self.voicePipeline = voicePipeline
         self.partial = partial
+    }
+
+    /// The Watch signs itself out on `signInRequired`, so the iPhone says it only while it holds no sign-in. Otherwise
+    /// the request was refused for a replaced one: it failed, and it is not sent again.
+    public func answering(holdingSignIn: @autoclosure () -> Bool) -> WatchReply {
+        guard failure == .signInRequired, holdingSignIn() else { return self }
+        var reply = self
+        reply.failure = .failed
+        return reply
     }
 }
 
@@ -256,6 +387,17 @@ public struct WatchHealthSnapshot: Codable, Equatable, Sendable {
     public var tasksToday: Int?
     /// True when the iPhone could not read Apple Health, so `gym` and `runs` were not updated.
     public var trainingIncomplete: Bool?
+    /// The server's task counts for the ring. Nil when they could not be read; never zero in that case.
+    public var taskSummary: JarvisTaskTodaySummary?
+    /// This week's steps from Monday, by `yyyy-MM-dd`, for the step catch-up.
+    public var weekSteps: [String: Int]?
+    /// The newest iPhone read folded in. Retained values keep their own age in `generatedAt`, so this is what keeps a
+    /// late, older read from replacing newer counts.
+    public var newestReadAt: Date?
+
+    public func accepts(_ incoming: WatchHealthSnapshot) -> Bool {
+        incoming.generatedAt >= (newestReadAt ?? generatedAt)
+    }
     public init(now: Date = Date(), calendar: Calendar = .current) {
         generatedAt = now; dayStart = calendar.startOfDay(for: now)
         weekStart = calendar.dateInterval(of: .weekOfYear, for: now)?.start ?? dayStart
@@ -289,7 +431,6 @@ public struct WatchLiftInput: Codable, Equatable, Sendable {
               case .number(let weight)? = record["weightKg"],
               case .number(let repCount)? = record["reps"],
               case .number(let setCount)? = record["sets"],
-              repCount.isFinite, setCount.isFinite,
               (1...1000).contains(repCount), (1...100).contains(setCount),
               repCount.rounded() == repCount, setCount.rounded() == setCount else { return nil }
         self.init(exercise: name, kilograms: weight, reps: Int(repCount), sets: Int(setCount))
@@ -301,13 +442,43 @@ public struct WatchLiftInput: Codable, Equatable, Sendable {
     }
 }
 
+/// One edit of the waiting draft: the words the editor opens with, tied to the composer that held them.
+public struct WatchDraftEdit: Equatable, Identifiable, Sendable {
+    public let id: UUID
+    public let text: String
+}
+
 /// Dictation never submits a message. Failed sends preserve the draft for manual recovery.
 public struct WatchComposer: Equatable, Sendable {
     public var draft = ""
     public private(set) var sending = false
+    /// New on Delete and with a new composer at sign-out, so an edit begun before either cannot write back.
+    private var generation = UUID()
     public init() {}
     public mutating func appendDictation(_ text: String) {
         draft = draft.isEmpty ? text : draft + " " + text
+    }
+    public func editDraft() -> WatchDraftEdit? {
+        guard !sending, !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return WatchDraftEdit(id: generation, text: draft)
+    }
+    /// Done: the edited words replace the draft, without sending. Dropped if that draft is gone, changed or being sent.
+    @discardableResult
+    public mutating func save(_ text: String, from edit: WatchDraftEdit) -> Bool {
+        guard stillHolds(edit) else { return false }
+        draft = text
+        return true
+    }
+    /// Delete: the unsent draft only.
+    @discardableResult
+    public mutating func discard(_ edit: WatchDraftEdit) -> Bool {
+        guard stillHolds(edit) else { return false }
+        draft = ""
+        generation = UUID()
+        return true
+    }
+    private func stillHolds(_ edit: WatchDraftEdit) -> Bool {
+        !sending && edit.id == generation && draft == edit.text
     }
     public mutating func beginSend() -> String? {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -355,20 +526,5 @@ public struct WatchHistoryMessage: Codable, Sendable {
         self.id = id
         self.role = role
         self.text = WatchLimits.displayText(text, maximumBytes: WatchLimits.payloadBytes / 2)
-    }
-}
-
-public struct WatchFactoryTask: Codable, Sendable, Identifiable {
-    public var id: String
-    public var title: String
-    public var state: String
-    public var request: String
-    public var activity: String?
-    public init(_ task: FactoryTaskRecord) {
-        id = task.id
-        title = WatchLimits.displayText(task.title, maximumBytes: 200, notice: "…")
-        state = task.state.rawValue
-        request = WatchLimits.displayText(task.request, maximumBytes: 1_000, notice: "… Full task on iPhone.")
-        activity = task.activity.map { WatchLimits.displayText($0, maximumBytes: 200, notice: "…") }
     }
 }

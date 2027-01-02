@@ -25,6 +25,12 @@ enum JarvisPictureMetrics {
     static let compactPaddingX: CGFloat = 16
     static let segmentInset: CGFloat = 4
     static let segmentPaddingX: CGFloat = 14
+    static let lensDot: CGFloat = 3
+    static let lensDotInset: CGFloat = 3
+
+    static let focusSize: CGFloat = 72
+    static let focusStroke: CGFloat = 1.5
+    static let focusDuration: Duration = .seconds(1)
 
     static let messageIcon: CGFloat = 34
     static let messageTitle: CGFloat = 16
@@ -209,11 +215,14 @@ struct JarvisCameraShutter: View {
     }
 }
 
-/// The lens choice of the camera screen: only the lenses the phone has, the chosen one on `fillSelected`.
+/// The zoom choices of the camera screen and the live video, the chosen one on `fillSelected`.
 struct JarvisLensSegments: View {
     struct Item: Identifiable, Equatable {
         let id: String
         let label: String
+        /// A dot under the label: what it frames is a lens's own picture, not a crop.
+        var marksLens = false
+        var spokenLabel: String?
     }
 
     let items: [Item]
@@ -237,9 +246,20 @@ struct JarvisLensSegments: View {
                         .background {
                             if isSelected { Capsule().fill(design.palette.fillSelected) }
                         }
+                        .overlay(alignment: .bottom) {
+                            if item.marksLens {
+                                Circle()
+                                    .fill(isSelected ? design.palette.ink : design.palette.inkMuted)
+                                    .frame(width: JarvisPictureMetrics.lensDot, height: JarvisPictureMetrics.lensDot)
+                                    .padding(.bottom, JarvisPictureMetrics.lensDotInset)
+                            }
+                        }
                         .contentShape(Capsule())
                 }
                 .buttonStyle(JarvisPressableRowButtonStyle())
+                .accessibilityShowsLargeContentViewer()
+                .accessibilityLabel(item.spokenLabel ?? item.label)
+                .accessibilityIdentifier("camera.zoom.\(item.id)")
                 .accessibilityAddTraits(isSelected ? .isSelected : [])
             }
         }
@@ -248,6 +268,130 @@ struct JarvisLensSegments: View {
         .jarvisMotion(.fast, value: selectedID)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(accessibilityTitle)
+    }
+}
+
+/// The zoom choices of the running camera. The chosen one reads what is framed now, also between two choices.
+struct JarvisZoomSelector: View {
+    let framing: CameraFraming
+    let onSelect: (Double) -> Void
+
+    var body: some View {
+        // Five choices can outgrow a narrow screen; they then scroll rather than reach the controls beside them.
+        ViewThatFits(in: .horizontal) {
+            segments
+            ScrollView(.horizontal) { segments }
+                .scrollIndicators(.hidden)
+        }
+        // The segments keep their fixed height, so their text stops growing here.
+        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+    }
+
+    private var segments: some View {
+        // While video is paused none is selected, so tapping any of them asks the camera again.
+        let selected = framing.isPaused ? nil : framing.range.selectedStep(at: framing.zoom)
+        return JarvisLensSegments(
+            items: framing.range.steps.map { step in
+                let shown = step == selected ? framing.zoom : step.zoom
+                return JarvisLensSegments.Item(
+                    id: CameraZoom.label(step.zoom),
+                    label: CameraZoom.label(shown) + (step == selected ? "×" : ""),
+                    marksLens: framing.range.isLensFraming(shown),
+                    spokenLabel: jarvisZoomSpoken(shown, isLens: framing.range.isLensFraming(shown))
+                )
+            },
+            selectedID: selected.map { CameraZoom.label($0.zoom) } ?? "",
+            accessibilityTitle: JarvisVoiceLocalization.string(.cameraZoom)
+        ) { id in
+            if let step = framing.range.steps.first(where: { CameraZoom.label($0.zoom) == id }) { onSelect(step.zoom) }
+        }
+    }
+}
+
+private func jarvisZoomSpoken(_ zoom: Double, isLens: Bool) -> String {
+    JarvisVoiceLocalization.string(isLens ? .cameraLensZoom : .cameraCropZoom, zoom: zoom)
+}
+
+/// The zoom of the small video preview: the current ×, and a tap moves to the next choice. While video is paused it
+/// warns instead: a tap asks again for a zoom the camera refused, or opens the expanded preview when the chosen one is
+/// gone, so another zoom is only taken by its name.
+struct JarvisVideoZoomButton: View {
+    let framing: CameraFraming
+    let onSelect: (Double) -> Void
+    let onExpand: () -> Void
+
+    var body: some View {
+        Button {
+            switch framing.compactTap {
+            case let .select(zoom): onSelect(zoom)
+            case .showChoices: onExpand()
+            }
+        } label: {
+            Group {
+                if !framing.isPaused {
+                    Text(CameraZoom.label(framing.zoom) + "×")
+                } else {
+                    JarvisIcon(systemName: "exclamationmark.triangle")
+                }
+            }
+            .font(JarvisFont.font(size: JarvisPictureMetrics.compactLabelSize, weight: .semibold))
+            .foregroundStyle(Color.white)
+            .jarvisOnVideoShadow()
+            .frame(width: JarvisPictureMetrics.touchTarget, height: JarvisPictureMetrics.touchTarget)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(JarvisPressableRowButtonStyle())
+        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+        .accessibilityShowsLargeContentViewer()
+        .accessibilityLabel(JarvisVoiceLocalization.string(.cameraZoom))
+        .accessibilityValue(
+            framing.unavailable.map { JarvisVoiceLocalization.string(.cameraZoomUnavailable, zoom: $0) }
+                ?? framing.stalled.map { JarvisVoiceLocalization.string(.cameraZoomStalled, zoom: $0) }
+                ?? jarvisZoomSpoken(framing.zoom, isLens: framing.range.isLensFraming(framing.zoom)))
+        .accessibilityHint(framing.compactTap == .showChoices ? JarvisVoiceLocalization.string(.videoExpand) : "")
+        .accessibilityIdentifier("voice.video.zoom")
+    }
+}
+
+/// Where a tap asked the camera to focus.
+struct JarvisFocusMark: Equatable {
+    let point: CGPoint
+    private let id = UUID()
+
+    init(point: CGPoint) {
+        self.point = point
+    }
+}
+
+extension View {
+    /// Rings the focused point for a moment; a new tap moves the ring.
+    func jarvisFocusRing(_ mark: Binding<JarvisFocusMark?>) -> some View {
+        modifier(JarvisFocusRing(mark: mark))
+    }
+}
+
+private struct JarvisFocusRing: ViewModifier {
+    @Binding var mark: JarvisFocusMark?
+
+    func body(content: Content) -> some View {
+        content
+            .overlay {
+                if let mark {
+                    Circle()
+                        .strokeBorder(Color.white, lineWidth: JarvisPictureMetrics.focusStroke)
+                        .frame(width: JarvisPictureMetrics.focusSize, height: JarvisPictureMetrics.focusSize)
+                        .position(mark.point)
+                        .allowsHitTesting(false)
+                        .transition(.opacity)
+                }
+            }
+            .jarvisMotion(.fast, value: mark)
+            .task(id: mark) {
+                guard mark != nil else { return }
+                try? await Task.sleep(for: JarvisPictureMetrics.focusDuration)
+                // A cancelled wait belongs to an earlier ring; the newer one has its own.
+                if !Task.isCancelled { mark = nil }
+            }
     }
 }
 

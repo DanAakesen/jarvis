@@ -34,6 +34,35 @@ public struct FactoryOverview: Codable, Equatable, Sendable {
 
     public enum Reason: String, Codable, Sendable { case request, event, reconcile }
 
+    /// Tests waiting per device, counted by the server before the list is cut (`verdicts=1`, #2946).
+    public struct DeviceCounts: Codable, Equatable, Sendable {
+        public internal(set) var iphone: Int
+        public internal(set) var windows: Int
+        public internal(set) var watch: Int
+        public internal(set) var backend: Int
+        public internal(set) var other: Int
+    }
+
+    /// Work per stage, counted by the server before the list is cut.
+    public struct StageCounts: Codable, Equatable, Sendable {
+        public let coding: Int
+        public let checks: Int
+        public let review: Int
+        public let release: Int
+        public let other: Int
+    }
+
+    public internal(set) var testDevices: DeviceCounts?
+    public let workingStages: StageCounts?
+    /// Working items with failing checks per stage, each item once.
+    public let workingFailing: StageCounts?
+    /// Queued work the Board files under Ready and Backlog, counted before the list is cut (`verdicts=1`, #2999).
+    public struct QueueCounts: Codable, Equatable, Sendable {
+        public let ready: Int
+        public let backlog: Int
+    }
+    public let queueCounts: QueueCounts?
+
     public let project: Project
     public let generatedAt: String
     public let reconciledAt: String?
@@ -64,6 +93,15 @@ public struct FactoryOverview: Codable, Equatable, Sendable {
             && drift.count <= Self.maximumDrift
             && Set(items.map(\.issue.number)).count == items.count
             && items.allSatisfy(\.isConsistent)
+            && hasConsistentBreakdown
+    }
+
+    private var hasConsistentBreakdown: Bool {
+        let devices = testDevices.map { [$0.iphone, $0.windows, $0.watch, $0.backend, $0.other] } ?? []
+        let stages = workingStages.map { [$0.coding, $0.checks, $0.review, $0.release, $0.other] }
+        let failing = workingFailing.map { [$0.coding, $0.checks, $0.review, $0.release, $0.other] }
+        return (devices + (stages ?? []) + (failing ?? [])).allSatisfy { (0...10_000).contains($0) }
+            && zip(failing ?? [], stages ?? failing ?? []).allSatisfy { $0 <= $1 }
     }
 }
 
@@ -155,6 +193,20 @@ public struct FactoryOverviewItem: Codable, Equatable, Identifiable, Sendable {
         public let checks: Checks
     }
 
+    /// What Dan can try on an actionable test, and the revision a verdict is bound to.
+    public struct Test: Codable, Equatable, Sendable {
+        public let revision: String
+        public let `try`: String?
+        public let expect: String?
+        public let build: String?
+    }
+
+    /// What Dan wrote on the current failed verdict. Private, so it is never written to disk.
+    public struct Feedback: Codable, Equatable, Sendable {
+        public let reasons: [String]
+        public let note: String?
+    }
+
     public let issue: Issue
     public let taskId: String?
     public let worker: FactoryOverviewWorker?
@@ -173,6 +225,48 @@ public struct FactoryOverviewItem: Codable, Equatable, Identifiable, Sendable {
     public let stale: Bool
     /// Sent with `include=tests`: this Needs Dan item only waits for a test.
     public internal(set) var awaitingTest: Bool?
+    public let test: Test?
+    /// "approved" or "failed" once Dan answered; a value this app does not know is ignored.
+    public let testVerdict: String?
+    /// Sent with `X-Jarvis-Test-Devices: 1`: every device this test has to be tried on (#2970).
+    public let testDeviceKeys: [String]?
+    public internal(set) var testFeedback: Feedback?
+    /// Set on the copy kept on disk when the server sent feedback that was not stored.
+    public internal(set) var feedbackWithheld: Bool?
+    /// Sent with `verdicts=1` on queued work (#2999): "ready" or "backlog", as the Board files it.
+    public let queueSection: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case issue, taskId, worker, priority, area, milestone, phase, tone, headline, action, steps, pr, rollout
+        case updatedAt, evidenceAt, stale, awaitingTest, test, testVerdict, testDeviceKeys, testFeedback
+        case feedbackWithheld, queueSection
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encode(issue, forKey: .issue)
+        try values.encodeIfPresent(taskId, forKey: .taskId)
+        try values.encodeIfPresent(worker, forKey: .worker)
+        try values.encodeIfPresent(priority, forKey: .priority)
+        try values.encodeIfPresent(area, forKey: .area)
+        try values.encodeIfPresent(milestone, forKey: .milestone)
+        try values.encodeIfPresent(phase, forKey: .phase)
+        try values.encode(tone, forKey: .tone)
+        try values.encode(headline, forKey: .headline)
+        try values.encodeIfPresent(action, forKey: .action)
+        try values.encode(steps, forKey: .steps)
+        try values.encodeIfPresent(pr, forKey: .pr)
+        try values.encodeIfPresent(rollout, forKey: .rollout)
+        try values.encode(updatedAt, forKey: .updatedAt)
+        try values.encode(evidenceAt, forKey: .evidenceAt)
+        try values.encode(stale, forKey: .stale)
+        try values.encodeIfPresent(awaitingTest, forKey: .awaitingTest)
+        try values.encodeIfPresent(test, forKey: .test)
+        try values.encodeIfPresent(testVerdict, forKey: .testVerdict)
+        try values.encodeIfPresent(testDeviceKeys, forKey: .testDeviceKeys)
+        try values.encodeIfPresent(testFeedback == nil ? feedbackWithheld : true, forKey: .feedbackWithheld)
+        try values.encodeIfPresent(queueSection, forKey: .queueSection)
+    }
 
     public var id: Int { issue.number }
 
@@ -181,6 +275,7 @@ public struct FactoryOverviewItem: Codable, Equatable, Identifiable, Sendable {
         (tone == .needsDan) == (action != nil)
             && (awaitingTest == nil || awaitingTest == true && tone == .needsDan)
             && (steps.isEmpty || steps.map(\.id) == FactoryOverviewStepID.allCases)
+            && test.map { !$0.revision.isEmpty && $0.revision.utf16.count <= 500 } != false
     }
 
     /// Failed checks on a pull request that has not merged. They stay visible whatever else the item waits for.

@@ -30,8 +30,11 @@ import WebRTC
 //   voice unit, which can move the route again and has no callback, so the call's statistics are read until they show
 //   audio running and the output is checked once more. That start is logged as one content-free line
 //   (`LiveAudioStart.summary`).
-// - Events. The library reports interruptions, route changes, media-services loss, connection state and raw data-channel
-//   messages. They are passed on as `LiveNativeEvent`; `LivePeerSession.handleNative(_:)` is the proposed mapping.
+// - Events. The library reports route changes, media-services loss, connection state and raw data-channel messages.
+//   They are passed on as `LiveNativeEvent`; `LivePeerSession.handleNative(_:)` is the proposed mapping.
+//   Interruptions come from one process-wide source the session follows (`followAudioInterruption`).
+//   Whether Dan can be heard is reported separately (`onSendReadiness`): the connection is up and the statistics show
+//   audio packets going out.
 // - It does not decode data-channel messages, name provider events or decide what a speech segment is.
 
 /// One STUN or TURN server. The broker issues none (the fixture's `hostInputs.iceConfiguration`), so the default
@@ -82,8 +85,6 @@ public enum LiveNativeConnectionState: Sendable { case new, connecting, connecte
 
 /// What the library reports, in the order it happened. Delivered on the main actor, never after `close()`.
 public enum LiveNativeEvent: Sendable {
-    case audioInterruptionBegan
-    case audioInterruptionEnded(shouldResume: Bool)
     case audioRouteChanged(AVAudioSession.RouteChangeReason)
     case audioMediaServicesLost
     case audioMediaServicesReset
@@ -152,7 +153,13 @@ public final class LiveNativeMedia: LiveMedia {
     private var cameraSource: RTCVideoSource?
     private var cameraTrack: RTCVideoTrack?
     private var cameraCapturer: RTCCameraVideoCapturer?
-    private var cameraPosition: AVCaptureDevice.Position
+    private var cameraFrames: LiveCameraFrames?
+    // The device that is sending, once its capture has started.
+    private var cameraDevice: AVCaptureDevice?
+    // Which camera Dan has and his zoom on it, kept for a restart in this call.
+    private var cameraSelection: CameraSelection<AVCaptureDevice.Position>
+    private var cameraRun = 0
+    private var cameraInterruptions: [any NSObjectProtocol] = []
     private var previews: [RTCMTLVideoView] = []
     // The views hold their delegate weakly.
     private var previewSizes: [ObjectIdentifier: LivePreviewSize] = [:]
@@ -173,6 +180,10 @@ public final class LiveNativeMedia: LiveMedia {
     private var audioWatch: Task<Void, Never>?
     private var audioStartLogged = false
     private static let audioLog = Logger(subsystem: "com.danaakesen.jarvis", category: "LiveAudio")
+    public var onSendReadiness: (@MainActor (LiveSendReadiness) -> Void)?
+    private var readiness = LiveSendReadiness()
+    private var readinessWatch: Task<Void, Never>?
+    private var unfollowInterruption: (@MainActor () -> Void)?
 
     public init(
         configuration: LiveNativeConfiguration,
@@ -181,7 +192,7 @@ public final class LiveNativeMedia: LiveMedia {
         onEvent: @escaping @MainActor (LiveNativeEvent) -> Void
     ) {
         self.configuration = configuration
-        self.cameraPosition = configuration.cameraPosition
+        self.cameraSelection = CameraSelection(side: configuration.cameraPosition)
         self.handoff = handoff
         self.screenFeed = screenFeed
         self.onEvent = onEvent
@@ -192,6 +203,28 @@ public final class LiveNativeMedia: LiveMedia {
     }
 
     // MARK: LiveMedia
+
+    public func followAudioInterruption(_ follower: @escaping @MainActor (Bool) -> Void) {
+        stopFollowingInterruption()
+        unfollowInterruption = LiveSystemAudio.interruption.follow { [weak self] held in
+            guard let self, !self.closed, !self.released else { return }
+            if !held, self.tookAudio {
+                // The library restarts its voice unit after this, so the output is checked again once audio runs.
+                self.audioStart.interruptionEnded()
+                self.watchAudioStart()
+            }
+            // Readiness moves before the session hears of it, so nothing reads a stale "can be heard".
+            if held || self.tookAudio { self.awaitFreshAudio() }
+            follower(held)
+        }
+    }
+
+    private func stopFollowingInterruption() {
+        unfollowInterruption?()
+        unfollowInterruption = nil
+    }
+
+    public func awaitFreshAudio() { updateReadiness { $0.awaitAudio() } }
 
     public func makeOffer(withVideo: Bool) async throws -> String {
         guard !closed else { throw LiveNativeError.closed }
@@ -278,6 +311,7 @@ public final class LiveNativeMedia: LiveMedia {
         RTCAudioSession.sharedInstance().isAudioEnabled = true
         audioStart.mark(.audioEnabled)
         watchAudioStart()
+        watchSending()
     }
 
     public func setMicrophoneEnabled(_ enabled: Bool) {
@@ -331,7 +365,9 @@ public final class LiveNativeMedia: LiveMedia {
         // The call is over for the session already. A peer held for the host to hear the hangup says nothing more: it fails or
         // closes when the host closes the provider call, and a newer call that reuses the session must not end for it.
         released = true
+        stopFollowingInterruption()
         stopWatchingAudio()
+        stopWatchingSending()
         guard tookAudio else { return }
         tookAudio = false
         let newest = audioTake == Self.latestAudioTake
@@ -344,7 +380,9 @@ public final class LiveNativeMedia: LiveMedia {
     public func close() {
         guard !closed else { return }
         closed = true
+        stopFollowingInterruption()
         stopWatchingAudio()
+        stopWatchingSending()
         // Audio first: the microphone is the part Dan can see (the indicator) and must not outlive the call.
         let tookAudio = self.tookAudio
         self.tookAudio = false
@@ -436,27 +474,103 @@ public final class LiveNativeMedia: LiveMedia {
         Self.audioLog.notice("Live audio start ms \(self.audioStart.summary, privacy: .public)")
     }
 
+    // MARK: Send readiness
+
+    private func updateReadiness(_ change: (inout LiveSendReadiness) -> Void) {
+        var next = readiness
+        change(&next)
+        if next != readiness {
+            readiness = next
+            onSendReadiness?(next)
+        }
+        watchSending()
+    }
+
+    /// Reads the call's statistics while the transport is up and no audio is yet seen going out. The session bounds
+    /// the wait.
+    private func watchSending() {
+        guard readinessWatch == nil, tookAudio, !closed, !released, readiness.isConnected, !readiness.isSending else {
+            return
+        }
+        readinessWatch = Task { [weak self] in
+            var reads = 0
+            while !Task.isCancelled, await self?.readSending() == true {
+                reads += 1
+                try? await Task.sleep(for: .milliseconds(reads < 30 ? 100 : 500))
+            }
+            if !Task.isCancelled { self?.readinessWatch = nil }
+        }
+    }
+
+    /// False once there is nothing left to wait for.
+    private func readSending() async -> Bool {
+        guard !closed, !released, let peer, readiness.isConnected, !readiness.isSending else { return false }
+        let generation = readiness.generation
+        let records = await readStatistics(peer)
+        guard !closed, !released, !Task.isCancelled else { return false }
+        if let records { updateReadiness { $0.read(records, generation: generation) } }
+        return readiness.isConnected && !readiness.isSending
+    }
+
+    private func stopWatchingSending() {
+        readinessWatch?.cancel()
+        readinessWatch = nil
+    }
+
     // MARK: Video
 
     private func startCamera(_ factory: RTCPeerConnectionFactory, _ sender: RTCRtpSender) {
         guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized,
-              let choice = Self.cameraChoice(position: cameraPosition, framesPerSecond: configuration.cameraFramesPerSecond)
+              let choice = Self.cameraChoice(
+                  position: cameraSelection.target.side, framesPerSecond: configuration.cameraFramesPerSecond)
         else { return deliver(.captureFailed(.camera)) }
         let source = cameraSource ?? factory.videoSource()
         cameraSource = source
         let track = cameraTrack ?? factory.videoTrack(with: source, trackId: "live-camera")
         if cameraTrack == nil { previews.forEach { track.add($0) } }
         cameraTrack = track
-        let capturer = RTCCameraVideoCapturer(delegate: source)
+        let frames = LiveCameraFrames(source: source) { [weak self] in
+            DispatchQueue.main.async { [weak self] in MainActor.assumeIsolated { self?.applyCameraZoom() } }
+        }
+        let capturer = RTCCameraVideoCapturer(delegate: frames)
+        cameraFrames = frames
         cameraCapturer = capturer
+        // Jarvis Camera can reframe the shared device while this capture is paused, so nothing goes until the call's zoom
+        // is applied again. The hold runs on the posting thread, ahead of any frame.
+        let center = NotificationCenter.default
+        cameraInterruptions = [
+            center.addObserver(
+                forName: AVCaptureSession.wasInterruptedNotification, object: capturer.captureSession, queue: nil
+            ) { [weak frames] _ in frames?.hold() },
+            center.addObserver(
+                forName: AVCaptureSession.interruptionEndedNotification, object: capturer.captureSession, queue: .main
+            ) { [weak self] _ in MainActor.assumeIsolated { self?.applyCameraZoom() } },
+        ]
         sender.track = track
         run(capturer, choice)
     }
 
     private func run(_ capturer: RTCCameraVideoCapturer, _ choice: CameraChoice) {
-        startCapture(capturer, choice) { [weak self] in
-            DispatchQueue.main.async { [weak self] in MainActor.assumeIsolated { self?.cameraFailed(capturer) } }
+        cameraRun += 1
+        let run = cameraRun
+        cameraDevice = nil
+        cameraFrames?.reset()
+        startCapture(capturer, choice) { [weak self] failed in
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated { self?.cameraStarted(capturer, choice, run: run, failed: failed) }
+            }
         }
+    }
+
+    private func cameraStarted(_ capturer: RTCCameraVideoCapturer, _ choice: CameraChoice, run: Int, failed: Bool) {
+        guard !closed, cameraCapturer === capturer, run == cameraRun else { return }
+        // The library reports a start even when its session did not take the new input, and the old one would go on.
+        let input = capturer.captureSession.inputs.first as? AVCaptureDeviceInput
+        guard !failed, input?.device.uniqueID == choice.device.uniqueID else { return cameraFailed(capturer) }
+        cameraDevice = choice.device
+        cameraSelection.started()
+        CameraDevice.resetFocus(choice.device)
+        applyCameraZoom()
     }
 
     private func cameraFailed(_ capturer: RTCCameraVideoCapturer) {
@@ -467,8 +581,14 @@ public final class LiveNativeMedia: LiveMedia {
     }
 
     private func stopCamera() {
+        // A switch that never ran leaves the side and zoom as they were.
+        cameraSelection.failed()
+        cameraInterruptions.forEach { NotificationCenter.default.removeObserver($0) }
+        cameraInterruptions = []
         cameraCapturer?.stopCapture()
         cameraCapturer = nil
+        cameraFrames = nil
+        cameraDevice = nil
     }
 
     public var canFlipCamera: Bool {
@@ -476,14 +596,46 @@ public final class LiveNativeMedia: LiveMedia {
         return positions.contains(.front) && positions.contains(.back)
     }
 
-    /// Moves the running capturer to the other camera: the same track keeps sending and no second capture starts.
+    /// Moves the running capturer to the other camera at 1×: the same track keeps sending and no second capture starts.
     public func flipCamera() {
         guard !closed, let capturer = cameraCapturer else { return }
-        let position: AVCaptureDevice.Position = cameraPosition == .back ? .front : .back
+        let position: AVCaptureDevice.Position = cameraSelection.target.side == .back ? .front : .back
         guard let choice = Self.cameraChoice(position: position, framesPerSecond: configuration.cameraFramesPerSecond)
         else { return }
-        cameraPosition = position
+        cameraSelection.switching(to: position)
         run(capturer, choice)
+    }
+
+    /// The zoom choices of the camera that is sending and what it frames, read from the device itself.
+    public var cameraFraming: CameraFraming? {
+        cameraDevice.map { CameraDevice.framing(of: $0, requested: cameraSelection.running.zoom) }
+    }
+
+    /// Changes what is sent without restarting the capture. Frames are held until the camera has taken it, and what the
+    /// sending camera can frame never rewrites a tapped choice.
+    public func setCameraZoom(_ choice: CameraZoomChoice) {
+        guard !closed, let cameraDevice, let cameraFrames,
+              let zoom = choice.zoom(in: cameraDevice.zoomRange, held: cameraFrames.isHeld)
+        else { return }
+        cameraSelection.choose(zoom: zoom)
+        applyCameraZoom()
+    }
+
+    private func applyCameraZoom() {
+        guard let cameraDevice, let cameraFrames, let session = cameraCapturer?.captureSession else { return }
+        cameraFrames.apply(cameraSelection.running.zoom, to: cameraDevice, of: session)
+    }
+
+    /// Focuses where `point` of one of this call's preview views lies. False outside the picture, or when the camera
+    /// cannot focus there.
+    public func focusCamera(at point: CGPoint, in view: UIView) -> Bool {
+        guard let cameraDevice, let cameraFrames, let preview = previewSizes[ObjectIdentifier(view)],
+              let picture = preview.size,
+              let target = CameraTap.sensorPoint(
+                  for: point, view: view.bounds.size, picture: picture, fills: preview.fills,
+                  rotation: cameraFrames.rotation)
+        else { return false }
+        return CameraDevice.focus(cameraDevice, at: target)
     }
 
     /// A view of the track being sent, drawn unmirrored so it shows what leaves the phone. `fills` crops the picture to
@@ -495,7 +647,7 @@ public final class LiveNativeMedia: LiveMedia {
         let view = RTCMTLVideoView(frame: .zero)
         view.videoContentMode = fills ? .scaleAspectFill : .scaleAspectFit
         view.clipsToBounds = true
-        let size = LivePreviewSize(report: onPictureSize)
+        let size = LivePreviewSize(fills: fills, report: onPictureSize)
         view.delegate = size
         previewSizes[ObjectIdentifier(view)] = size
         previews.append(view)
@@ -526,11 +678,10 @@ public final class LiveNativeMedia: LiveMedia {
         let framesPerSecond: Int
     }
 
-    /// The device at the wanted position (else any), and the supported format nearest 1280x720, at a frame rate that
-    /// format allows.
+    /// The call's camera on the wanted side only, in the supported format nearest 1280x720, at a frame rate that format
+    /// allows.
     private static func cameraChoice(position: AVCaptureDevice.Position, framesPerSecond: Int) -> CameraChoice? {
-        let devices = RTCCameraVideoCapturer.captureDevices()
-        guard let device = devices.first(where: { $0.position == position }) ?? devices.first else { return nil }
+        guard let device = CameraDevice.on(position) else { return nil }
         func area(_ format: AVCaptureDevice.Format) -> Int {
             let size = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
             return Int(size.width) * Int(size.height)
@@ -546,14 +697,13 @@ public final class LiveNativeMedia: LiveMedia {
 
     private func deliver(_ event: LiveNativeEvent) {
         guard !closed, !released else { return }
+        // Readiness moves before the session hears of the event, so nothing reads a stale "can be heard".
         switch event {
-        case .connection(.connected): audioStart.mark(.connected)
+        case let .connection(state):
+            if state == .connected { audioStart.mark(.connected) }
+            updateReadiness { $0.connection(up: state == .connected) }
         case .audioRouteChanged where tookAudio: audioStart.route(liveAudioOutput())
         case let .dataMessage(data, isBinary: false): audioStart.providerEvent(data)
-        case .audioInterruptionEnded where tookAudio:
-            // The library restarts its voice unit after this, so the output is checked again once audio runs.
-            audioStart.interruptionEnded()
-            watchAudioStart()
         default: break
         }
         onEvent(event)
@@ -591,10 +741,69 @@ private func setRemoteDescription(_ peer: RTCPeerConnection, _ description: RTCS
 }
 
 private func startCapture(
-    _ capturer: RTCCameraVideoCapturer, _ choice: LiveNativeMedia.CameraChoice, onFailure: @escaping @Sendable () -> Void
+    _ capturer: RTCCameraVideoCapturer, _ choice: LiveNativeMedia.CameraChoice,
+    completion: @escaping @Sendable (_ failed: Bool) -> Void
 ) {
     capturer.startCapture(with: choice.device, format: choice.format, fps: choice.framesPerSecond) { error in
-        if error != nil { onFailure() }
+        completion(error != nil)
+    }
+}
+
+/// Stands between the camera and the video source: a frame passes only while the chosen zoom is applied (see
+/// `CameraZoomGate`), and each one's turn is noted for taps on the preview.
+private final class LiveCameraFrames: NSObject, RTCVideoCapturerDelegate, @unchecked Sendable {
+    private let source: RTCVideoSource
+    /// Asks for the zoom to be applied again; at most one ask is outstanding.
+    private let onHeld: @Sendable () -> Void
+    private let lock = NSLock()
+    private var gate = CameraZoomGate()
+    private var device: AVCaptureDevice?
+    private var asking = false
+    private var turn = 90
+
+    init(source: RTCVideoSource, onHeld: @escaping @Sendable () -> Void) {
+        self.source = source
+        self.onHeld = onHeld
+    }
+
+    var rotation: Int { lock.withLock { turn } }
+
+    /// The camera is starting or changing side: nothing passes, and there is no device to ask about yet.
+    func reset() {
+        lock.withLock {
+            gate.hold()
+            device = nil
+            asking = false
+        }
+    }
+
+    func hold() { lock.withLock { gate.hold() } }
+
+    var isHeld: Bool { lock.withLock { gate.isHeld } }
+
+    func apply(_ zoom: Double, to device: AVCaptureDevice, of session: AVCaptureSession) {
+        lock.withLock {
+            self.device = device
+            gate.request(zoom)
+        }
+        let factor = device.applyZoom(zoom)
+        lock.withLock {
+            gate.applied(factor: factor, at: CameraDevice.now(of: session))
+            asking = false
+        }
+    }
+
+    func capturer(_ capturer: RTCVideoCapturer, didCapture frame: RTCVideoFrame) {
+        let (passes, asks) = lock.withLock { () -> (Bool, Bool) in
+            turn = frame.rotation.rawValue
+            guard let device else { return (false, false) }
+            let passes = gate.admits(factor: device.videoZoomFactor, at: frame.timeStampNs)
+            let asks = gate.isHeld && !asking
+            if asks { asking = true }
+            return (passes, asks)
+        }
+        if passes { source.capturer(capturer, didCapture: frame) }
+        if asks { onHeld() }
     }
 }
 
@@ -652,18 +861,46 @@ private func liveAudioOutput() -> LiveAudioOutput {
     }
 }
 
-/// Passes on the picture size a preview draws.
+/// Keeps and passes on the picture size a preview draws.
 private final class LivePreviewSize: NSObject, RTCVideoViewDelegate {
+    let fills: Bool
+    private(set) var size: CGSize?
     private let report: @MainActor (CGSize) -> Void
 
-    init(report: @escaping @MainActor (CGSize) -> Void) {
+    init(fills: Bool, report: @escaping @MainActor (CGSize) -> Void) {
+        self.fills = fills
         self.report = report
     }
 
     /// The library calls this on the main queue.
     func videoView(_ videoView: any RTCVideoRenderer, didChangeVideoSize size: CGSize) {
+        self.size = size
         let report = report
         MainActor.assumeIsolated { report(size) }
+    }
+}
+
+/// The library's interruption reports, followed for the whole process: a call's own observer goes with its media and
+/// would miss the end of an interruption that outlived the call. The library also reports an end when the app becomes
+/// active or the session activates again, as its own audio device relies on.
+@MainActor
+private enum LiveSystemAudio {
+    static let interruption: LiveAudioInterruption = {
+        let interruption = LiveAudioInterruption()
+        RTCAudioSession.sharedInstance().add(reports)
+        return interruption
+    }()
+    private static let reports = LiveInterruptionReports()
+}
+
+/// The library calls from its own threads; the main queue keeps the order they happened in.
+private final class LiveInterruptionReports: NSObject, RTCAudioSessionDelegate {
+    func audioSessionDidBeginInterruption(_ session: RTCAudioSession) { report(true) }
+
+    func audioSessionDidEndInterruption(_ session: RTCAudioSession, shouldResumeSession: Bool) { report(false) }
+
+    private func report(_ held: Bool) {
+        DispatchQueue.main.async { MainActor.assumeIsolated { LiveSystemAudio.interruption.report(held) } }
     }
 }
 
@@ -724,12 +961,10 @@ final class LiveNativeBridge: NSObject, RTCPeerConnectionDelegate, RTCDataChanne
     // RTCAudioSessionDelegate, called on a system notification thread or a WebRTC thread (per the header).
     func audioSessionDidBeginInterruption(_ session: RTCAudioSession) {
         lock.withLock { loudspeaker.audioInterrupted() }
-        send(.audioInterruptionBegan)
     }
 
     func audioSessionDidEndInterruption(_ session: RTCAudioSession, shouldResumeSession: Bool) {
         if session.isAudioEnabled { preferLoudspeaker() }
-        send(.audioInterruptionEnded(shouldResume: shouldResumeSession))
     }
 
     func audioSessionDidChangeRoute(
@@ -771,15 +1006,13 @@ final class LiveNativeBridge: NSObject, RTCPeerConnectionDelegate, RTCDataChanne
 
 extension LivePeerSession {
     /// The proposed mapping from the adapter's events to the session. Untested on a device.
-    /// - An audio interruption holds the microphone, as the Voice engine's interruption does.
+    /// - Audio interruptions are not events here: the session follows them on each media (`followAudioInterruption`).
     /// - Losing or resetting the media services, a failed peer connection or a closed one ends the call as reconnectable.
     /// - A source that could not start is stopped, so the broker is told the share ended.
     /// - A text message on the data channel is the provider's own event; the session takes its transcript text.
     /// - Route changes need no session call. `disconnected` can recover, so it waits.
     public func handleNative(_ event: LiveNativeEvent) {
         switch event {
-        case .audioInterruptionBegan: setAudioInterrupted(true)
-        case .audioInterruptionEnded: setAudioInterrupted(false)
         case .audioMediaServicesLost, .audioMediaServicesReset, .connection(.failed), .connection(.closed): transportLost()
         case let .captureFailed(source): stopShare(source)
         case let .dataMessage(data, isBinary: false): receiveProviderEvent(data)

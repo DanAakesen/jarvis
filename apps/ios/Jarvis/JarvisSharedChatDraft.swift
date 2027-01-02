@@ -16,6 +16,10 @@ import Observation
     @ObservationIgnored private var syncTask: Task<Void, Never>?
     @ObservationIgnored private var debounce: Task<Void, Never>?
     @ObservationIgnored private var adoption = SharedChatDraftAdoption()
+    /// The first sync finished, so the composer shows the saved draft if there is one.
+    private(set) var isRestoreSettled = false
+    /// The saved or synced draft just took the composer.
+    @ObservationIgnored var onShow: (@MainActor (String) -> Void)?
 
     var conflict: SharedChatDraftSnapshot? { state.conflict }
     struct Submission { let id: UUID; let mayClear: Bool }
@@ -57,6 +61,7 @@ import Observation
         applying = true
         editor.value.replace(with: state.text)
         applying = false
+        onShow?(state.text)
     }
 
     private func scheduleSave() {
@@ -70,6 +75,8 @@ import Observation
     func follow() async {
         start()
         while !Task.isCancelled, generation == Self.accountGeneration {
+            await JarvisStartPriority.live.clear()
+            if Task.isCancelled { return }
             await sync()
             do { try await Task.sleep(for: .seconds(5)) } catch { return }
         }
@@ -103,6 +110,7 @@ import Observation
                 // Keep the protected local draft through network loss. Foreground refresh retries it.
             }
             adoption.restoreSettled()
+            if !isRestoreSettled { isRestoreSettled = true }
             adoptWaiting()
         }
         syncTask = task

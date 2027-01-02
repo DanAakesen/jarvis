@@ -31,7 +31,7 @@ public enum FactoryAwaitingTest {
     }
 }
 
-/// The colour of the one "need you" total: red only while a real decision waits, blue for tests alone.
+/// The colour of what waits on Dan: red only while a real decision waits, blue for tests alone.
 public enum JarvisNeedsYouTone: Equatable, Sendable {
     case quiet, test, decision
 

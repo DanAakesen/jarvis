@@ -66,9 +66,12 @@ public struct JarvisEventDraftBody: Codable, Equatable, Sendable {
 }
 
 extension CalendarEventDraft {
+    /// The title as the calendar stores it: both Google and iCloud writes trim it.
+    var storedTitle: String { title.trimmingCharacters(in: .whitespacesAndNewlines) }
+
     /// The same event content, whatever the version: used to tell a save that already landed from a real change.
     func sameContent(as other: CalendarEventDraft) -> Bool {
-        title == other.title && start == other.start && end == other.end && allDay == other.allDay
+        storedTitle == other.storedTitle && start == other.start && end == other.end && allDay == other.allDay
             && location == other.location && description == other.description && busy == other.busy
             && reminders == other.reminders && noteId == other.noteId
     }

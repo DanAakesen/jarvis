@@ -21,6 +21,7 @@ extension JarvisHealthSnapshot {
 /// The Health page: the header with the Apple Health freshness mark, the tab bar above the bottom navigation and the
 /// scrolling tab content. The area and the debug preview both draw it, so the cards and the app cannot drift apart.
 struct JarvisHealthPage: View {
+    private let memory: JarvisHealthPageMemory
     let snapshot: JarvisHealthSnapshot
     let actions: JarvisHealthActions
     /// A tab another page asked for while this one was already on screen.
@@ -38,8 +39,11 @@ struct JarvisHealthPage: View {
     init(
         snapshot: JarvisHealthSnapshot, actions: JarvisHealthActions,
         tab: JarvisHealthTab = .overview, span: Binding<JarvisHealthSpan>, syncOpen: Bool = false,
-        requestedTab: JarvisHealthTab? = nil
+        requestedTab: JarvisHealthTab? = nil, memory: JarvisHealthPageMemory? = nil
     ) {
+        let memory = memory ?? JarvisHealthPageMemory()
+        self.memory = memory
+        _training = State(initialValue: memory.training)
         self.snapshot = snapshot
         self.actions = actions
         self.requestedTab = requestedTab
@@ -63,6 +67,14 @@ struct JarvisHealthPage: View {
             guard let requestedTab else { return }
             tab = requestedTab
             actions.requestedTabHandled()
+        }
+        .onDisappear {
+            memory.tab = tab
+            var kept = training
+            kept.confirmingLift = nil
+            kept.confirmingWorkout = nil
+            kept.confirmingPending = nil
+            memory.training = kept
         }
         .sheet(isPresented: $syncOpen) {
             JarvisHealthSyncSheet(snapshot: snapshot, actions: actions, format: format)
@@ -179,6 +191,7 @@ struct JarvisHealthPage: View {
                 .padding(.bottom, theme.spacing.large)
             }
             .scrollIndicators(.hidden)
+            .jarvisRememberScroll(memory.scroll, key: tab.rawValue, ready: !snapshot.data.loading)
             .refreshable { await actions.refresh() }
         }
     }

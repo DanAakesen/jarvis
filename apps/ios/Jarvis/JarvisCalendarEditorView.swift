@@ -42,6 +42,8 @@ struct JarvisCalendarEditorBox: View {
                 HStack { Spacer(); JarvisLoadingView(size: .inline); Spacer() }
             } else if session.readOnly {
                 readOnlyBody.jarvisTypeBoundary()
+            } else if session.conflict != nil {
+                reviewBody.jarvisTypeBoundary()
             } else {
                 editBody.jarvisTypeBoundary()
             }
@@ -118,6 +120,16 @@ struct JarvisCalendarEditorBox: View {
     private func whenText(_ draft: CalendarEventDraft) -> String {
         if draft.allDay { return "\(format.fullDay(draft.start)) · All day" }
         return "\(format.fullDay(draft.start)) · \(format.time(draft.start)) to \(format.time(draft.end))"
+    }
+
+    // MARK: Review
+
+    /// The box behind "Review changes" offers the same two choices and nothing else.
+    private var reviewBody: some View {
+        VStack(alignment: .leading, spacing: theme.spacing.small) {
+            JarvisStatusBanner(systemImage: "arrow.triangle.2.circlepath", title: "Review changes")
+            JarvisCalendarReviewChoices(session: session)
+        }
     }
 
     // MARK: Editing
@@ -447,18 +459,6 @@ struct JarvisCalendarEditorBox: View {
 
     // MARK: Reminders, calendar, busy
 
-    private func reminderTitle(_ minutes: Int) -> String {
-        switch minutes {
-        case 0: return "At the start"
-        case 1..<60: return "\(minutes) min before"
-        case 60..<1_440: return minutes % 60 == 0 ? "\(minutes / 60) h before" : "\(minutes) min before"
-        case 1_440..<10_080 where minutes % 1_440 == 0: return minutes / 1_440 == 1 ? "1 day before" : "\(minutes / 1_440) days before"
-        default:
-            let weeks = minutes / 10_080
-            return minutes % 10_080 == 0 ? (weeks == 1 ? "1 week before" : "\(weeks) weeks before") : "\(minutes / 60) h before"
-        }
-    }
-
     private var reminderRow: some View {
         fieldRow("Remind") { reminderMenu }
     }
@@ -468,7 +468,7 @@ struct JarvisCalendarEditorBox: View {
         let sorted = reminders.minutes.sorted()
         switch sorted.count {
         case 0: return "No reminder"
-        case 1: return reminderTitle(sorted[0]).replacingOccurrences(of: " before", with: "")
+        case 1: return format.reminder(sorted[0]).replacingOccurrences(of: " before", with: "")
         default: return "\(sorted.count) reminders"
         }
     }
@@ -489,7 +489,7 @@ struct JarvisCalendarEditorBox: View {
             .accessibilityIdentifier("calendar.editor.remind.none")
             ForEach(options, id: \.self) { minutes in
                 let on = reminders.minutes.contains(minutes)
-                Toggle(reminderTitle(minutes), isOn: Binding(
+                Toggle(format.reminder(minutes), isOn: Binding(
                     get: { on },
                     set: { value in
                         session.update { draft in
@@ -660,18 +660,6 @@ struct JarvisCalendarEditorBox: View {
         if session.draftStored, !session.isNew, session.failure == nil, session.conflict == nil, !session.deletedOnServer,
            !session.canKeepOriginal, session.recoveryNotice == nil {
             JarvisInlineTag(title: "Kept on this phone, waiting to be sent", isAccent: true)
-        }
-        if let latest = session.conflict {
-            VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
-                JarvisStatusBanner(systemImage: "arrow.triangle.2.circlepath", title: "The calendar changed",
-                                   message: "Latest: \(latest.title) · \(format.time(latest.start))")
-                HStack(spacing: theme.spacing.small) {
-                    JarvisLabelledButton(title: "Use calendar version", identifier: "calendar.editor.useLatest",
-                                         isCompact: true) { session.useLatest() }
-                    JarvisLabelledButton(title: "Keep my changes", identifier: "calendar.editor.keepChanges",
-                                         isCompact: true) { session.keepMyChanges() }
-                }
-            }
         }
     }
 

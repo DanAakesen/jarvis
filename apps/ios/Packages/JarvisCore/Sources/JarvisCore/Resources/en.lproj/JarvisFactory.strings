@@ -7,7 +7,6 @@
 "factory.backgroundTask" = "Background task";
 "factory.refresh" = "Refresh";
 "factory.refreshing" = "Refreshing";
-"factory.board" = "Board";
 "factory.needsDan" = "Needs Dan";
 "factory.releases" = "Releases";
 "factory.project" = "Project";
@@ -95,6 +94,18 @@
 "factory.eventConnecting" = "Connecting to events";
 "factory.eventReconnecting" = "Reconnecting to events";
 "factory.projectLabel" = "Project";
+"factory.focus.decisions" = "Decisions";
+"factory.focus.tests" = "Awaiting your test";
+"factory.focus.noDecisions" = "No decisions are open in this project.";
+"factory.focus.noTests" = "Nothing is waiting for your test in this project.";
+"factory.focus.showAll" = "Show all delivery";
+"factory.focus.unlisted" = "%ld not listed here.";
+"factory.focus.elsewhere" = "%ld more in other projects.";
+"factory.focus.projectUnavailable" = "Project unavailable";
+"factory.focus.projectUnavailableMessage" = "The Factory no longer lists the project this work is in.";
+"factory.focus.otherProjects" = "Show another project";
+"factory.focus.searchGitHub" = "Search GitHub";
+"factory.focus.broaderSearch" = "GitHub's search can include issues not counted here.";
 "factory.agentLabel" = "Agent";
 "factory.model" = "Model";
 "factory.reasoning" = "Reasoning";

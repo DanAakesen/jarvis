@@ -318,7 +318,6 @@ private struct VoiceMuteButton: View {
 
 /// A Realtime call's "+" opens the sheet; a Live call's opens a popup anchored to the button, as Chat's does.
 private struct VoiceAddButton: View {
-    @Environment(\.jarvisDesign) private var design
     let model: VoiceScreenModel
     let language: JarvisAppLanguage
     let allowsTouch: Bool

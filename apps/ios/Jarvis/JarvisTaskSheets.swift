@@ -61,7 +61,6 @@ struct JarvisTaskRowContent: View {
     let task: VaultTask
     let copy: JarvisNotesCopy
     let today: String
-    var isPinned = false
     var isBusy = false
     let onComplete: () -> Void
 
@@ -97,9 +96,6 @@ struct JarvisTaskRowContent: View {
                 }
             }
             .jarvisPadding(.vertical, .listRowVertical)
-            if isPinned {
-                JarvisIcon(.pinFill).foregroundStyle(JarvisTextTone.secondary.style).accessibilityHidden(true)
-            }
         }
         .jarvisPadding(.leading, .xSmall)
         .jarvisPadding(.trailing, .large)
@@ -429,7 +425,7 @@ struct JarvisTaskEditorSheet: View {
 
     let client: JarvisNotesClient
     let copy: JarvisNotesCopy
-    let onSaved: () -> Void
+    let onSaved: (VaultTaskWrite) -> Void
 
     @Environment(\.dismiss) private var dismiss
     @FocusState private var titleFocused: Bool
@@ -446,7 +442,7 @@ struct JarvisTaskEditorSheet: View {
     @State private var optionsOpen = false
     @State private var discardPresented = false
 
-    init(client: JarvisNotesClient, copy: JarvisNotesCopy, scope: VaultTaskScope, onSaved: @escaping () -> Void) {
+    init(client: JarvisNotesClient, copy: JarvisNotesCopy, scope: VaultTaskScope, onSaved: @escaping (VaultTaskWrite) -> Void) {
         self.client = client
         self.copy = copy
         self.onSaved = onSaved
@@ -587,16 +583,20 @@ struct JarvisTaskEditorSheet: View {
         titleFocused = false
         defer { saving = false }
         do {
-            _ = try await client.createTask(text: trimmed, scope: scope, due: editedDue, time: editedTime, priority: priority)
+            let added = try await client.createTask(
+                text: trimmed, scope: scope, due: editedDue, time: editedTime, priority: priority)
             await JarvisAppCache.invalidateAll(.tasks)
-            onSaved()
+            onSaved(added)
             dismiss()
         } catch {
             guard !Task.isCancelled else { return }
             if let error = error as? JarvisNotesClientError {
                 switch error {
                 case .taskConflict: problem = .changed
-                case .writeOutcomeUnknown: problem = .unknown
+                case .writeOutcomeUnknown:
+                    problem = .unknown
+                    // The task may exist now, so the lists read it again.
+                    await JarvisAppCache.invalidateAll(.tasks)
                 default: problem = .failed(copy[.saveFailed])
                 }
             } else {

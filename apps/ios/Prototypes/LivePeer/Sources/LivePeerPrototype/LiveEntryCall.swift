@@ -16,8 +16,8 @@ import JarvisCore
 //  2. The host's own end (`jarvis.live.ended`) is not a broker frame. It is handed to the session as the end it is, under
 //     the grant and epoch of the call it names, so the session's own guards and its own handoff rules decide.
 //  3. A socket that closed with no word from the host is `transportLost()` after `typedPathLost`. The host ends the call
-//     when its socket closes (L2), so nothing reopens here: the next call is Dan's own `start()`, a new socket, and a new
-//     conversation.
+//     when its socket closes (L2) and keeps the conversation, so nothing reopens here: Dan's own `start()` opens a new
+//     socket and returns to that conversation, with a new grant.
 //
 // Nothing here touches capture. The microphone is enabled by the session when a call is live and nothing holds it, and a
 // socket is only opened by a `start()` Dan made.
@@ -38,10 +38,14 @@ public final class LiveEntryCall {
         requestIDs: (@MainActor () -> String)? = nil,
         typedOwner: String? = nil,
         typedOwnerEpoch: Int? = nil,
+        recovery: VoiceLiveRecovery? = nil,
         hangupWait: @escaping LiveEntryClient.HangupWait = LiveEntryClient.defaultHangupWait,
+        answerDeadline: @escaping LiveEntryClient.AnswerDeadline = LiveEntryClient.defaultAnswerDeadline,
+        audioDeadline: @escaping LivePeerSession.AudioDeadline = LivePeerSession.defaultAudioDeadline,
         onEvent: @escaping @MainActor (LivePeerEvent) -> Void
     ) {
-        client = LiveEntryClient(baseURL: baseURL, token: token, transport: transport, hangupWait: hangupWait)
+        client = LiveEntryClient(
+            baseURL: baseURL, token: token, transport: transport, hangupWait: hangupWait, answerDeadline: answerDeadline)
         session = LivePeerSession(
             makeMedia: makeMedia,
             broker: client,
@@ -49,6 +53,8 @@ public final class LiveEntryCall {
             requestIDs: requestIDs,
             typedOwner: typedOwner,
             typedOwnerEpoch: typedOwnerEpoch,
+            recovery: recovery,
+            audioDeadline: audioDeadline,
             onEvent: { [weak self] event in
                 self?.observe(event)
                 onEvent(event)
@@ -74,6 +80,9 @@ public final class LiveEntryCall {
     /// short wait ran out), not when this returns. The microphone and the playback are off at once either way.
     public func hangUp(whenPeerReleased: (@MainActor () -> Void)? = nil) { session.hangUp(whenPeerReleased: whenPeerReleased) }
 
+    /// Before shutting a call down that Dan did not end: the saved conversation is left as it is.
+    public func stopSavingConversation() { session.stopSavingConversation() }
+
     // MARK: From the socket
 
     private func receive(_ event: LiveEntryEvent) {
@@ -84,12 +93,18 @@ public final class LiveEntryCall {
             deliver(message, stamp: stamp)
         case let .ended(reason, stamp):
             buffered = []
-            // The host says the call is stopped. Only a service restart is worth resuming; the others are final, and the
-            // session offers Dan's unsent words and uncertain presses to their own Chat at once.
+            // The host says this call is over, also for a service restart, which drops the call session it could have
+            // handed back. Dan's conversation goes on: the session offers his unsent words and uncertain presses to Chat,
+            // and after a failure his next start still asks for it.
             let end = LiveServerFrame(
                 jarvisSessionId: stamp.jarvisSessionId, grantId: stamp.grantId, epoch: stamp.epoch,
-                event: .sessionEnded(reason: reason, reconnectable: reason == "shutdown", retainedCallIds: []))
+                event: .sessionEnded(reason: reason, reconnectable: false, retainedCallIds: []))
             session.receive(end)
+            // A call whose media had already dropped ignores that frame.
+            if reason == "shutdown" {
+                session.hostDroppedCall()
+                client.release()
+            }
         case let .closed(stamp):
             if session.phase == .connecting {
                 lostWhileConnecting = stamp

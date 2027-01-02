@@ -5,6 +5,8 @@ import LivePeerPrototype
 /// and never a call's text, a frame or a log line: the camera's counts are numbers and the track's state only.
 enum LiveVoiceCopy {
     static let inChat = "Your unsent words are in Chat."
+    /// A press without a confirmed outcome is never called unsent: the host may have it.
+    static let unconfirmedInChat = "A message from this call may not have arrived. Check Chat before sending it again."
     static let ambiguous = "A reply may exist. Check the conversation in Chat."
     static let checkUsage = "Check Live usage"
     static let dismissUsageCheck = "Dismiss"
@@ -66,6 +68,8 @@ enum LiveVoiceCopy {
         case .unavailable: source == .camera ? "The camera is not available." : "Screen sharing is not available in this build."
         case .broadcastEnded: "The screen recording stopped."
         case .broadcastBusy: "Another screen recording is running. Stop it, then try again."
+        case .leftApp: "The \(name(source).lowercased()) stopped when you left Jarvis. The call goes on."
+        case .phoneLocked: "Screen sharing stopped when the iPhone locked. The call goes on."
         }
     }
 
@@ -81,6 +85,10 @@ enum LiveVoiceCopy {
         case .stopped: "Live was stopped. Start it again to continue."
         case .replaced: "A newer Live call took this call's place. Start again to continue."
         case .dropped: "The connection dropped. Start again to continue."
+        case .notRejoined: "Live could not rejoin your earlier call. Start again to go on."
+        case .cannotRejoin: "Live could not rejoin your earlier call. To start a new one, which takes over from any other device, press End first."
+        case .callActive: "A Live call is still open, maybe on another device, so nothing was started. Try again shortly."
+        case .callUnknown: "Live could not check for another call, so nothing was started. Try again shortly."
         case .ended: "The call ended."
         case .briefingStale: "That Home message changed, so no call started."
         case .briefingUnavailable: "That Home message is not available, so no call started."

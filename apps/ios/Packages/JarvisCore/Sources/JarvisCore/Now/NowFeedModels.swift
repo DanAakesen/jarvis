@@ -139,6 +139,7 @@ public struct JarvisNowFeed: Codable, Equatable, Sendable {
     public let items: [NowFeedActivityItem]
     public let updatedAt: String
     public let confirmations: [PendingConfirmation]
+    public private(set) var questions: [JarvisNotificationQuestion]? = nil
 }
 
 /// Chat's bar above the composer. It appears only while something waits for Dan or Activity cannot be read;
@@ -146,7 +147,7 @@ public struct JarvisNowFeed: Codable, Equatable, Sendable {
 public enum JarvisNowBar {
     public static func needsYouCount(feed: JarvisNowFeed?, tasks: BackgroundTaskPresentation) -> Int {
         guard let feed else { return tasks.needsYouCount }
-        return feed.confirmations.count + tasks.needsYouCount + feed.items.filter {
+        return feed.confirmations.count + (feed.questions?.count ?? 0) + tasks.needsYouCount + feed.items.filter {
             $0.category == .attention || $0.category == .credential || $0.category == .alert
         }.count
     }

@@ -15,6 +15,44 @@ public enum JarvisClientError: Error, Equatable, Sendable {
     case responseDecodingFailure
 }
 
+/// Set around a request that must not leave once its owner is gone; asked again just before every attempt.
+enum JarvisDispatch {
+    @TaskLocal static var check: (@Sendable () throws -> Void)?
+    /// The sign-in the surrounding action was begun under. No request of it leaves under another one.
+    @TaskLocal static var signIn: SignIn?
+
+    final class SignIn: @unchecked Sendable {
+        let token: String
+        private let lock = NSLock()
+        private var ended = false
+
+        init(_ token: String) { self.token = token }
+
+        /// The action's own revoke or refusal removed this sign-in, so the action still answers for it.
+        var wasEndedByTheAction: Bool { lock.withLock { ended } }
+        func endedByTheAction() { lock.withLock { ended = true } }
+    }
+
+    private struct Withdrawn: Error {}
+
+    /// Runs `operation` only while `isShared` holds, asked again just before each request leaves, after its sign-in token
+    /// has been read. Nil when what it carries was withdrawn, so it was not sent.
+    nonisolated(nonsending) static func whileShared<Value>(
+        _ isShared: @escaping @Sendable () -> Bool, operation: nonisolated(nonsending) () async throws -> Value
+    ) async throws -> Value? {
+        let outer = check
+        let asked: @Sendable () throws -> Void = {
+            try outer?()
+            if !isShared() { throw Withdrawn() }
+        }
+        do {
+            return try await $check.withValue(asked, operation: operation)
+        } catch is Withdrawn {
+            return nil
+        }
+    }
+}
+
 public struct RetryPolicy: Sendable {
     public let maximumRetries: Int
     public let delay: Duration
@@ -107,7 +145,10 @@ public final class JarvisClient: Sendable {
         return session
     }
 
-    public func revokeCurrentSession() async throws {
+    /// False when a newer sign-in was stored while this one was being revoked: that one stays, and this device is not
+    /// signed out.
+    @discardableResult
+    public func revokeCurrentSession() async throws -> Bool {
         let token = try await storedSessionToken()
         let response = try await send(
             method: .delete,
@@ -116,28 +157,58 @@ public final class JarvisClient: Sendable {
             idempotent: false
         )
         guard response.statusCode == 204 else { throw JarvisClientError.httpStatus(response.statusCode) }
-        do {
-            try await tokenStore.delete()
-        } catch {
-            throw JarvisClientError.tokenStoreFailure
-        }
+        return try await forgetSession(token)
     }
 
     public func revokeAllSessions() async throws -> RevokedSessions {
+        let token = try await storedSessionToken()
         let response = try await send(
             method: .delete,
             path: ["auth", "sessions"],
-            authorization: .current,
+            authorization: .explicit(token),
             idempotent: false
         )
         guard response.statusCode == 200 else { throw JarvisClientError.httpStatus(response.statusCode) }
-        let revoked: RevokedSessions = try decode(response.body)
+        var revoked: RevokedSessions = try decode(response.body)
+        revoked.keptNewerSignIn = try await !forgetSession(token)
+        return revoked
+    }
+
+    /// Runs an action for the sign-in held when it starts, so none of its requests leaves under another one. Without
+    /// one nothing runs. Nil once that sign-in is gone or replaced, unless the action's own revoke or refusal removed
+    /// it: neither its result nor its failure says anything about what comes next.
+    public nonisolated(nonsending) func forCurrentSignIn<Value: Sendable>(
+        _ action: nonisolated(nonsending) () async throws -> Value
+    ) async throws -> Value? {
+        let begun = try await readStoredToken()
+        let signIn = begun.map { JarvisDispatch.SignIn($0) }
+        var outcome: Result<Value, any Error> = .failure(JarvisClientError.signInRequired)
+        if let signIn {
+            do { outcome = .success(try await JarvisDispatch.$signIn.withValue(signIn, operation: action)) }
+            catch { outcome = .failure(error) }
+        }
+        let held: String?
+        do { held = try await tokenStore.read() } catch { return nil }
+        if held != begun, held != nil || signIn?.wasEndedByTheAction != true { return nil }
+        return try outcome.get()
+    }
+
+    /// False when the work running was begun under a sign-in other than `stored`: what it would change on this device
+    /// belongs to that other one.
+    public static func actsFor(_ stored: String?) -> Bool {
+        JarvisDispatch.signIn.map { $0.token == stored } ?? true
+    }
+
+    /// Forgets the session that asked to be revoked, and leaves a sign-in finished while it was asking. False when
+    /// that newer one is stored.
+    private func forgetSession(_ token: String) async throws -> Bool {
         do {
-            try await tokenStore.delete()
+            let removed = try await tokenStore.delete(matching: token)
+            if removed, let signIn = JarvisDispatch.signIn, signIn.token == token { signIn.endedByTheAction() }
+            return removed
         } catch {
             throw JarvisClientError.tokenStoreFailure
         }
-        return revoked
     }
 
     public func listTools() async throws -> [JarvisToolDescriptor] {
@@ -179,9 +250,18 @@ public final class JarvisClient: Sendable {
         return result
     }
 
-    public func revokeWatchCredentials() async throws {
-        _ = try await send(method: .delete, path: ["voice", "watch", "credential"],
-                           authorization: .current, idempotent: false)
+    /// Prepares the revocation of the Watch credential as the session being left; the returned call sends it. The
+    /// server keeps one credential for the owner and removes whichever is there, so it is never sent once another
+    /// sign-in is stored.
+    public func watchRevocation(leaving session: String) async throws -> @Sendable () async throws -> Void {
+        let request = try await makeRequest(
+            method: .delete, path: ["voice", "watch", "credential"], headers: [:], body: nil,
+            authorization: .explicit(session), queryItems: [],
+            accept: "application/json", contentType: "application/json", timeout: configuration.requestTimeout)
+        return { [self] in
+            if let held = try await readStoredToken(), held != session { throw JarvisClientError.signInRequired }
+            _ = try await sendPrepared(request, idempotent: false, additionalSuccessStatuses: [])
+        }
     }
 
     public func runTool<Arguments: Encodable & Sendable, Result: Codable & Sendable>(
@@ -226,7 +306,8 @@ public final class JarvisClient: Sendable {
         accept: String = "application/json",
         contentType: String? = "application/json",
         timeout: Duration? = nil,
-        limitToConfiguredTimeout: Bool = true
+        limitToConfiguredTimeout: Bool = true,
+        beforeSend: (@Sendable () async throws -> Void)? = nil
     ) async throws -> HTTPResponse {
         let request = try await makeRequest(
             method: method,
@@ -242,6 +323,7 @@ public final class JarvisClient: Sendable {
                 : (timeout ?? configuration.requestTimeout)
         )
 
+        try await beforeSend?()
         return try await sendPrepared(request, idempotent: idempotent, additionalSuccessStatuses: additionalSuccessStatuses)
     }
 
@@ -271,13 +353,15 @@ public final class JarvisClient: Sendable {
         var retries = 0
         while true {
             try Task.checkCancellation()
+            try JarvisDispatch.check?()
             do {
                 let response = try await transport.send(request)
                 switch response.statusCode {
                 case 401:
-                    await requireSignIn()
+                    await requireSignIn(rejecting: request)
                     throw JarvisClientError.signInRequired
-                case 403:
+                // Mail answers 403 for Gmail access too, so a caller may ask to read the body and decide.
+                case 403 where !additionalSuccessStatuses.contains(403):
                     throw JarvisClientError.notOwner
                 case let status where additionalSuccessStatuses.contains(status):
                     return response
@@ -336,7 +420,8 @@ public final class JarvisClient: Sendable {
         additionalSuccessStatuses: Set<Int> = [],
         accept: String = "application/json",
         timeout: Duration? = nil,
-        limitToConfiguredTimeout: Bool = true
+        limitToConfiguredTimeout: Bool = true,
+        beforeSend: (@Sendable () async throws -> Void)? = nil
     ) async throws -> HTTPResponse {
         try await send(
             method: method,
@@ -350,7 +435,8 @@ public final class JarvisClient: Sendable {
             accept: accept,
             contentType: contentType,
             timeout: timeout,
-            limitToConfiguredTimeout: limitToConfiguredTimeout
+            limitToConfiguredTimeout: limitToConfiguredTimeout,
+            beforeSend: beforeSend
         )
     }
 
@@ -360,7 +446,8 @@ public final class JarvisClient: Sendable {
         body: Data? = nil,
         accept: String = "text/event-stream",
         headers: [String: String] = [:],
-        additionalSuccessStatuses: Set<Int> = []
+        additionalSuccessStatuses: Set<Int> = [],
+        beforeSend: (@Sendable () async throws -> Void)? = nil
     ) async throws -> HTTPStreamResponse {
         let request = try await makeRequest(
             method: method,
@@ -377,11 +464,13 @@ public final class JarvisClient: Sendable {
             timeout: .seconds(240)
         )
         try Task.checkCancellation()
+        // The last word of a caller whose request must not leave once something changed while the token was read.
+        try await beforeSend?()
         do {
             let response = try await transport.stream(request)
             switch response.statusCode {
             case 401:
-                await requireSignIn()
+                await requireSignIn(rejecting: request)
                 throw JarvisClientError.signInRequired
             case 403:
                 throw JarvisClientError.notOwner
@@ -450,14 +539,19 @@ public final class JarvisClient: Sendable {
         let token: String
         switch authorization {
         case .current:
-            if let storedToken = try await readStoredToken() {
+            if let storedToken = try await ownedStoredToken() {
                 token = storedToken
+            } else if accessTokenProvider.isInteractive {
+                await accessTokenProvider.requestSignIn()
+                throw JarvisClientError.signInRequired
             } else {
                 token = try await providerToken(for: unsignedRequest)
             }
         case .provider:
             token = try await providerToken(for: unsignedRequest)
         case .explicit(let value):
+            // A token read again later may be a replacement's, which this work must not use.
+            if let signIn = JarvisDispatch.signIn, signIn.token != value { throw JarvisClientError.signInRequired }
             token = value
         }
         requestHeaders["Authorization"] = ["Bear", "er"].joined() + " " + token
@@ -478,8 +572,15 @@ public final class JarvisClient: Sendable {
         }
     }
 
+    /// The stored token, unless a surrounding action was begun under another one.
+    private func ownedStoredToken() async throws -> String? {
+        let token = try await readStoredToken()
+        if let signIn = JarvisDispatch.signIn, signIn.token != token { throw JarvisClientError.signInRequired }
+        return token
+    }
+
     private func storedSessionToken() async throws -> String {
-        guard let token = try await readStoredToken() else {
+        guard let token = try await ownedStoredToken() else {
             await accessTokenProvider.requestSignIn()
             throw JarvisClientError.signInRequired
         }
@@ -499,8 +600,20 @@ public final class JarvisClient: Sendable {
         }
     }
 
-    private func requireSignIn() async {
-        try? await tokenStore.delete()
+    /// A refusal removes only the sign-in it refused: a replacement stays, and so does one the store cannot read.
+    private func requireSignIn(rejecting request: HTTPRequest) async {
+        guard let refused = request.headers["Authorization"]?.split(separator: " ").last else { return }
+        if let signIn = JarvisDispatch.signIn, signIn.token == String(refused),
+           (try? await tokenStore.read()) == signIn.token {
+            signIn.endedByTheAction()
+        }
+        do {
+            guard try await tokenStore.delete(matching: String(refused)) else { return }
+        } catch is TokenStoreRemovalError {
+            // The refused sign-in is still the stored one, so signing in again is the way out.
+        } catch {
+            return
+        }
         await accessTokenProvider.requestSignIn()
     }
 
@@ -533,7 +646,7 @@ public final class JarvisClient: Sendable {
         return Int64(value) != nil
     }
 
-    private static func parseRetryAfter(_ value: String?) -> Duration? {
+    static func parseRetryAfter(_ value: String?, now: Date = Date()) -> Duration? {
         guard let value else { return nil }
         let trimmedValue = value.trimmingCharacters(in: .whitespacesAndNewlines)
         if let seconds = Int64(trimmedValue), seconds >= 0 {
@@ -544,7 +657,8 @@ public final class JarvisClient: Sendable {
         formatter.timeZone = TimeZone(secondsFromGMT: 0)
         formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
         guard let date = formatter.date(from: trimmedValue) else { return nil }
-        return .milliseconds(max(Int64((date.timeIntervalSinceNow * 1_000).rounded(.down)), 0))
+        // Rounded up, so a wait never ends before the named instant.
+        return .milliseconds(max(Int64((date.timeIntervalSince(now) * 1_000).rounded(.up)), 0))
     }
 }
 
@@ -566,20 +680,25 @@ extension JarvisClient {
     func conditionalGet<Value: Sendable>(
         path: [String],
         queryItems: [URLQueryItem] = [],
+        headers: [String: String] = [:],
         validator: String?,
         accept: String = "application/json",
         timeout: Duration? = nil,
+        limitToConfiguredTimeout: Bool = true,
         parse: (HTTPResponse) throws -> Value
     ) async throws -> JarvisFetchResult<Value> {
+        var headers = headers
+        if let validator { headers["If-None-Match"] = validator }
         let response = try await performAuthenticatedRequest(
             method: .get,
             path: path,
             queryItems: queryItems,
-            headers: validator.map { ["If-None-Match": $0] } ?? [:],
+            headers: headers,
             idempotent: true,
             additionalSuccessStatuses: [304],
             accept: accept,
-            timeout: timeout
+            timeout: timeout,
+            limitToConfiguredTimeout: limitToConfiguredTimeout
         )
         if response.statusCode == 304 { return .notModified }
         return .modified(try parse(response), validator: response.header("ETag"))

@@ -188,7 +188,6 @@ final class GeneratedChartPresentationTests: XCTestCase {
         let axis = GeneratedChartYAxis.compute(values: [-3, -1, 1, 3, 5], includeZero: false)
         XCTAssertEqual(axis.step, 2)
         XCTAssertEqual(axis.ticks, [-4, -2, 0, 2, 4, 6])
-        XCTAssertGreaterThanOrEqual(axis.ticks.count, 5)
         let standardTicks = axis.fittedTicks(availableHeight: 168, scaledMicroFontSize: 12)
         XCTAssertEqual(standardTicks, axis.ticks)
 
