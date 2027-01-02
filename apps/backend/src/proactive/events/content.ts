@@ -38,6 +38,19 @@ export function contentField(label: string, value: string | null | undefined, ma
   return text ? `${label}: ${text}` : undefined;
 }
 
+const dayOnly = /^\d{4}-\d{2}-\d{2}$/u;
+
+/**
+ * A calendar entry's time as content parts. Google's all-day end is the first day after the entry, so an all-day span is
+ * named by the days it covers. Stored instants and dedupe keys keep the provider's values.
+ */
+export function calendarSpanContent(start: string | undefined, end: string | undefined): (string | undefined)[] {
+  if (!start || !dayOnly.test(start)) return [start ? `Starts: ${start}` : undefined, end ? `Ends: ${end}` : undefined];
+  const after = end && dayOnly.test(end) ? Date.parse(end) : Number.NaN;
+  const last = Number.isFinite(after) ? new Date(after - 86_400_000).toISOString().slice(0, 10) : start;
+  return [last > start ? `All day: ${start} through ${last} (last day included)` : `All day: ${start}`];
+}
+
 /**
  * Joins the parts into one bounded plain-text line. A part that looks like a credential is left out, never carried on.
  * Returns undefined when nothing is left, so an event with no content simply has none.

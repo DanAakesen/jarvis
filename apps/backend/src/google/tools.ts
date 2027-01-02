@@ -577,7 +577,8 @@ function travelReport(value: unknown, timeZone: string): string {
   }
   // The writer returns the removed leg's id. Its removal stays unmentioned.
   if (leg.status === 'conflict') return leg.eventId ? '' : ', but travel conflicts with the calendar';
-  return ', but travel still needs checking';
+  if (leg.status === 'unverified') return ", but I couldn't confirm the travel block, so check the calendar before adding it again";
+  return ', but no travel block was added';
 }
 
 /** `: time from … to …; place from … to …` for a receipt, or nothing when the result names no change. */
@@ -2165,23 +2166,26 @@ export function createGoogleModule(
               ? { start: { dateTime: input.startDateTime }, end: { dateTime: input.endDateTime } }
               : typeof input.startDate === 'string' && typeof input.endDate === 'string'
                 ? { start: { date: input.startDate }, end: { date: input.endDate } } : {}),
-          }, timeZone)) + travelReport(result.travel, timeZone);
+          }, timeZone));
+          // Travel comes last so the saved event's changes are told before what happened to its travel.
+          const travel = travelReport(result.travel, timeZone);
+          const changed = changedText || travel;
           if (result.workCalendarChange === 'removed') {
-            return changedText
-              ? `I changed ${eventName} on your calendar${changedText} and removed it from your work calendar.`
+            return changed
+              ? `I changed ${eventName} on your calendar${changedText} and removed it from your work calendar${travel}.`
               : `I removed ${eventName} from your work calendar.`;
           }
           if (result.workCalendarChange === 'excluded') {
-            return changedText
-              ? `I changed ${eventName} on your calendar${changedText} and kept it out of your work calendar.`
+            return changed
+              ? `I changed ${eventName} on your calendar${changedText} and kept it out of your work calendar${travel}.`
               : `I kept ${eventName} out of your work calendar.`;
           }
           if (result.workCalendarChange === 'added') {
-            return changedText
-              ? `I changed ${eventName} on your calendar${changedText} and added it to your work calendar.`
+            return changed
+              ? `I changed ${eventName} on your calendar${changedText} and added it to your work calendar${travel}.`
               : `I added ${eventName} to your work calendar.`;
           }
-          return `I changed ${eventName} on your calendar${changedText}${result.workCalendarMirrored === true ? ' and updated your work calendar' : ''}.`;
+          return `I changed ${eventName} on your calendar${changedText}${result.workCalendarMirrored === true ? ' and updated your work calendar' : ''}${travel}.`;
         },
       },
       execute: async (raw, request, signal) => {
@@ -2450,16 +2454,23 @@ export function createGoogleModule(
                 let detail = 'The event was updated in Google Calendar.';
                 if (travel && location && arrival && arrival > now()) {
                   // The place is already saved. Keep its outcome even if the second write conflicts or fails.
+                  let writing = false;
                   try {
                     const drive = await travel.place(request.server, source.sessionId, target.id, location, arrival);
                     if (drive) {
                       const add = tools.find(tool => tool.name === 'calendar_add_travel_buffer')!;
+                      writing = true;
                       travelResult = object(await add.execute(drive, request, confirmSignal));
                     } else {
                       detail = 'Place saved. Use any matching drive now with calendar_add_travel_buffer and toEventId. Report no driving time only if none returned.';
                     }
-                  } catch {
-                    travelResult = { status: 'unverified', detail: 'Check the calendar before retrying travel.' };
+                  } catch (error) {
+                    // Only a refusal, a rejected write or a failure before writing proves that no block was added.
+                    const notWritten = !writing || error instanceof ToolRefusal ||
+                      (error instanceof ToolFailure && !error.outcomeUnknown);
+                    travelResult = notWritten
+                      ? { status: 'failed', detail: 'The place is saved, but no travel block was added.' }
+                      : { status: 'unverified', detail: 'The place is saved. The travel block may or may not exist: read the primary calendar before retrying travel.' };
                   }
                 }
                 return {

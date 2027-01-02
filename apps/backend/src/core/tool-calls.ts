@@ -223,6 +223,20 @@ function confirmFromSignals(tool: string, result: unknown): string | undefined {
   return undefined;
 }
 
+/**
+ * A saved event whose nested travel block is missing or unconfirmed: the change is only partly done, whatever the outer
+ * status says about the event itself.
+ */
+export function calendarTravelGap(tool: string, result: unknown): 'unverified' | 'missing' | undefined {
+  if (tool !== 'calendar_update_event') return undefined;
+  const travel = (result as { travel?: { status?: unknown; eventId?: unknown } } | null | undefined)?.travel;
+  if (!travel) return undefined;
+  if (travel.status === 'unverified') return 'unverified';
+  // A leg Dan removed stays removed and unmentioned.
+  if (travel.status === 'completed' || (travel.status === 'conflict' && travel.eventId)) return undefined;
+  return 'missing';
+}
+
 /** A `pc_open` that ran but was not seen to work: Activity and history must not show it as succeeded. */
 export function isOpenedUnverifiedPcResult(tool: string, result: unknown): boolean {
   const opened = result as { launched?: unknown; verified?: unknown; inFront?: unknown } | null | undefined;
@@ -320,7 +334,9 @@ export function confirmToolCall(
     if (tool.startsWith('calendar_')) {
       const change = result as { status?: unknown; detail?: unknown; items?: unknown; changed?: unknown; replayed?: unknown; travel?: unknown } | null;
       if (change?.replayed === true && change.status !== 'unverified' && change.status !== 'partial') {
-        return 'Already handled; nothing was changed.';
+        return calendarTravelGap(tool, result) === 'unverified'
+          ? 'Already handled; nothing was changed. The travel block is still unconfirmed, so check the calendar before adding it again.'
+          : 'Already handled; nothing was changed.';
       }
       if (change?.status === 'conflict') return 'The calendar change was not made because of a conflict. Nothing was changed.';
       if (change?.status === 'completed' && change.changed === false &&
