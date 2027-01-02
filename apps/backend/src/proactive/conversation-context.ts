@@ -218,10 +218,12 @@ export function createProactiveConversationContext(
         serializeOutgoingMessage(opened ? (await lookup(delivery))?.delivery ?? delivery : delivery);
       const { open, failed } = await asked;
       const openAt = (messageId: unknown) => open.find(item => item.messageId === messageId);
-      // A message Dan selected is the target of his reply, so no other question is added beside it.
-      const explicit = active !== undefined && 'messageId' in active;
+      // Opening a message chooses among what existed then, so a question asked afterwards stays in view.
+      // A notification reply is bound to its own message and adds nothing.
+      const openedAt = active !== undefined && 'messageId' in active ? active.selectedAt.getTime() : undefined;
       const carriedIds: unknown[] = [latestDelivery?.messageId, earlierPendingDelivery?.messageId, newer?.messageId];
-      const otherOpen = explicit || unavailable ? [] : open.filter(item => !carriedIds.includes(item.messageId));
+      const otherOpen = question || unavailable ? [] : open.filter(item => !carriedIds.includes(item.messageId) &&
+        (openedAt === undefined || Date.parse(item.sentAt) > openedAt));
       const relevant = [...open.filter(item => carriedIds.includes(item.messageId)), ...otherOpen];
       const history = conversations && relevant.length ? await bounded(conversations.getHistory({
         limit: historyLimit, excludeRuntimeTests: true, excludeLiveTranscripts: true, omitBlocks: true,

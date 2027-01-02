@@ -15,6 +15,8 @@ export interface NotificationQuestion {
   messageId: string;
   summary: string;
   options: string[];
+  /** When Jarvis asked. */
+  sentAt: string;
   expiresAt: string;
 }
 

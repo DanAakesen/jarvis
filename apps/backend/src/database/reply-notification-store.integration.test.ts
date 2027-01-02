@@ -250,8 +250,6 @@ describe('durable reply notification store', () => {
       if (stored.status !== 'stored') throw new Error('message was not stored');
       return stored.message;
     };
-    const question = await send('Should I remove both entries?', true);
-    await send('Unrelated news update.', false);
     const context = createProactiveConversationContext(owner, { async get() { return undefined; } },
       createSqlConversationSelectionStore(pool, owner), createPiStore(pool), () => new Date(), conversations);
     const read = async (current: string) => {
@@ -260,8 +258,15 @@ describe('durable reply notification store', () => {
     };
     const say = async (sessionId: string, role: 'dan' | 'jarvis', text: string) =>
       (await conversations.addMessage({ sessionId, role, text, model: role === 'dan' ? null : 'pi' }))!;
+    // Opened the evening before: the question asked afterwards must survive it and the later update.
+    const evening = await send('Evening summary.', false);
+    await context.selectMessage!(owner, { sessionId: session.id, messageId: evening.id });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    const question = await send('Should I remove both entries?', true);
+    const update = await send('Unrelated news update.', false);
     const morning = await say(session.id, 'dan', 'Yes remove them');
     const first = await read(morning.id);
+    expect(first.outgoingProactiveMessage).toMatchObject({ messageId: evening.id });
     expect(first.otherProactiveQuestions).toMatchObject([{ messageId: question.id, sinceAsked: 'no_owner_message' }]);
     expect(first).not.toHaveProperty('proactiveQuestionsStatus');
     await tools.record({ messageId: morning.id, tool: 'calendar_delete_event', arguments: {}, result: {}, outcome: 'ok' });
@@ -276,6 +281,10 @@ describe('durable reply notification store', () => {
     ]);
     // Only the notification's own submission answers the question; ordinary turns never do.
     const [open] = await conversations.notificationQuestions!(owner);
+    expect(Date.parse(open!.expiresAt) - Date.parse(open!.sentAt)).toBe(86_400_000);
+    // Opening a message after the question covers it.
+    await context.selectMessage!(owner, { sessionId: session.id, messageId: update.id });
+    expect(await read(later.id)).not.toHaveProperty('otherProactiveQuestions');
     await conversations.addMessage({ sessionId: session.id, role: 'dan', text: 'Keep them', model: null,
       submission: { owner, id: open!.id, kind: 'turn', payloadHash: randomBytes(32).toString('hex') } });
     expect(await conversations.notificationQuestions!(owner)).toEqual([]);

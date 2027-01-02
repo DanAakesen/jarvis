@@ -345,7 +345,7 @@ describe('an open question behind a later update', () => {
   function world() {
     const question = delivery('41', overnight, 'Two entries overlap. Should I remove them?', ['event-one', 'event-two']);
     const state = {
-      sent: [question], open: [{ id: asked, sessionId: '44', messageId: '41' }],
+      sent: [question], open: [{ id: asked, sessionId: '44', messageId: '41' }], clock: morning,
       said: [] as ConversationHistoryMessage[], questionsDown: false, questionsHang: false, historyDown: false,
       selection: undefined as ConversationSelection | undefined,
     };
@@ -356,12 +356,14 @@ describe('an open question behind a later update', () => {
     }, {
       async latestProactiveMessage() { return state.sent.at(-1); },
       async recentProactiveMessages(_owner, _since, limit) { return [...state.sent].reverse().slice(0, limit); },
-    }, () => morning, {
+    }, () => state.clock, {
       async notificationQuestions(requested) {
         if (state.questionsHang) return new Promise<never>(() => {});
         if (state.questionsDown) throw new Error('unavailable');
-        return requested === owner
-          ? state.open.map(item => ({ ...item, summary: '', options: [], expiresAt: morning.toISOString() })) : [];
+        return requested === owner ? state.open.map(item => ({
+          ...item, summary: '', options: [], expiresAt: morning.toISOString(),
+          sentAt: state.sent.find(sent => sent.messageId === item.messageId)!.at.toISOString(),
+        })) : [];
       },
       async getHistory({ limit, before }) {
         if (state.historyDown) throw new Error('unavailable');
@@ -391,6 +393,30 @@ describe('an open question behind a later update', () => {
     };
     return { state, context, read, say, update, alsoAsk };
   }
+
+  it('keeps a question asked after Dan opened a message the evening before, until he opens something later', async () => {
+    const t = world();
+    t.state.sent.unshift(
+      delivery('39', new Date('2026-11-19T21:00:00.000Z'), 'Evening summary.'),
+      delivery('40', new Date('2026-11-19T21:30:00.000Z'), 'Should I book the table?'),
+    );
+    // Asked after the opened message but before he opened it, so the opening covers it.
+    t.state.open.push({ id: alsoAsked, sessionId: '44', messageId: '40' });
+    t.state.clock = new Date('2026-11-19T22:00:00.000Z');
+    await t.context.selectMessage!(owner, { sessionId: '44', messageId: '39' });
+    t.update('42');
+    t.state.clock = morning;
+    t.say(43, 'dan', 'Yes remove them');
+    const reply = await t.read(undefined, '43');
+    expect(reply.outgoingProactiveMessage).toMatchObject({ messageId: '39' });
+    expect(reply).toMatchObject({ newerProactiveMessage: { messageId: '42' } });
+    expect(reply.otherProactiveQuestions).toEqual([
+      expect.objectContaining({ messageId: '41', questionId: asked, sinceAsked: 'no_owner_message' })]);
+    // A notification reply stays bound to its own message, and a later opening covers the overnight question too.
+    expect((await t.read({ sessionId: '44', messageId: '40' })).otherProactiveQuestions).toBeUndefined();
+    await t.context.selectMessage!(owner, { sessionId: '44', messageId: '42' });
+    expect((await t.read(undefined, '43')).otherProactiveQuestions).toBeUndefined();
+  });
 
   it('hands the morning reply the unanswered question and its evidence beside any number of later updates', async () => {
     const t = world();
@@ -445,13 +471,19 @@ describe('an open question behind a later update', () => {
     ]);
     expect(context.conversationSinceQuestions!.map(item => item.messageId)).toEqual(['42', '43']);
     for (let id = 60; id < 80; id += 2) {
-      t.say(id, 'dan', id === 68 ? 'api_key=sk-synthetic-0000000000000000' : 'Question ' + id, id === 68 ? removed : []);
+      t.say(id, 'dan', id === 70 ? 'api_key=sk-synthetic-0000000000000000' : 'Question ' + id, id === 68 || id === 70 ? removed : []);
       t.say(id + 1, 'jarvis', 'Answer ' + id);
     }
+    t.say(80, 'dan', 'No, keep them'); // a spoken decline runs no tool
+    t.say(81, 'jarvis', 'Keeping them.');
     const busy = await t.read();
-    expect(busy.conversationSinceQuestions!.map(item => item.messageId)).toEqual(['42', '43', '60', '61', '62', '63', '68', '69']);
-    expect(busy.conversationSinceQuestions!.find(item => item.messageId === '68')).not.toHaveProperty('text');
+    // Four turns per question: the first two, the latest and the latest that ran tools.
+    expect(busy.conversationSinceQuestions!.map(item => item.messageId))
+      .toEqual(['42', '43', '60', '61', '62', '63', '70', '71', '80', '81']);
+    expect(busy.conversationSinceQuestions!.find(item => item.messageId === '70')).not.toHaveProperty('text');
+    expect(busy.conversationSinceQuestions!.at(-2)).toMatchObject({ text: 'No, keep them' });
     expect(busy.omittedOwnerMessages).toBe(7);
+    expect(busy.otherProactiveQuestions!.map(item => item.sinceAsked)).toEqual(['owner_conversation', 'owner_conversation']);
   });
 
   it('never reports a question as unanswered when the conversation after it cannot be established', async () => {

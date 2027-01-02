@@ -770,6 +770,8 @@ function registerVoiceRoute(
         const pending: Promise<string | undefined> = diagnostics.bound('proactive_context', VOICE_PROACTIVE_CONTEXT_MS,
           () => reader.read(request.principal!.objectId, undefined, currentMessageId)).then(text => {
           diagnostics.stage('proactive_context_loaded');
+          // A slower, older read keeps its own caller's result but never puts stale context back into the session.
+          if (proactiveRead !== pending) return text;
           latestProactiveContext = text;
           if (sessionCreated && !controller.signal.aborted && termination.isActive) {
             syncRealtimeSessionConfig();
@@ -782,9 +784,10 @@ function registerVoiceRoute(
           }
           return undefined;
         }).finally(() => {
-          if (proactiveRead === pending) proactiveRead = undefined;
+          if (proactiveRead !== pending) return;
+          proactiveRead = undefined;
           if (proactiveRefreshRequested && !controller.signal.aborted && termination.isActive) {
-            void refreshProactiveContext();
+            void refreshProactiveContext(currentMessageId);
           }
         });
         proactiveRead = pending;

@@ -41,7 +41,7 @@ export function questionHistory(page: ConversationHistoryPage | undefined, proac
       return page.nextCursor === null || page.messages.some(message => BigInt(message.id) <= BigInt(messageId))
         ? 'no_owner_message' : 'unknown';
     },
-    /** The first two turns after each question and the latest two that ran tools, oldest first. */
+    /** The first two turns after each question, the latest one and the latest that ran tools (at most four), oldest first. */
     excerpt(questionMessageIds: readonly string[]) {
       const picked = new Map<string, ConversationHistoryMessage[]>();
       const owners = new Set<string>();
@@ -49,7 +49,13 @@ export function questionHistory(page: ConversationHistoryPage | undefined, proac
         const all = exchanges(messageId);
         for (const [asked] of all) owners.add(asked!.id);
         const ranTools = all.filter(exchange => exchange.some(message => message.toolCalls.length));
-        for (const exchange of [...all.slice(0, 2), ...ranTools.slice(-2)]) picked.set(exchange[0]!.id, exchange);
+        const kept = new Set<string>();
+        // The latest turn comes before older tool runs: a spoken "no" runs no tool.
+        for (const exchange of [...all.slice(0, 2), ...all.slice(-1), ...ranTools.slice(-2).reverse()]) {
+          if (kept.size === 4) break;
+          kept.add(exchange[0]!.id);
+          picked.set(exchange[0]!.id, exchange);
+        }
       }
       return {
         messages: [...picked.values()].sort((a, b) => Number(BigInt(a[0]!.id) - BigInt(b[0]!.id)))

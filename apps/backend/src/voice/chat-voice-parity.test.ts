@@ -871,7 +871,7 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
           const asked = await world.deliverProactive(question, { evidence, followUpIds: [] });
           await world.deliverProactive(update);
           world.store.notificationQuestions = async () => [{ id: questionId, sessionId: asked.sessionId, messageId: asked.id,
-            summary: question, options: [], expiresAt: '2026-11-22T22:00:00.000Z' }];
+            summary: question, options: [], sentAt: '2026-11-21T22:00:00.000Z', expiresAt: '2026-11-22T22:00:00.000Z' }];
         },
         background: text => text === question || text === update,
         script: [

@@ -2718,6 +2718,54 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
       expect(clearedUpdate?.session.audio).toBeUndefined();
       expect(clearedUpdate?.session.instructions).not.toContain('Flight SK123 delayed by 20 minutes');
     });
+
+    it.each(['before', 'after'] as const)(
+      'publishes only the newest proactive read when an older turn read finishes %s it', async order => {
+        const reads: Array<{ current: string | undefined; resolve: (text: string) => void }> = [];
+        const listeners = new Set<() => Promise<void>>();
+        const inputs: ConversationAgentInput[] = [];
+        const relay = await startRelay(storeFor(`754-${order}`), {
+          async *stream(input) { inputs.push(input); yield 'Done.'; },
+        }, undefined, {
+          proactiveConversationContext: {
+            select: async () => true,
+            read: (_owner, _answerTo, current) => new Promise<string>(resolve => reads.push({ current, resolve })),
+            subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener); }; },
+          },
+        });
+        const instructions = () => sessionUpdates(relay.upstreamEvents).map(update => update.session.instructions ?? '');
+        const opened = () => { void Promise.all([...listeners].map(listener => listener())); };
+        await until(() => reads.length === 1, 'startup read');
+        reads[0]!.resolve('STARTUP-CONTEXT');
+        relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+        relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_read' });
+        await relay.commitTurn('item_read');
+        relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Yes remove them' });
+        relay.sendUpstream(completedToolResponse('call_read', VOICE_TOOL_ASK_JARVIS, { request: 'Yes remove them' }, 'resp_read'));
+        await until(() => reads.length === 2, 'turn read');
+        opened();
+        opened(); // joins the newer read, which therefore reads once more
+        await until(() => reads.length === 3, 'selection read');
+        const finishTurnRead = async () => {
+          reads[1]!.resolve('TURN-CONTEXT');
+          await until(() => inputs.length === 1, 'PI turn');
+          await settle(liveSockets);
+        };
+        if (order === 'before') {
+          await finishTurnRead();
+          expect(reads).toHaveLength(3); // the older read started no follow-up
+        }
+        reads[2]!.resolve('SELECTED-CONTEXT');
+        await until(() => reads.length === 4, 'follow-up read');
+        reads[3]!.resolve('FOLLOWED-CONTEXT');
+        await until(() => instructions().at(-1)!.includes('FOLLOWED-CONTEXT'), 'follow-up published');
+        if (order === 'after') await finishTurnRead();
+
+        expect(inputs[0]!.proactiveContext).toBe('TURN-CONTEXT');
+        expect(instructions().some(text => text.includes('TURN-CONTEXT'))).toBe(false);
+        expect(instructions().at(-1)).toContain('FOLLOWED-CONTEXT');
+        expect(reads.map(read => read.current)).toEqual([undefined, expect.any(String), undefined, undefined]);
+      });
   });
 
   describe('MAI-Transcribe-2-Streaming voice transcription', () => {
