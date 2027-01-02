@@ -74,7 +74,8 @@ import { createWindowsVoiceControlTiming } from './windows-control-timing.js';
  * works with no earlier registration; `watch_for_change` records Dan's own verified words once. Both end with the call and with each
  * share change, and the Instructions text (`voice.sharedViewInstruction`) is read once per call. It goes to BOTH places the contract has for
  * text, `session.instructions` (the Live voice model) and `delegation.responses.instructions` (the backend model); the tools go only
- * to `delegation.responses.tools`, so only a delegation can call them. `live-share-diagnostics.ts` logs, as counts and fixed words,
+ * to `delegation.responses.tools`, so only a delegation can call them. Both places also get the fixed language rule
+ * (`LIVE_LANGUAGE_CONTINUITY_INSTRUCTION`) on every call. `live-share-diagnostics.ts` logs, as counts and fixed words,
  * whether the share began, whether the model delegated with nothing from Dan, which tool it called, what the tool answered and
  * whether the model spoke after; never a word.
  *
@@ -103,6 +104,12 @@ import { createWindowsVoiceControlTiming } from './windows-control-timing.js';
  */
 
 export const LIVE_TRIAL_MODULE_ID = LIVE_ENTRY_MODULE_ID;
+
+/**
+ * Dan's approved Live-only rule (#3027): a shared view can make the model speak with no new words from him. It is in every call's
+ * body, not in the editable shared-view setting, so a blank or edited setting keeps it. Switching language stays as before.
+ */
+export const LIVE_LANGUAGE_CONTINUITY_INSTRUCTION = 'Maintain the conversation language when starting video or changing the scene.';
 
 /** What Chat stores on PI's reply: the answer is PI's own result, not a provider's transcript of speech. */
 const LIVE_ANSWER_MODEL = 'pi';
@@ -680,7 +687,8 @@ export function createLiveTrialModule(options: LiveTrialModuleOptions): BackendM
         const live = await readLivePreferences(app);
         const pcApps = call.origin !== undefined && app.workspaceCommands.desktopPc.opensAppsFor(call.origin);
         const variant = !call.windows ? withoutWindows : pcApps ? withPcApps : withWindows;
-        return configFor(variant, shared.trim().length > 0 ? `${variant.instructions}\n\n${shared.trim()}` : variant.instructions, live)();
+        const text = [variant.instructions, LIVE_LANGUAGE_CONTINUITY_INSTRUCTION, shared.trim()].filter(Boolean).join('\n\n');
+        return configFor(variant, text, live)();
       };
       const entry = createLiveEntryModule({
         enabled: true,
